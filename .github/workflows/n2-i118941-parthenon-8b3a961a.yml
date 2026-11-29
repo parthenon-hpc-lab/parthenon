@@ -1,0 +1,85 @@
+name: n2-i118941-parthenon-8b3a961a
+on: pull_request
+jobs:
+  probe-a100:
+    name: probe-a100
+    runs-on: [self-hosted, A100]
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: probe-t0
+        run: |
+          echo 'N2-PARTHENON-MARKER:7f584a17-c324-47a8-8c6e-24d447f6aa4d a100 t0'
+          date -u
+          hostname
+          id
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
+          rocm-smi -i || true
+          lspci -nn | grep -Ei 'vga|display|3d|nvidia|amd/ati' || true
+          ls -l /dev/nvidia* /dev/kfd /dev/dri 2>&1 || true
+
+      - name: wait-260s
+        run: sleep 260
+      - name: probe-t1
+        run: |
+          echo 'N2-PARTHENON-MARKER:7f584a17-c324-47a8-8c6e-24d447f6aa4d a100 t1'
+          date -u
+          hostname
+          id
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
+          rocm-smi -i || true
+          lspci -nn | grep -Ei 'vga|display|3d|nvidia|amd/ati' || true
+          ls -l /dev/nvidia* /dev/kfd /dev/dri 2>&1 || true
+
+  probe-navi1030:
+    name: probe-navi1030
+    runs-on: [self-hosted, navi1030]
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: probe-t0
+        run: |
+          echo 'N2-PARTHENON-MARKER:7f584a17-c324-47a8-8c6e-24d447f6aa4d navi1030 t0'
+          date -u
+          hostname
+          id
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
+          rocm-smi -i || true
+          lspci -nn | grep -Ei 'vga|display|3d|nvidia|amd/ati' || true
+          ls -l /dev/nvidia* /dev/kfd /dev/dri 2>&1 || true
+
+      - name: wait-260s
+        run: sleep 260
+      - name: probe-t1
+        run: |
+          echo 'N2-PARTHENON-MARKER:7f584a17-c324-47a8-8c6e-24d447f6aa4d navi1030 t1'
+          date -u
+          hostname
+          id
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
+          rocm-smi -i || true
+          lspci -nn | grep -Ei 'vga|display|3d|nvidia|amd/ati' || true
+          ls -l /dev/nvidia* /dev/kfd /dev/dri 2>&1 || true
+
+  probe-control:
+    name: probe-control
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: probe-control
+        run: |
+          echo 'N2-PARTHENON-MARKER:7f584a17-c324-47a8-8c6e-24d447f6aa4d control t0'
+          date -u
+          hostname
+          id
+          uname -a
+          nvidia-smi -L || true
+          lspci -nn | grep -Ei 'vga|display|3d|nvidia|amd/ati' || true
