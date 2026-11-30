@@ -23,10 +23,13 @@ list(APPEND unit_tests_SOURCES
     test_loop_abstraction.cpp
     test_concepts_lite.cpp
     test_coordinates.cpp
+    test_interpolation.cpp
+    test_update.cpp
     test_data_collection.cpp
     test_taskid.cpp
     test_tasklist.cpp
     test_tasklist_fail.cpp
+    test_callbacks.cpp
     test_unit_params.cpp
     test_unit_constants.cpp
     test_unit_domain.cpp

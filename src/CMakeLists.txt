@@ -232,6 +232,7 @@ add_library(parthenon
   outputs/history.cpp
   outputs/io_wrapper.cpp
   outputs/io_wrapper.hpp
+  outputs/openpmd_names.hpp
   outputs/output_attr.hpp
   outputs/output_utils.cpp
   outputs/output_utils.hpp
@@ -321,6 +322,8 @@ add_library(parthenon
   utils/alias_method.hpp
   utils/array_to_tuple.hpp
   utils/bit_hacks.hpp
+  utils/callbacks.cpp
+  utils/callbacks.hpp
   utils/cell_center_offsets.cpp
   utils/cell_center_offsets.hpp
   utils/change_rundir.cpp
