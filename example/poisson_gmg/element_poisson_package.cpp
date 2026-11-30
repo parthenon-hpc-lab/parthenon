@@ -10,7 +10,8 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
-// [This code was generated with the help of generative AI]
+
+// This file was made in part with generative AI.
 
 // Solves (1 - alpha Laplacian) u = rhs for a face, edge or node field u with the linear
 // solvers, where rhs = A.u_exact for a chosen u_exact with poisson/use_exact_rhs = true.

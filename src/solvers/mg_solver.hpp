@@ -235,7 +235,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     // the solver vectors (e.g. a coarse face covered by a finer neighbor), but the
     // smoother reads them. Fill them from their owners so that the V-cycle is a linear
     // function of the owned rhs values. Cell-centered fields have no shared elements.
-    // TODO: only the shared elements need to be communicated, as in flux correction,
+    // TODO(LFR): only the shared elements need to be communicated, as in flux correction,
     // rather than a full boundary exchange.
     auto partitions = pmesh->GetDefaultBlockPartitions();
     if (default_partition_idx < partitions.size()) {

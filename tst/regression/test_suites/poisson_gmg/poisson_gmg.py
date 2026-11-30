@@ -15,7 +15,8 @@
 # the public, perform publicly and display publicly, and to permit others to do so.
 # ========================================================================================
 
-# [This code was generated with the help of generative AI]
+# This file was made in part with generative AI.
+
 import os
 import re
 import sys

@@ -11,6 +11,8 @@
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
 
+// This file was made in part with generative AI.
+
 #ifndef EXAMPLE_POISSON_GMG_POISSON_DRIVER_HPP_
 #define EXAMPLE_POISSON_GMG_POISSON_DRIVER_HPP_
 

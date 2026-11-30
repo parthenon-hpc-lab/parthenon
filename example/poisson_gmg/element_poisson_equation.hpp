@@ -10,7 +10,9 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
-// [This code was generated with the help of generative AI]
+
+// This file was made in part with generative AI.
+
 #ifndef EXAMPLE_POISSON_GMG_ELEMENT_POISSON_EQUATION_HPP_
 #define EXAMPLE_POISSON_GMG_ELEMENT_POISSON_EQUATION_HPP_
 

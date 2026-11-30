@@ -11,6 +11,8 @@
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
 
+// This file was made in part with generative AI.
+
 #ifndef BVALS_BOUNDARY_CONDITIONS_GENERIC_HPP_
 #define BVALS_BOUNDARY_CONDITIONS_GENERIC_HPP_
 
