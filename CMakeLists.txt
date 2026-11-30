@@ -302,7 +302,6 @@ endif()
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Check that gpu devices are actually detected
-set(NUM_GPU_DEVICES_PER_NODE "1" CACHE STRING "Number of gpu devices to use when testing if built with Kokkos_ENABLE_CUDA")
 set(NUM_OMP_THREADS_PER_RANK "1" CACHE STRING "Number of threads to use when testing if built with Kokkos_ENABLE_OPENMP")
 
 if (ENABLE_COMPILER_WARNINGS)
@@ -402,10 +401,7 @@ if (TEST_INTEL_OPTIMIZATION)
   add_compile_options(-fp-model fast=2 -qopt_report5 -vec-threshold0 -qopt_report_phase=vec)
 endif()
 
-# GPU check on the build node are currently only supported for Nvidia GPUs
-if (Kokkos_ENABLE_CUDA AND "${PARTHENON_ENABLE_GPU_MPI_CHECKS}" )
-  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/cmake/CTestCustom.cmake.in ${CMAKE_BINARY_DIR}/CTestCustom.cmake @ONLY)
-endif()
+
 
 # option to turn on AddressSanitizer for debugging
 if(ENABLE_ASAN)
