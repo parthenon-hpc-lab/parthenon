@@ -68,6 +68,7 @@ auto GetBC() {
 
 std::shared_ptr<StateDescriptor> Initialize(ParameterInput *pin) {
   auto pkg = std::make_shared<StateDescriptor>("poisson_package");
+  pkg->AddParam<std::string>("element", "cell");
 
   // Set boundary conditions for Poisson variables
   using BF = parthenon::BoundaryFace;

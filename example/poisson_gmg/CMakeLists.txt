@@ -15,6 +15,9 @@ get_property(DRIVER_LIST GLOBAL PROPERTY DRIVERS_USED_IN_TESTS)
 if( "poisson-gmg-example" IN_LIST DRIVER_LIST OR NOT PARTHENON_DISABLE_EXAMPLES)
   add_executable(
       poisson-gmg-example
+          element_poisson_equation.hpp
+          element_poisson_package.cpp
+          element_poisson_package.hpp
           poisson_driver.cpp
           poisson_driver.hpp
           poisson_equation.hpp

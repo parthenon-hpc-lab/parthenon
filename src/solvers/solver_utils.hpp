@@ -656,13 +656,7 @@ Real DotProductElement(const std::shared_ptr<MeshData<Real>> &md_a, const pack_t
         const Real var_a = pack_a(b, te, c, k, j, i);
         const Real var_b = pack_b(b, te, c, k, j, i);
         if constexpr (VolumeWeight) {
-          const auto vol = [&] {
-            if constexpr (te == TopologicalElement::CC) {
-              return pack_a.GetCoordinates(b).CellVolume(k, j, i);
-            } else {
-              return pack_a.GetCoordinates(b).template Volume<te>(k, j, i);
-            }
-          }();
+          const auto vol = pack_a.GetCoordinates(b).template Volume<te>(k, j, i);
           lsum += var_a * var_b * vol * vol;
         } else {
           lsum += var_a * var_b;
@@ -735,13 +729,7 @@ DoubleDotProductElement(const std::shared_ptr<MeshData<Real>> &md_a, const pack_
         const Real var_a = pack_a(b, te, c, k, j, i);
         const Real var_b = pack_b(b, te, c, k, j, i);
         if constexpr (VolumeWeight) {
-          const auto vol = [&] {
-            if constexpr (te == TopologicalElement::CC) {
-              return pack_a.GetCoordinates(b).CellVolume(k, j, i);
-            } else {
-              return pack_a.GetCoordinates(b).template Volume<te>(k, j, i);
-            }
-          }();
+          const auto vol = pack_a.GetCoordinates(b).template Volume<te>(k, j, i);
           lsum[0] += var_a * var_a * vol * vol;
           lsum[1] += var_a * var_b * vol * vol;
         } else {

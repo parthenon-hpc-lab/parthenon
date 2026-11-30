@@ -244,7 +244,8 @@ void GenericBC(std::shared_ptr<MeshBlockData<Real>> &rc, bool coarse,
         });
 
     // Set elements on the boundary that the boundary condition determines, i.e. the
-    // value of FixedFace and the vanishing reflected vector component
+    // value of FixedFace and the vanishing reflected vector component. Other elements on
+    // the boundary are interior values owned by the block and are left untouched.
     if (on_boundary && (TYPE == BCType::Reflect || TYPE == BCType::FixedFace)) {
       const auto ib =
           X1 ? IndexRange{ref, ref} : bounds.GetBoundsI(IndexDomain::entire, el);

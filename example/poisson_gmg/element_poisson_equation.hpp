@@ -11,34 +11,35 @@
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
 // [This code was generated with the help of generative AI]
-#ifndef EXAMPLE_FACE_POISSON_FACE_POISSON_EQUATION_HPP_
-#define EXAMPLE_FACE_POISSON_FACE_POISSON_EQUATION_HPP_
+#ifndef EXAMPLE_POISSON_GMG_ELEMENT_POISSON_EQUATION_HPP_
+#define EXAMPLE_POISSON_GMG_ELEMENT_POISSON_EQUATION_HPP_
 
 #include <memory>
 #include <string>
 
 #include <kokkos_abstraction.hpp>
 #include <parthenon/package.hpp>
+#include <solvers/solver_utils.hpp>
 
-namespace face_poisson {
+namespace poisson_package {
 using parthenon::Real;
 
-// Implements A.x = x - alpha Laplacian(x) for a face centered vector field x, where the
-// Laplacian is applied to each face component with the standard second order stencil on
-// that component's (staggered) grid. On a uniform Cartesian grid this is the same as
-// x + alpha (curl curl x - grad div x). Ghost faces must be up to date before calling
-// Ax. Fine-coarse boundaries are treated by the ghost face prolongation and restriction
-// alone, so the operator is not symmetric there. With dirichlet set, the faces on a
-// physical boundary normal to it hold the boundary value, so A is the identity there.
+// Implements A.x = x - alpha Laplacian(x) for a field x on faces, edges or nodes, where
+// the Laplacian is applied to each component with the standard second order stencil on
+// that component's (staggered) grid. For a face field on a uniform Cartesian grid this
+// is the same as x + alpha (curl curl x - grad div x). Ghost elements must be up to date
+// before calling Ax. Fine-coarse boundaries are treated by the ghost prolongation and
+// restriction alone, so the operator is not symmetric there. With dirichlet set, the
+// elements on a physical boundary hold the boundary value, so A is the identity there.
 template <class var_t>
-class FacePoissonEquation {
+class ElementPoissonEquation {
  public:
   using IndependentVars = parthenon::TypeList<var_t>;
 
   Real alpha;
   bool dirichlet;
 
-  FacePoissonEquation(parthenon::ParameterInput *pin, const std::string &label) {
+  ElementPoissonEquation(parthenon::ParameterInput *pin, const std::string &label) {
     alpha = pin->GetOrAddReal(label, "alpha", 1.0);
     dirichlet = pin->GetOrAddString(label, "boundary", "periodic",
                                     {"periodic", "dirichlet"}) == "dirichlet";
@@ -48,56 +49,61 @@ class FacePoissonEquation {
                        std::shared_ptr<parthenon::MeshData<Real>> &md_mat,
                        std::shared_ptr<parthenon::MeshData<Real>> &md_in,
                        std::shared_ptr<parthenon::MeshData<Real>> &md_out) {
-    return tl.AddTask(depends_on, &FacePoissonEquation::Apply, this, md_in, md_out);
-  }
-
-  parthenon::TaskStatus Apply(std::shared_ptr<parthenon::MeshData<Real>> &md_in,
-                              std::shared_ptr<parthenon::MeshData<Real>> &md_out) {
-    using TE = parthenon::TopologicalElement;
-    ApplyElement<TE::F1, false>(md_in, md_out);
-    ApplyElement<TE::F2, false>(md_in, md_out);
-    ApplyElement<TE::F3, false>(md_in, md_out);
-    return parthenon::TaskStatus::complete;
+    return tl.AddTask(depends_on, &ElementPoissonEquation::Apply<false>, this, md_in,
+                      md_out);
   }
 
   // The diagonal is exact, since there are no flux corrections
   parthenon::TaskStatus SetDiagonal(std::shared_ptr<parthenon::MeshData<Real>> &md_mat,
                                     std::shared_ptr<parthenon::MeshData<Real>> &md_diag) {
-    using TE = parthenon::TopologicalElement;
-    ApplyElement<TE::F1, true>(md_diag, md_diag);
-    ApplyElement<TE::F2, true>(md_diag, md_diag);
-    ApplyElement<TE::F3, true>(md_diag, md_diag);
-    return parthenon::TaskStatus::complete;
+    return Apply<true>(md_diag, md_diag);
   }
 
   // Store A.in in out, or the diagonal of A in out if diagonal is true
-  template <parthenon::TopologicalElement te, bool diagonal>
+  template <bool diagonal>
+  parthenon::TaskStatus Apply(std::shared_ptr<parthenon::MeshData<Real>> &md_in,
+                              std::shared_ptr<parthenon::MeshData<Real>> &md_out) {
+    static auto desc = parthenon::MakePackDescriptor<var_t>(md_in.get());
+    static const auto tt =
+        parthenon::solvers::utils::FieldsTopologicalType(md_in.get(), desc);
+    auto pack_in = desc.GetPack(md_in.get());
+    auto pack_out = desc.GetPack(md_out.get());
+    parthenon::solvers::utils::ForEachElement(tt, [&](auto el) {
+      ApplyElement<decltype(el)::value, diagonal>(md_in, pack_in, pack_out);
+    });
+    return parthenon::TaskStatus::complete;
+  }
+
+  template <parthenon::TopologicalElement te, bool diagonal, class pack_t>
   void ApplyElement(std::shared_ptr<parthenon::MeshData<Real>> &md_in,
-                    std::shared_ptr<parthenon::MeshData<Real>> &md_out) {
+                    const pack_t &pack_in, const pack_t &pack_out) {
     using namespace parthenon;
     const int ndim = md_in->GetMeshPointer()->ndim;
     IndexRange ib = md_in->GetBoundsI(IndexDomain::interior, te);
     IndexRange jb = md_in->GetBoundsJ(IndexDomain::interior, te);
     IndexRange kb = md_in->GetBoundsK(IndexDomain::interior, te);
 
-    static auto desc = parthenon::MakePackDescriptor<var_t>(md_in.get());
-    auto pack_in = desc.GetPack(md_in.get());
-    auto pack_out = desc.GetPack(md_out.get());
     const Real a = alpha;
     const bool fixed_boundary = dirichlet;
-    // Offset of the neighbor across the faces normal to te, and the index of the first
-    // and last of those faces in the block
-    constexpr int dir = static_cast<int>(te) % 3;
-    const IndexRange nb = dir == 0 ? ib : (dir == 1 ? jb : kb);
+    // Whether the element lies on the block faces normal to each direction
+    constexpr bool offi = TopologicalOffsetI(te);
+    constexpr bool offj = TopologicalOffsetJ(te);
+    constexpr bool offk = TopologicalOffsetK(te);
     parthenon::par_for(
-        "FacePoissonAx", 0, pack_in.GetNBlocks() - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
-        KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        "ElementPoissonAx", 0, pack_in.GetNBlocks() - 1, kb.s, kb.e, jb.s, jb.e, ib.s,
+        ib.e, KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
           if (fixed_boundary) {
-            const int n = dir == 0 ? i : (dir == 1 ? j : k);
-            const int off = (n == nb.s) ? -1 : ((n == nb.e) ? 1 : 0);
-            if (off != 0 &&
-                pack_in.IsPhysicalBoundary(b, (dir == 2) * off, (dir == 1) * off,
-                                           (dir == 0) * off)) {
+            // Offset of the neighbor across the block face that the element lies on in
+            // a direction, if any
+            auto off = [](const bool on, const IndexRange &nb, const int n) {
+              return on ? ((n == nb.s) ? -1 : ((n == nb.e) ? 1 : 0)) : 0;
+            };
+            const int oi = off(offi, ib, i);
+            const int oj = off(offj && ndim > 1, jb, j);
+            const int ok = off(offk && ndim > 2, kb, k);
+            if ((oi != 0 && pack_in.IsPhysicalBoundary(b, 0, 0, oi)) ||
+                (oj != 0 && pack_in.IsPhysicalBoundary(b, 0, oj, 0)) ||
+                (ok != 0 && pack_in.IsPhysicalBoundary(b, ok, 0, 0))) {
               pack_out(b, te, var_t(), k, j, i) =
                   diagonal ? 1.0 : pack_in(b, te, var_t(), k, j, i);
               return;
@@ -128,6 +134,6 @@ class FacePoissonEquation {
   }
 };
 
-} // namespace face_poisson
+} // namespace poisson_package
 
-#endif // EXAMPLE_FACE_POISSON_FACE_POISSON_EQUATION_HPP_
+#endif // EXAMPLE_POISSON_GMG_ELEMENT_POISSON_EQUATION_HPP_

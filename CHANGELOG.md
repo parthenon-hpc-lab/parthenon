@@ -5,7 +5,7 @@
 ## Current develop
 
 ### Added (new features/APIs/variables/...)
-- [[PR XXXX]](https://github.com/parthenon-hpc-lab/parthenon/pull/XXXX) Support face and edge fields in the linear solvers, add `RestrictionFullWeighting` and the `face_poisson` example
+- [[PR XXXX]](https://github.com/parthenon-hpc-lab/parthenon/pull/XXXX) Support face and edge fields in the linear solvers, add `RestrictionFullWeighting` and face, edge and node solves to the `poisson_gmg` example
 
 ### Changed (changing behavior/API/variables/...)
 - [[PR 1446]](https://github.com/parthenon-hpc-lab/parthenon/pull/1446) Die on repeatedly receiving SIGINT

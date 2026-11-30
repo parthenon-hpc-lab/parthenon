@@ -152,15 +152,8 @@ if (ENABLE_HDF5)
   list(APPEND TEST_PROCS ${NUM_MPI_PROC_TESTING})
   list(APPEND TEST_ARGS "--driver ${PROJECT_BINARY_DIR}/example/poisson_gmg/poisson-gmg-example \
     --driver_input ${CMAKE_CURRENT_SOURCE_DIR}/test_suites/poisson_gmg/parthinput.poisson \
-    --num_steps 4")
+    --num_steps 28")
   list(APPEND EXTRA_TEST_LABELS "poisson_gmg")
-
-  list(APPEND TEST_DIRS face_poisson)
-  list(APPEND TEST_PROCS ${NUM_MPI_PROC_TESTING})
-  list(APPEND TEST_ARGS "--driver ${PROJECT_BINARY_DIR}/example/face_poisson/face-poisson-example \
-    --driver_input ${CMAKE_CURRENT_SOURCE_DIR}/test_suites/face_poisson/parthinput.face_poisson \
-    --num_steps 9")
-  list(APPEND EXTRA_TEST_LABELS "face_poisson")
 
   list(APPEND TEST_DIRS sparse_advection)
   list(APPEND TEST_PROCS ${NUM_MPI_PROC_TESTING})

@@ -18,6 +18,7 @@
 
 #include "config.hpp"
 #include "defs.hpp"
+#include "element_poisson_package.hpp"
 #include "poisson_package.hpp"
 #include "utils/error_checking.hpp"
 
@@ -31,6 +32,10 @@ using namespace parthenon;
 namespace poisson_example {
 
 void ProblemGenerator(Mesh *pm, ParameterInput *pin, MeshData<Real> *md) {
+  if (pm->packages.Get("poisson_package")->Param<std::string>("element") != "cell") {
+    poisson_package::ElementProblemGenerator(md);
+    return;
+  }
   auto pmb = md->GetBlockData(0)->GetBlockPointer();
   const int ndim = md->GetMeshPointer()->ndim;
 
@@ -103,8 +108,15 @@ void ProblemGenerator(Mesh *pm, ParameterInput *pin, MeshData<Real> *md) {
 
 Packages_t ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
   Packages_t packages;
-  auto pkg = poisson_package::Initialize(pin.get());
-  packages.Add(pkg);
+  // The topological type of u, where cell solves PoissonEquation and the others solve
+  // ElementPoissonEquation
+  const std::string element =
+      pin->GetOrAddString("poisson", "element", "cell", {"cell", "face", "edge", "node"});
+  if (element == "cell") {
+    packages.Add(poisson_package::Initialize(pin.get()));
+  } else {
+    packages.Add(poisson_package::InitializeElement(pin.get(), element));
+  }
 
   return packages;
 }
