@@ -53,7 +53,6 @@ endif()
 # compute nodes.
 set(TEST_MPIEXEC "srun" CACHE STRING "Command to launch MPI applications")
 set(TEST_NUMPROC_FLAG "-n" CACHE STRING "Flag to set number of processes")
-set(NUM_GPU_DEVICES_PER_NODE "1" CACHE STRING "4x MI250x per node with 2 GCDs each but one visible per rank")
 set(PARTHENON_ENABLE_GPU_MPI_CHECKS OFF CACHE BOOL "Disable check by default")
 
 if (${MACHINE_VARIANT} MATCHES "mpi")
