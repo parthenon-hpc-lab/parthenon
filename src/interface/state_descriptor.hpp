@@ -509,6 +509,9 @@ class StateDescriptor {
   RefinementFunctionMaps refinementFuncMaps_;
   Dictionary<MeshDataDescriptor> submeshdata_map_;
   std::map<TopologicalType, std::size_t> num_scratch_;
+
+ private:
+  bool is_resolved_ = false;
 };
 
 // Compiled once, in state_descriptor.cpp
