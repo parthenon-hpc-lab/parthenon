@@ -38,6 +38,9 @@
 
 namespace parthenon {
 
+// Declared extern in state_descriptor.hpp
+template class CallbackOrder<StateDescriptor>;
+
 #ifdef PARTHENON_WARN_NONSTANDARD_OPENPMD_NAMES
 namespace {
 void WarnOpenPMDLabel(std::string_view label, std::string_view kind,
