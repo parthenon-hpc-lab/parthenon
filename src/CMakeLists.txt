@@ -329,8 +329,6 @@ add_library(parthenon
   utils/cell_center_offsets.cpp
   utils/cell_center_offsets.hpp
   utils/change_rundir.cpp
-  utils/comms_trace.cpp
-  utils/comms_trace.hpp
   utils/communication_buffer.hpp
   utils/bump_arena.hpp
   utils/cleantypes.hpp
@@ -456,7 +454,7 @@ if (Kokkos_ENABLE_CUDA AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
    target_compile_options(parthenon PUBLIC $<$<COMPILE_LANGUAGE:CXX>:--expt-relaxed-constexpr>)
 endif()
 
-target_link_libraries(parthenon PUBLIC Kokkos::kokkos Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(parthenon PUBLIC Kokkos::kokkos Threads::Threads)
 
 if (PARTHENON_ENABLE_ASCENT)
   if (ENABLE_MPI)

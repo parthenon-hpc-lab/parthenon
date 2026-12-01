@@ -33,7 +33,6 @@
 #include "interface/variable.hpp"
 #include "mesh/mesh.hpp"
 #include "mesh/meshblock.hpp"
-#include "utils/comms_trace.hpp"
 #include "utils/communication_buffer.hpp"
 
 namespace parthenon {
@@ -66,16 +65,6 @@ struct CoalescedBuffer {
   // Whether any of the variable-boundary buffers belongs to a sparse variable
   bool has_sparse{false};
 
-  // Tracing of the exchange in flight (see utils/comms_trace.hpp)
-  comms_trace::ExchangeRecord trace_rec;
-  // Stored record of the last send, whose completion time is filled in lazily
-  comms_trace::ExchangeRecord *trace_send_rec{nullptr};
-  bool trace_open{false};
-  int trace_nexchange{0};
-  double trace_last_poll{0.0};
-  void TraceOpen(double t0);
-  void TraceClose();
-
   CoalescedBuffer(bool sender, int partition_tag, int lane, int other_rank,
                   BoundaryType b_type, mpi_comm_t comm, Mesh *pmesh);
 
@@ -95,13 +84,8 @@ struct CoalescedBuffer {
   void SetReceiveSizeBounds();
 
   bool IsAvailableForWrite() {
-    const bool available = sparse_status_buffer.IsAvailableForWrite() &&
-                           coalesced_comm_buffer.IsAvailableForWrite();
-    if (available && trace_send_rec != nullptr) {
-      if (comms_trace::Recording()) trace_send_rec->t[4] = comms_trace::Now();
-      trace_send_rec = nullptr;
-    }
-    return available;
+    return sparse_status_buffer.IsAvailableForWrite() &&
+           coalesced_comm_buffer.IsAvailableForWrite();
   }
 
   ParArray1DRaw<BndId> &GetBndIdsOnDevice(const std::set<Uid_t> &vars,
@@ -189,9 +173,6 @@ struct CoalescedComms {
   void ReceiveBufferInfo();
   // Non-blocking version of ReceiveBufferInfo, returns true once all info has arrived
   bool TryReceiveBufferInfo();
-
-  // Print the size and number of all coalesced messages sent by every rank. Collective.
-  void PrintCensus();
 
   void PackAndSend(MeshData<Real> *pmd, BoundaryType b_type);
 
