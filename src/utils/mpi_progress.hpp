@@ -33,23 +33,60 @@
 #ifndef UTILS_MPI_PROGRESS_HPP_
 #define UTILS_MPI_PROGRESS_HPP_
 
+#include <atomic>
+#include <string>
+#include <thread>
+
+#include "parthenon_mpi.hpp"
+
 namespace parthenon {
-namespace mpi_progress {
 
-// Initialize MPI (if it is not initialized already), requesting MPI_THREAD_MULTIPLE if
-// the progress thread is requested. Returns the MPI error code.
-int InitMPI(int *argc, char ***argv);
+// There is one progress thread per process, owned by the singleton instance.
+class MPIProgressThread {
+ public:
+  static MPIProgressThread &Instance();
 
-// Start the progress thread if it was requested and MPI supports it. Collective.
-void Start();
+  MPIProgressThread(const MPIProgressThread &) = delete;
+  MPIProgressThread &operator=(const MPIProgressThread &) = delete;
 
-// Stop the progress thread (if running) and print its statistics. Collective if the
-// thread was started.
-void Stop();
+  // Initialize MPI (if it is not initialized already), requesting MPI_THREAD_MULTIPLE if
+  // the progress thread is requested. Returns the MPI error code.
+  int InitMPI(int *argc, char ***argv);
 
-bool Running();
+  // Start the progress thread if it was requested and MPI supports it. Collective.
+  void Start();
 
-} // namespace mpi_progress
+  // Stop the progress thread (if running) and print its statistics. Collective if the
+  // thread was started.
+  void Stop();
+
+  bool Running() const { return running_; }
+
+ private:
+  MPIProgressThread() = default;
+  // Joins the thread if Stop was never called, without calling MPI
+  ~MPIProgressThread();
+
+  void ReadEnvironment();
+  void ChooseCPU();
+  void Loop();
+
+  bool requested_{false};
+  int interval_us_{0};
+  std::string cpu_setting_{"auto"};
+  int pinned_cpu_{-1};
+  bool removed_from_main_{false};
+
+  std::thread thread_;
+  std::atomic<bool> running_{false};
+  std::atomic<bool> stop_{false};
+  long long iterations_{0}; // written by the progress thread, read after join
+  double t_start_{0.0};
+#ifdef MPI_PARALLEL
+  MPI_Comm comm_{MPI_COMM_NULL};
+#endif
+};
+
 } // namespace parthenon
 
 #endif // UTILS_MPI_PROGRESS_HPP_
