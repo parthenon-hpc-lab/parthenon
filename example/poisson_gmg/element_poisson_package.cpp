@@ -184,20 +184,24 @@ void ElementProblemGenerator(MeshData<Real> *md) {
   }
 }
 
+template <TopologicalElement te, class pack_t>
+void StoreElementErrorElement(MeshData<Real> *md, const pack_t &pack) {
+  IndexRange ib = md->GetBoundsI(IndexDomain::interior, te);
+  IndexRange jb = md->GetBoundsJ(IndexDomain::interior, te);
+  IndexRange kb = md->GetBoundsK(IndexDomain::interior, te);
+  parthenon::par_for(
+      "ElementPoisson::StoreError", 0, pack.GetNBlocks() - 1, kb.s, kb.e, jb.s, jb.e,
+      ib.s, ib.e, KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
+        pack(b, te, exact(), k, j, i) -= pack(b, te, u(), k, j, i);
+      });
+}
+
 TaskStatus StoreElementError(std::shared_ptr<MeshData<Real>> &md) {
   static auto desc = MakePackDescriptor<u, exact>(md.get());
   static const auto tt = solvers::utils::FieldsTopologicalType(md.get(), desc);
   auto pack = desc.GetPack(md.get());
   solvers::utils::ForEachElement(tt, [&](auto el) {
-    constexpr auto te = decltype(el)::value;
-    IndexRange ib = md->GetBoundsI(IndexDomain::interior, te);
-    IndexRange jb = md->GetBoundsJ(IndexDomain::interior, te);
-    IndexRange kb = md->GetBoundsK(IndexDomain::interior, te);
-    parthenon::par_for(
-        "ElementPoisson::StoreError", 0, pack.GetNBlocks() - 1, kb.s, kb.e, jb.s, jb.e,
-        ib.s, ib.e, KOKKOS_LAMBDA(const int b, const int k, const int j, const int i) {
-          pack(b, te, exact(), k, j, i) -= pack(b, te, u(), k, j, i);
-        });
+    StoreElementErrorElement<decltype(el)::value>(md.get(), pack);
   });
   return TaskStatus::complete;
 }

@@ -115,7 +115,7 @@ class ElementPoissonEquation {
           const Real idx1 = 1.0 / coords.template Dxc<X1DIR>(k, j, i);
           const Real idx2 = 1.0 / coords.template Dxc<X2DIR>(k, j, i);
           const Real idx3 = 1.0 / coords.template Dxc<X3DIR>(k, j, i);
-          if constexpr (diagonal) {
+          if (diagonal) {
             Real d = 2.0 * idx1 * idx1;
             if (ndim > 1) d += 2.0 * idx2 * idx2;
             if (ndim > 2) d += 2.0 * idx3 * idx3;

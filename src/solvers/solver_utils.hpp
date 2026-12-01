@@ -215,14 +215,17 @@ KOKKOS_FORCEINLINE_FUNCTION bool
 IsOwnedElement(const pack_t &pack, const int b, const IndexRange &kb,
                const IndexRange &jb, const IndexRange &ib, const int k, const int j,
                const int i) {
-  if constexpr (el == TopologicalElement::CC) return true;
-  constexpr bool offi = TopologicalOffsetI(el);
-  constexpr bool offj = TopologicalOffsetJ(el);
-  constexpr bool offk = TopologicalOffsetK(el);
-  const int oi = offi ? (i == ib.e) - (i == ib.s) : 0;
-  const int oj = offj ? (j == jb.e) - (j == jb.s) : 0;
-  const int ok = offk ? (k == kb.e) - (k == kb.s) : 0;
-  return pack.IsOwned(b, ok, oj, oi);
+  if constexpr (el == TopologicalElement::CC) {
+    return true;
+  } else {
+    constexpr bool offi = TopologicalOffsetI(el);
+    constexpr bool offj = TopologicalOffsetJ(el);
+    constexpr bool offk = TopologicalOffsetK(el);
+    const int oi = offi ? (i == ib.e) - (i == ib.s) : 0;
+    const int oj = offj ? (j == jb.e) - (j == jb.s) : 0;
+    const int ok = offk ? (k == kb.e) - (k == kb.s) : 0;
+    return pack.IsOwned(b, ok, oj, oi);
+  }
 }
 
 // Number of interior elements of type el on a block that the block owns, so that the sum
@@ -334,7 +337,6 @@ void SetToZeroElement(const pack_t &pack) {
       scratch_size_in_bytes, scratch_level, 0, pack.GetNBlocks() - 1,
       KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b) {
         auto cb = GetIndexShape(pack(b, te, 0), ng);
-        const auto &coords = pack.GetCoordinates(b);
         IndexRange ib = cb.GetBoundsI(IndexDomain::interior, te);
         IndexRange jb = cb.GetBoundsJ(IndexDomain::interior, te);
         IndexRange kb = cb.GetBoundsK(IndexDomain::interior, te);
