@@ -1336,26 +1336,18 @@ void Mesh::BuildAndRegisterCommBuffers_() {
   boundary_comm_map.clear();
   pcoalesced_comms->clear();
 
-  // JMM: Estimates about chunk size, pre-allocation, etc., are tuned to
-  // all blocks on a rank, so we use the base partition.
-
-  // TODO(JMM): I don't like that we need to add base with the base
-  // partition here. We shouldn't have to, but I don't know how to fix
-  // it without a refactor.
-  BuildBoundaryBuffers(mesh_data.Add("base", GetBasePartition()));
-  if (do_coalesced_comms) RegisterCoalescedComms(this);
+  BuildBoundaryBuffers(this);
 
   if (multigrid) { // But... multigrid is sufficiently hairy that I'm
                    // going to let LFR figure this one out later.
     for (int gmg_level = GetGMGMinLevel(); gmg_level <= GetGMGMaxLevel(); ++gmg_level) {
       for (auto &partition : GetMultigridBlockPartitions(gmg_level)) {
         auto &mdg = mesh_data.Add("base", partition);
-        BuildBoundaryBuffers(mdg);
-        BuildGMGBoundaryBuffers(mdg);
-        if (do_coalesced_comms) {
-          RegisterCoalescedComms(mdg);
-          RegisterCoalescedCommsGMG(mdg);
-        }
+        BuildBuffers<BoundaryType::any, BoundaryType::flxcor_send,
+                     BoundaryType::flxcor_recv, BoundaryType::gmg_same,
+                     BoundaryType::gmg_prolongate_send, BoundaryType::gmg_prolongate_recv,
+                     BoundaryType::gmg_restrict_send, BoundaryType::gmg_restrict_recv>(
+            mdg);
       }
     }
   }

@@ -191,78 +191,43 @@ void RegisterCoalescedCommsSubset(std::shared_ptr<MeshData<Real>> &md) {
 
 } // namespace
 
-TaskStatus BuildBoundaryBuffers(std::shared_ptr<MeshData<Real>> &md) {
+template <BoundaryType... BTYPES>
+TaskStatus BuildBuffers(std::shared_ptr<MeshData<Real>> &md) {
   PARTHENON_INSTRUMENT
   Mesh *pmesh = md->GetMeshPointer();
-
-  BuildBoundaryBufferSubset<BoundaryType::any>(md, pmesh->boundary_comm_map);
-  BuildBoundaryBufferSubset<BoundaryType::flxcor_send>(md, pmesh->boundary_comm_map);
-  BuildBoundaryBufferSubset<BoundaryType::flxcor_recv>(md, pmesh->boundary_comm_map);
-
+  (BuildBoundaryBufferSubset<BTYPES>(md, pmesh->boundary_comm_map), ...);
+  if (pmesh->do_coalesced_comms) (RegisterCoalescedCommsSubset<BTYPES>(md), ...);
   return TaskStatus::complete;
 }
 
-TaskStatus BuildGMGBoundaryBuffers(std::shared_ptr<MeshData<Real>> &md) {
+template TaskStatus
+BuildBuffers<BoundaryType::any, BoundaryType::flxcor_send, BoundaryType::flxcor_recv,
+             BoundaryType::gmg_same, BoundaryType::gmg_prolongate_send,
+             BoundaryType::gmg_prolongate_recv, BoundaryType::gmg_restrict_send,
+             BoundaryType::gmg_restrict_recv>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+BuildBuffers<BoundaryType::remesh_send>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+BuildBuffers<BoundaryType::remesh_recv>(std::shared_ptr<MeshData<Real>> &);
+
+TaskStatus BuildBoundaryBuffers(Mesh *pmesh) {
   PARTHENON_INSTRUMENT
-  Mesh *pmesh = md->GetMeshPointer();
-
-  BuildBoundaryBufferSubset<BoundaryType::gmg_same>(md, pmesh->boundary_comm_map);
-  BuildBoundaryBufferSubset<BoundaryType::gmg_prolongate_send>(md,
-                                                               pmesh->boundary_comm_map);
-  BuildBoundaryBufferSubset<BoundaryType::gmg_prolongate_recv>(md,
-                                                               pmesh->boundary_comm_map);
-  BuildBoundaryBufferSubset<BoundaryType::gmg_restrict_send>(md,
-                                                             pmesh->boundary_comm_map);
-  BuildBoundaryBufferSubset<BoundaryType::gmg_restrict_recv>(md,
-                                                             pmesh->boundary_comm_map);
-
-  return TaskStatus::complete;
-}
-
-TaskStatus RegisterCoalescedComms(std::shared_ptr<MeshData<Real>> &md) {
-  PARTHENON_INSTRUMENT
-
-  RegisterCoalescedCommsSubset<BoundaryType::any>(md);
-  RegisterCoalescedCommsSubset<BoundaryType::flxcor_send>(md);
-  RegisterCoalescedCommsSubset<BoundaryType::flxcor_recv>(md);
-
-  return TaskStatus::complete;
-}
-
-TaskStatus RegisterCoalescedCommsGMG(std::shared_ptr<MeshData<Real>> &md) {
-  PARTHENON_INSTRUMENT
-
-  RegisterCoalescedCommsSubset<BoundaryType::gmg_same>(md);
-  RegisterCoalescedCommsSubset<BoundaryType::gmg_prolongate_send>(md);
-  RegisterCoalescedCommsSubset<BoundaryType::gmg_prolongate_recv>(md);
-  RegisterCoalescedCommsSubset<BoundaryType::gmg_restrict_send>(md);
-  RegisterCoalescedCommsSubset<BoundaryType::gmg_restrict_recv>(md);
-
-  return TaskStatus::complete;
-}
-
-TaskStatus BuildRemeshSendBuffers(std::shared_ptr<MeshData<Real>> &md_old) {
-  PARTHENON_INSTRUMENT
-  Mesh *pmesh = md_old->GetMeshPointer();
-  BuildBoundaryBufferSubset<BoundaryType::remesh_send>(md_old, pmesh->boundary_comm_map);
-  if (pmesh->do_coalesced_comms)
-    RegisterCoalescedCommsSubset<BoundaryType::remesh_send>(md_old);
-  return TaskStatus::complete;
-}
-
-TaskStatus BuildRemeshReceiveBuffers(std::shared_ptr<MeshData<Real>> &md_new) {
-  PARTHENON_INSTRUMENT
-  Mesh *pmesh = md_new->GetMeshPointer();
-  BuildBoundaryBufferSubset<BoundaryType::remesh_recv>(md_new, pmesh->boundary_comm_map);
-  if (pmesh->do_coalesced_comms)
-    RegisterCoalescedCommsSubset<BoundaryType::remesh_recv>(md_new);
-  return TaskStatus::complete;
-}
-
-TaskStatus RegisterCoalescedComms(Mesh *pmesh) {
-  for (auto &partition : pmesh->GetDefaultBlockPartitions()) {
-    auto &md = pmesh->mesh_data.Add("base", partition);
-    RegisterCoalescedComms(md);
+  // JMM: Estimates about chunk size, pre-allocation, etc., are tuned to all blocks on a
+  // rank, so the buffers are built on the base partition. Coalesced comms identify a
+  // MeshData by its partition, so they are registered on the default partitions.
+  // TODO(JMM): I don't like that we need to add base with the base partition here. We
+  // shouldn't have to, but I don't know how to fix it without a refactor.
+  auto &md_base = pmesh->mesh_data.Add("base", pmesh->GetBasePartition());
+  BuildBoundaryBufferSubset<BoundaryType::any>(md_base, pmesh->boundary_comm_map);
+  BuildBoundaryBufferSubset<BoundaryType::flxcor_send>(md_base, pmesh->boundary_comm_map);
+  BuildBoundaryBufferSubset<BoundaryType::flxcor_recv>(md_base, pmesh->boundary_comm_map);
+  if (pmesh->do_coalesced_comms) {
+    for (auto &partition : pmesh->GetDefaultBlockPartitions()) {
+      auto &md = pmesh->mesh_data.Add("base", partition);
+      RegisterCoalescedCommsSubset<BoundaryType::any>(md);
+      RegisterCoalescedCommsSubset<BoundaryType::flxcor_send>(md);
+      RegisterCoalescedCommsSubset<BoundaryType::flxcor_recv>(md);
+    }
   }
   return TaskStatus::complete;
 }

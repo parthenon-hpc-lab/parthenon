@@ -78,7 +78,8 @@ MeshBlock::Make(int igid, int ilid, LogicalLocation iloc, RegionSize input_block
 void MeshBlock::AllocateDeferred(ParameterInput *pin) {
   if (!allocation_deferred_) return;
   allocation_deferred_ = false;
-  // Allocate what MeshBlockData would have allocated on construction
+  // Dense variables, sparse variables that are always allocated on new blocks, and the
+  // application data
   auto &real_container = meshblock_data.Get();
   for (auto &v : real_container->GetVariableVector()) {
     if (!Globals::sparse_config.enabled || !v->IsSparse())
@@ -100,7 +101,9 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
                            std::shared_ptr<StateDescriptor> resolved_packages, int igflag,
                            double icost, bool defer_allocation) {
   exec_space = DevExecSpace();
-  allocation_deferred_ = defer_allocation;
+  // Variables are created without data and allocated by AllocateDeferred, either at the
+  // end of Initialize or later by the caller, so both cases allocate the same way
+  allocation_deferred_ = true;
   pmy_mesh = pm;
   loc = iloc;
   block_size = input_block;
@@ -212,11 +215,8 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
     }
   }
 
-  // Create user mesh data
-  // InitMeshBlockUserData(pin);
-  if (InitApplicationMeshBlockData != nullptr && !allocation_deferred_) {
-    app = InitApplicationMeshBlockData(this, pin);
-  }
+  // Allocate variable and user mesh data
+  if (!defer_allocation) AllocateDeferred(pin);
 }
 
 //----------------------------------------------------------------------------------------

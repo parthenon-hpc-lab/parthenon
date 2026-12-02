@@ -232,6 +232,34 @@ template TaskStatus SendBoundBufsWithRestrictOption<BoundaryType::remesh_send>(
     std::shared_ptr<MeshData<Real>> &, bool);
 
 template <BoundaryType bound_type>
+TaskStatus SendBoundBufsComplete(std::shared_ptr<MeshData<Real>> &md) {
+  Mesh *pmesh = md->GetMeshPointer();
+  auto &cache = md->GetBvarsCache().GetSubCache(bound_type, true);
+  bool done = std::all_of(cache.buf_vec.begin(), cache.buf_vec.end(),
+                          [](auto pbuf) { return pbuf->IsAvailableForWrite(); });
+  if (pmesh->do_coalesced_comms)
+    done = pmesh->pcoalesced_comms->IsAvailableForWrite(md.get(), bound_type) && done;
+  return done ? TaskStatus::complete : TaskStatus::incomplete;
+}
+
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::any>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::local>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::nonlocal>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::gmg_restrict_send>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus SendBoundBufsComplete<BoundaryType::gmg_prolongate_send>(
+    std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::flxcor_send>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::gmg_same>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::remesh_send>(std::shared_ptr<MeshData<Real>> &);
+
+template <BoundaryType bound_type>
 TaskStatus StartReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md) {
   PARTHENON_INSTRUMENT
   Mesh *pmesh = md->GetMeshPointer();
@@ -285,6 +313,8 @@ TaskStatus ReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md) {
   // inside MPI, so if we leave the exchange with sends in flight the receiving rank
   // can be stalled until we next call MPI. Remesh transfers send from a different
   // MeshData than they receive into, so the remesh driver has to wait on those instead.
+  // Running the MPI progress thread (PARTHENON_MPI_PROGRESS_US) may make this wait
+  // unnecessary.
   if (coal_comm && all_received && pmesh->coalesced_wait_for_sends &&
       !IsRemeshTransfer(bound_type))
     all_received = pmesh->pcoalesced_comms->IsAvailableForWrite(
