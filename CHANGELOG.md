@@ -5,7 +5,7 @@
 ## Current develop
 
 ### Added (new features/APIs/variables/...)
-- [[PR 1507]](https://github.com/parthenon-hpc-lab/parthenon/pull/1507) Support face and edge fields in the linear solvers, add `RestrictionFullWeighting` and face, edge and node solves to the `poisson_gmg` example
+- [[PR 1507]](https://github.com/parthenon-hpc-lab/parthenon/pull/1507) Support face and edge fields in the linear solvers, add `RestrictionFullWeighting` and face, edge and node solves to the `poisson_gmg` example, and an all-direction `make_flux_pack_view(idx_range, pack)` indexed by topological element
 
 ### Changed (changing behavior/API/variables/...)
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
