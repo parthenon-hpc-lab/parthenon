@@ -71,6 +71,14 @@ KOKKOS_FORCEINLINE_FUNCTION void par_for_inner(const team_mbr_t &team_member,
 std::array<IndexShape, 3> GetIndexShapes(const int nx1, const int nx2, const int nx3,
                                          bool multilevel, const Mesh *pmesh);
 
+// Variables whose state is carried across a remesh. This defines MeshBlock::vars_cc_ and
+// the variables that remesh communication loops over.
+template <class V>
+inline bool IsRemeshedVariable(const V &v) {
+  return v->IsSet(Metadata::Independent) || v->IsSet(Metadata::FillGhost) ||
+         v->IsSet(Metadata::ForceRemeshComm);
+}
+
 //----------------------------------------------------------------------------------------
 //! \class MeshBlock
 //! \brief data/functions associated with a single block
@@ -92,7 +100,13 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
   Make(int igid, int ilid, LogicalLocation iloc, RegionSize input_block,
        BoundaryFlag *input_bcs, Mesh *pm, ParameterInput *pin, ApplicationInput *app_in,
        Packages_t &packages, std::shared_ptr<StateDescriptor> resolved_packages,
-       int igflag, double icost = 1.0);
+       int igflag, double icost = 1.0, bool defer_allocation = false);
+
+  // A block made with defer_allocation has all of its variables, but none of their data
+  // and no application data. This allows setting up communication with the block
+  // before paying for allocation. AllocateDeferred makes it a complete block.
+  bool AllocationDeferred() const { return allocation_deferred_; }
+  void AllocateDeferred(ParameterInput *pin);
 
   // Kokkos execution space for this MeshBlock
   DevExecSpace exec_space;
@@ -200,6 +214,11 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
   }
   const std::vector<NeighborBlock> &GetGMGFinerNeighbors() const {
     return gmg_finer_neighbors;
+  }
+  // Blocks on the other side of a remesh (new blocks for an old block, old blocks for a
+  // new block) that overlap this block in space; only populated during remeshing
+  const std::vector<NeighborBlock> &GetRemeshNeighbors() const {
+    return remesh_neighbors;
   }
   const std::vector<NeighborBlock> &GetGMGSelfNeighbors() const {
     return gmg_self_neighbors;
@@ -469,6 +488,7 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
   std::vector<std::shared_ptr<Variable<Real>>> vars_cc_;
 
   bool is_leaf_ll_{true};
+  bool allocation_deferred_{false};
 
   // Initializer to set up a meshblock called with the default constructor
   // This is necessary because the back pointers can't be set up until
@@ -477,7 +497,7 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
                   BoundaryFlag *input_bcs, Mesh *pm, ParameterInput *pin,
                   ApplicationInput *app_in, Packages_t &packages,
                   std::shared_ptr<StateDescriptor> resolved_packages, int igflag,
-                  double icost = 1.0);
+                  double icost = 1.0, bool defer_allocation = false);
 
   void InitializeIndexShapesImpl(const int nx1, const int nx2, const int nx3,
                                  bool init_coarse, bool multilevel);
@@ -513,6 +533,7 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
   std::vector<NeighborBlock> gmg_same_neighbors;
   std::vector<NeighborBlock> gmg_finer_neighbors;
   std::vector<NeighborBlock> gmg_self_neighbors;
+  std::vector<NeighborBlock> remesh_neighbors;
 
   bool has_coarser_neighbors_ = false;
 };

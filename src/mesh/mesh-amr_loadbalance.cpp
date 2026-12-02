@@ -26,11 +26,15 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -38,277 +42,105 @@
 #include "parthenon_mpi.hpp"
 
 #include "bvals/boundary_conditions.hpp"
+#include "bvals/comms/bvals_in_one.hpp"
+#include "bvals/comms/coalesced_buffers.hpp"
 #include "defs.hpp"
 #include "globals.hpp"
+#include "interface/mesh_data.hpp"
 #include "interface/update.hpp"
+#include "mesh/forest/block_ownership.hpp"
 #include "mesh/mesh.hpp"
+#include "mesh/mesh_layout.hpp"
 #include "mesh/mesh_neighbors.hpp"
 #include "mesh/mesh_refinement.hpp"
 #include "mesh/meshblock.hpp"
 #include "mesh/swarm_amr_remesh.hpp"
 #include "parthenon_arrays.hpp"
+#include "tasks/tasks.hpp"
 #include "utils/error_checking.hpp"
 
 namespace parthenon {
 
-#ifdef MPI_PARALLEL
+namespace {
+
+// Wait for all outstanding boundary communication to finish, then discard every
+// communication buffer, coalesced message structure, and tag. Remesh communication
+// builds its own (temporary) channels on top of an empty communication infrastructure,
+// and the ordinary halo infrastructure is rebuilt for the new mesh afterwards.
+void ResetCommunicationInfrastructure(Mesh *pmesh) {
+  bool can_delete;
+  std::int64_t test_iters = 0;
+  constexpr std::int64_t max_it = 1e10;
+  do {
+    can_delete = true;
+    for (auto &[k, comm] : pmesh->boundary_comm_map) {
+      can_delete = comm.IsSafeToDelete() && can_delete;
+    }
+    test_iters++;
+  } while (!can_delete && test_iters < max_it);
+  PARTHENON_REQUIRE(test_iters < max_it,
+                    "Too many iterations waiting to delete communication buffers.");
+  pmesh->boundary_comm_map.clear();
+  pmesh->pcoalesced_comms->clear();
+  pmesh->tag_map.clear();
+}
+
+} // namespace
+
 //----------------------------------------------------------------------------------------
-//! \fn int CreateAMRMPITag(int lid, int ox1, int ox2, int ox3)
-//  \brief calculate an MPI tag for AMR block transfer
-// tag = local id of destination (remaining bits) + ox1(1 bit) + ox2(1 bit) + ox3(1 bit)
-//       + physics(5 bits)
+// \brief Connect old blocks on this rank to the new blocks overlapping them (stored on
+// the old blocks) and new blocks nbs..nbe to the old blocks overlapping them (returned,
+// indexed by gid - nbs, since the new blocks don't exist yet). Blocks reused in place
+// get no channels.
 
-int CreateAMRMPITag(int lid, std::optional<LogicalLocation> loc = {}) {
-  // the trailing zero is used as "id" to indicate an AMR related tag
-  int tag = lid << 8;
-  if (loc) {
-    auto offsets = (*loc).GetLocationInParent();
-    tag = tag | (offsets[0] << 7) | (offsets[1] << 6) | (offsets[2] << 5) | 0;
-  }
-  return tag;
-}
+std::vector<std::vector<NeighborBlock>>
+Mesh::SetRemeshNeighbors_(const BlockList_t &old_blocks, int onbs, int nbs, int nbe,
+                          const MeshLayout &old_layout, const MeshLayout &new_layout,
+                          const MeshLayoutOverlap &overlap) {
+  const auto make_nb = [this](const LogicalLocation &loc, int rank, int gid) {
+    NeighborBlock nb(this, loc, loc, rank, gid, Kokkos::Array<int, 3>{0, 0, 0}, 0, 0, 0,
+                     0, 0);
+    nb.remesh_transfer = true;
+    return nb;
+  };
+  for (auto &pmb : old_blocks)
+    pmb->remesh_neighbors.clear();
 
-MPI_Request SendCoarseToFine(int lid_recv, int dest_rank, const LogicalLocation &fine_loc,
-                             Variable<Real> *var, Mesh *pmesh) {
-  MPI_Request req;
-  MPI_Comm comm = pmesh->GetMPIComm(var->label());
-  int tag = CreateAMRMPITag(lid_recv, fine_loc);
-  if (var->IsAllocated()) {
-    PARTHENON_MPI_CHECK(MPI_Isend(var->data.data(), var->data.size(), MPI_PARTHENON_REAL,
-                                  dest_rank, tag, comm, &req));
-  } else {
-    PARTHENON_MPI_CHECK(
-        MPI_Isend(var->data.data(), 0, MPI_PARTHENON_REAL, dest_rank, tag, comm, &req));
-  }
-  return req;
-}
-#endif
-
-bool TryRecvCoarseToFine(int lid_recv, int send_rank, const LogicalLocation &fine_loc,
-                         Variable<Real> *var_in, Variable<Real> *var, MeshBlock *pmb,
-                         Mesh *pmesh) {
-  int test = 1;
-#ifdef MPI_PARALLEL
-  MPI_Comm comm = pmesh->GetMPIComm(var->label());
-  int tag = CreateAMRMPITag(lid_recv, fine_loc);
-  MPI_Status status;
-  PARTHENON_MPI_CHECK(MPI_Iprobe(send_rank, tag, comm, &test, &status));
-#endif
-  if (test) {
-    int size = var_in->IsAllocated();
-#ifdef MPI_PARALLEL
-    PARTHENON_MPI_CHECK(MPI_Get_count(&status, MPI_PARTHENON_REAL, &size));
-#endif
-    if (size > 0) {
-      if (!pmb->IsAllocated(var->label())) pmb->AllocateSparse(var->label());
-      auto fb = var_in->data;
-#ifdef MPI_PARALLEL
-      PARTHENON_MPI_CHECK(MPI_Recv(var->data.data(), var->data.size(), MPI_PARTHENON_REAL,
-                                   send_rank, tag, comm, MPI_STATUS_IGNORE));
-      fb = var->data;
-#endif
-      auto cb = var->coarse_s;
-      const int nt = fb.GetDim(6) - 1;
-      const int nu = fb.GetDim(5) - 1;
-      const int nv = fb.GetDim(4) - 1;
-
-      auto &cellbounds = var->IsSet(Metadata::Fine) ? pmb->f_cellbounds : pmb->cellbounds;
-      auto &c_cellbounds =
-          var->IsSet(Metadata::Fine) ? pmb->cellbounds : pmb->c_cellbounds;
-      for (auto te : var->GetTopologicalElements()) {
-        const auto te_entire = var->IsSet(Metadata::CellMemAligned) ? TE::CC : te;
-        IndexRange ib = c_cellbounds.GetBoundsI(IndexDomain::entire, te_entire);
-        IndexRange jb = c_cellbounds.GetBoundsJ(IndexDomain::entire, te_entire);
-        IndexRange kb = c_cellbounds.GetBoundsK(IndexDomain::entire, te_entire);
-
-        IndexRange ib_int = cellbounds.GetBoundsI(IndexDomain::interior, te);
-        IndexRange jb_int = cellbounds.GetBoundsJ(IndexDomain::interior, te);
-        IndexRange kb_int = cellbounds.GetBoundsK(IndexDomain::interior, te);
-
-        const auto [ox1, ox2, ox3] = fine_loc.GetLocationInParent();
-        const int ks = (ox3 == 0) ? 0 : (kb_int.e - kb_int.s + 1) / 2;
-        const int js = (ox2 == 0) ? 0 : (jb_int.e - jb_int.s + 1) / 2;
-        const int is = (ox1 == 0) ? 0 : (ib_int.e - ib_int.s + 1) / 2;
-        const int idx_te = static_cast<int>(te) % 3;
-        parthenon::par_for(
-            PARTHENON_AUTO_LABEL, 0, nt, 0, nu, 0, nv, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
-            KOKKOS_LAMBDA(const int t, const int u, const int v, const int k, const int j,
-                          const int i) {
-              cb(idx_te, t, u, v, k, j, i) = fb(idx_te, t, u, v, k + ks, j + js, i + is);
-            });
-      }
-    } else {
-      if (pmb->IsAllocated(var->label()) &&
-          !var->metadata().IsSet(Metadata::ForceAllocOnNewBlocks))
-        pmb->DeallocateSparse(var->label());
-#ifdef MPI_PARALLEL
-      PARTHENON_MPI_CHECK(MPI_Recv(var->data.data(), 0, MPI_PARTHENON_REAL, send_rank,
-                                   tag, comm, MPI_STATUS_IGNORE));
-#endif
+  // Senders: old blocks on this rank
+  for (int i = 0; i < old_blocks.size(); ++i) {
+    auto &pmb = old_blocks[i];
+    const int on = onbs + i;
+    // Same location on the same rank means the block object is reused as is
+    const int same = overlap.SameNewGid(on);
+    if (same >= 0 && new_layout.Rank(same) == Globals::my_rank) continue;
+    const auto new_gids = overlap.NewGids(on);
+    for (int nn = new_gids.first; nn < new_gids.end(); ++nn) {
+      pmb->remesh_neighbors.push_back(
+          make_nb(new_layout.Loc(nn), new_layout.Rank(nn), nn));
     }
   }
 
-  return test;
-}
-
-#ifdef MPI_PARALLEL
-MPI_Request SendFineToCoarse(int lid_recv, int dest_rank, const LogicalLocation &fine_loc,
-                             Variable<Real> *var, Mesh *pmesh) {
-  MPI_Request req;
-  MPI_Comm comm = pmesh->GetMPIComm(var->label());
-  int tag = CreateAMRMPITag(lid_recv, fine_loc);
-  if (var->IsAllocated()) {
-    PARTHENON_MPI_CHECK(MPI_Isend(var->coarse_s.data(), var->coarse_s.size(),
-                                  MPI_PARTHENON_REAL, dest_rank, tag, comm, &req));
-  } else {
-    PARTHENON_MPI_CHECK(MPI_Isend(var->coarse_s.data(), 0, MPI_PARTHENON_REAL, dest_rank,
-                                  tag, comm, &req));
-  }
-  return req;
-}
-#endif
-
-bool TryRecvFineToCoarse(int lid_recv, int send_rank, const LogicalLocation &fine_loc,
-                         Variable<Real> *var_in, Variable<Real> *var, MeshBlock *pmb,
-                         Mesh *pmesh) {
-  const int ndim = pmb->pmy_mesh->ndim;
-  int test = 1;
-#ifdef MPI_PARALLEL
-  MPI_Comm comm = pmesh->GetMPIComm(var->label());
-  int tag = CreateAMRMPITag(lid_recv, fine_loc);
-  MPI_Status status;
-  PARTHENON_MPI_CHECK(MPI_Iprobe(send_rank, tag, comm, &test, &status));
-#endif
-  if (test) {
-    int size = var_in->IsAllocated();
-#ifdef MPI_PARALLEL
-    PARTHENON_MPI_CHECK(MPI_Get_count(&status, MPI_PARTHENON_REAL, &size));
-#endif
-    if (size > 0) {
-      if (!pmb->IsAllocated(var->label())) pmb->AllocateSparse(var->label());
-      auto cb = var_in->coarse_s;
-#ifdef MPI_PARALLEL
-      // This has to be an MPI_Recv w/o buffering
-      PARTHENON_MPI_CHECK(MPI_Recv(var->coarse_s.data(), var->coarse_s.size(),
-                                   MPI_PARTHENON_REAL, send_rank, tag, comm,
-                                   MPI_STATUS_IGNORE));
-      cb = var->coarse_s;
-#endif
-      auto fb = var->data;
-      const int nt = fb.GetDim(6) - 1;
-      const int nu = fb.GetDim(5) - 1;
-      const int nv = fb.GetDim(4) - 1;
-
-      auto &c_cellbounds =
-          var->IsSet(Metadata::Fine) ? pmb->cellbounds : pmb->c_cellbounds;
-      for (auto te : var->GetTopologicalElements()) {
-        IndexRange ib = c_cellbounds.GetBoundsI(IndexDomain::interior, te);
-        IndexRange jb = c_cellbounds.GetBoundsJ(IndexDomain::interior, te);
-        IndexRange kb = c_cellbounds.GetBoundsK(IndexDomain::interior, te);
-        // Deal with ownership of shared elements by removing right side of index
-        // space if fine block is on the left side of a direction. I think this
-        // should work fine even if the ownership model is changed elsewhere, since
-        // the fine blocks should be consistent in their shared elements at this point
-        const auto [ox1, ox2, ox3] = fine_loc.GetLocationInParent();
-        if (ox3 == 0 && ndim > 2) kb.e -= TopologicalOffsetK(te);
-        if (ox2 == 0 && ndim > 1) jb.e -= TopologicalOffsetJ(te);
-        if (ox1 == 0) ib.e -= TopologicalOffsetI(te);
-        const int ks =
-            (ox3 == 0 || ndim < 3) ? 0 : (kb.e - kb.s + 1 - TopologicalOffsetK(te));
-        const int js =
-            (ox2 == 0 || ndim < 2) ? 0 : (jb.e - jb.s + 1 - TopologicalOffsetJ(te));
-        const int is = (ox1 == 0) ? 0 : (ib.e - ib.s + 1 - TopologicalOffsetI(te));
-        const int idx_te = static_cast<int>(te) % 3;
-        parthenon::par_for(
-            PARTHENON_AUTO_LABEL, 0, nt, 0, nu, 0, nv, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
-            KOKKOS_LAMBDA(const int t, const int u, const int v, const int k, const int j,
-                          const int i) {
-              fb(idx_te, t, u, v, k + ks, j + js, i + is) = cb(idx_te, t, u, v, k, j, i);
-            });
-      }
-      // We have to block here w/o buffering so that the write is guaranteed to be
-      // finished before another fine block that is restricted to a sub-region of
-      // this coarse block makes an MPI call and overwrites the coarse buffer.
-      Kokkos::fence();
-    } else {
-#ifdef MPI_PARALLEL
-      PARTHENON_MPI_CHECK(MPI_Recv(var->data.data(), 0, MPI_PARTHENON_REAL, send_rank,
-                                   tag, comm, MPI_STATUS_IGNORE));
-#endif
+  // Receivers: new blocks on this rank that are not reused old blocks
+  std::vector<std::vector<NeighborBlock>> new_neighbors(nbe - nbs + 1);
+  for (int nn = nbs; nn <= nbe; ++nn) {
+    auto &neighbors = new_neighbors[nn - nbs];
+    const int same = overlap.SameOldGid(nn);
+    if (same >= 0 && old_layout.Rank(same) == Globals::my_rank) continue;
+    const auto old_gids = overlap.OldGids(nn);
+    for (int on = old_gids.first; on < old_gids.end(); ++on)
+      neighbors.push_back(make_nb(old_layout.Loc(on), old_layout.Rank(on), on));
+    if (old_gids.count > 1) {
+      // A coarsened block receives from all of its daughters, which share elements in
+      // the interior of the parent; assign each shared element to a single daughter.
+      std::vector<forest::NeighborLocation> daughters;
+      for (const auto &nb : neighbors)
+        daughters.emplace_back(nb.loc, nb.loc, forest::LogicalCoordinateTransformation());
+      for (auto &nb : neighbors)
+        nb.ownership = DetermineOwnership(nb.loc, daughters, false);
     }
   }
-
-  return test;
+  return new_neighbors;
 }
-
-#ifdef MPI_PARALLEL
-MPI_Request SendSameToSame(int lid_recv, int dest_rank, Variable<Real> *var,
-                           MeshBlock *pmb, Mesh *pmesh) {
-  MPI_Request req;
-  MPI_Comm comm = pmesh->GetMPIComm(var->label());
-  int tag = CreateAMRMPITag(lid_recv);
-  if (var->IsAllocated()) {
-    // Metadata about this field also needs to be copied from this rank to the
-    // receiving rank (namely the dereference count and the dealloc_count). Not
-    // doing this can cause some subtle differences between runs of the same
-    // problem on different numbers of ranks. Rather than send individual messages,
-    // we just package these in the first two ghost zones of the block. This is ok
-    // because the AMR communication is only required to communicate the interior
-    // zones. The ghosts are communicated to prevent the need to allocate buffers,
-    // but the data in them is not required to be valid. This requires that we have
-    // at least two ghost zones.
-    PARTHENON_REQUIRE(
-        Globals::nghost > 1,
-        "AMR SameToSame communication requires blocks to have at least two ghost zones");
-    auto counter_subview = Kokkos::subview(var->data, std::make_pair(0, 2));
-    auto counter_subview_h = Kokkos::create_mirror_view(HostMemSpace(), counter_subview);
-    counter_subview_h(0) = pmb->pmr->DerefinementCount();
-    counter_subview_h(1) = var->dealloc_count;
-    Kokkos::deep_copy(counter_subview, counter_subview_h);
-
-    PARTHENON_MPI_CHECK(MPI_Isend(var->data.data(), var->data.size(), MPI_PARTHENON_REAL,
-                                  dest_rank, tag, comm, &req));
-  } else {
-    var->com_state[0] = pmb->pmr->DerefinementCount();
-    var->com_state[1] = var->dealloc_count;
-    PARTHENON_MPI_CHECK(
-        MPI_Isend(var->com_state, 2, MPI_INT, dest_rank, tag, comm, &req));
-  }
-  return req;
-}
-
-bool TryRecvSameToSame(int lid_recv, int send_rank, Variable<Real> *var, MeshBlock *pmb,
-                       Mesh *pmesh) {
-  MPI_Comm comm = pmesh->GetMPIComm(var->label());
-  int tag = CreateAMRMPITag(lid_recv);
-  int test;
-  MPI_Status status;
-  PARTHENON_MPI_CHECK(MPI_Iprobe(send_rank, tag, comm, &test, &status));
-  if (test) {
-    int size;
-    PARTHENON_MPI_CHECK(MPI_Get_count(&status, MPI_PARTHENON_REAL, &size));
-    if (size > 2) {
-      if (!pmb->IsAllocated(var->label())) pmb->AllocateSparse(var->label());
-      PARTHENON_MPI_CHECK(MPI_Recv(var->data.data(), var->data.size(), MPI_PARTHENON_REAL,
-                                   send_rank, tag, comm, MPI_STATUS_IGNORE));
-      auto counter_subview = Kokkos::subview(var->data, std::make_pair(0, 2));
-      auto counter_subview_h =
-          Kokkos::create_mirror_view_and_copy(HostMemSpace(), counter_subview);
-      pmb->pmr->DerefinementCount() = counter_subview_h(0);
-      var->dealloc_count = counter_subview_h(1);
-    } else {
-      if (pmb->IsAllocated(var->label()) &&
-          !var->metadata().IsSet(Metadata::ForceAllocOnNewBlocks))
-        pmb->DeallocateSparse(var->label());
-      PARTHENON_MPI_CHECK(
-          MPI_Recv(var->com_state, 2, MPI_INT, send_rank, tag, comm, MPI_STATUS_IGNORE));
-      pmb->pmr->DerefinementCount() = var->com_state[0];
-      var->dealloc_count = var->com_state[1];
-    }
-  }
-  return test;
-}
-#endif
 
 //----------------------------------------------------------------------------------------
 // \!fn void Mesh::LoadBalancingAndAdaptiveMeshRefinement(ParameterInput *pin)
@@ -652,165 +484,177 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
   // kill all old MeshData
   mesh_data.clear();
 
-  // compute nleaf= number of leaf MeshBlocks per refined block
-  int nleaf = 2;
-  if (!mesh_size.symmetry(X2DIR)) nleaf = 4;
-  if (!mesh_size.symmetry(X3DIR)) nleaf = 8;
-
-  // construct new lists
-  std::vector<LogicalLocation> newloc(ntot);
-  std::vector<int> newrank(ntot);
-  std::vector<double> newcost(ntot);
-  std::vector<int> newtoold(ntot);
-  std::vector<int> oldtonew(nbtotal);
-  int nbtold = nbtotal;
-  std::unordered_set<LogicalLocation> newly_refined;
+  // The old and new layouts of the mesh and how their blocks overlap
+  const MeshLayout old_layout(loclist, ranklist, costlist);
+  MeshLayout new_layout;
+  MeshLayoutOverlap overlap;
   // store old nbstart and nbend before load balancing.
   int onbs = nslist[Globals::my_rank];
   int onbe = onbs + nblist[Globals::my_rank] - 1;
 
   { // Construct new list region
     PARTHENON_INSTRUMENT
-    newloc = forest.GetMeshBlockListAndResolveGids();
+    auto newloc = forest.GetMeshBlockListAndResolveGids();
     nbtotal = newloc.size();
-    for (int ib = 0; ib < nbtotal; ++ib)
-      newtoold[ib] = forest.GetOldGid(newloc[ib]);
+    overlap = MeshLayoutOverlap(old_layout.Locs(), newloc);
 
-    // create a list mapping the previous gid to the current one
-    oldtonew[0] = 0;
-    int mb_idx = 1;
-    for (int n = 1; n < ntot; n++) {
-      if (newtoold[n] == newtoold[n - 1] + 1) { // normal
-        oldtonew[mb_idx++] = n;
-      } else if (newtoold[n] == newtoold[n - 1] + nleaf) { // derefined
-        for (int j = 0; j < nleaf - 1; j++)
-          oldtonew[mb_idx++] = n - 1;
-        oldtonew[mb_idx++] = n;
-      }
-    }
-    // fill the last block
-    for (; mb_idx < nbtold; mb_idx++)
-      oldtonew[mb_idx] = ntot - 1;
-
+    // A new block costs the same as the old block at its location or its parent, or the
+    // mean cost of its daughters
+    std::vector<double> newcost(nbtotal);
     current_level = 0;
-    for (int n = 0; n < ntot; n++) {
-      // "on" = "old n" = "old gid" = "old global MeshBlock ID"
-      int on = newtoold[n];
-      if (newloc[n].level() > current_level) // set the current max level
-        current_level = newloc[n].level();
-      if (newloc[n].level() >= loclist[on].level()) { // same or refined
-        newcost[n] = costlist[on];
-        // Keep a list of all blocks refined for below
-        if (newloc[n].level() > loclist[on].level()) {
-          newly_refined.insert(newloc[n]);
-        }
-      } else {
-        double acost = 0.0;
-        for (int l = 0; l < nleaf; l++)
-          acost += costlist[on + l];
-        newcost[n] = acost / nleaf;
-      }
+    for (int nn = 0; nn < nbtotal; nn++) {
+      if (newloc[nn].level() > current_level) // set the current max level
+        current_level = newloc[nn].level();
+      const auto old_gids = overlap.OldGids(nn);
+      double cost = 0.0;
+      for (int on = old_gids.first; on < old_gids.end(); ++on)
+        cost += old_layout.Cost(on);
+      newcost[nn] = cost / old_gids.count;
     }
-  } // Construct new list region
 
-  // Calculate new load balance
-  CalculateLoadBalance(newcost, newrank, nslist, nblist);
+    // Calculate new load balance
+    std::vector<int> newrank(nbtotal);
+    CalculateLoadBalance(newcost, newrank, nslist, nblist);
+    new_layout = MeshLayout(std::move(newloc), std::move(newrank), std::move(newcost));
+  } // Construct new list region
 
   int nbs = nslist[Globals::my_rank];
   int nbe = nbs + nblist[Globals::my_rank] - 1;
 
-  // Restrict fine to coarse buffers
-  if (block_list.size() > 0) {
-    ProResCache_t restriction_cache;
-    int nrestrict = 0;
-    for (int on = onbs; on <= onbe; on++) {
-      int nn = oldtonew[on];
-      auto pmb = FindMeshBlock(on);
-      if (newloc[nn].level() < loclist[on].level()) nrestrict += pmb->vars_cc_.size();
-    }
-    restriction_cache.Initialize(nrestrict, resolved_packages.get());
-    int irestrict = 0;
-    for (int on = onbs; on <= onbe; on++) {
-      int nn = oldtonew[on];
-      if (newloc[nn].level() < loclist[on].level()) {
-        auto pmb = FindMeshBlock(on);
-        for (auto &var : pmb->vars_cc_) {
-          restriction_cache.RegisterRegionHost(
-              irestrict++,
-              ProResInfo::GetInteriorRestrict(pmb.get(), NeighborBlock(), var), var.get(),
-              resolved_packages.get());
-        }
-      }
-    }
-    restriction_cache.CopyToDevice();
-    refinement::Restrict(resolved_packages.get(), restriction_cache,
-                         block_list[0]->cellbounds, block_list[0]->c_cellbounds);
-  }
-  Kokkos::fence();
-
-#ifdef MPI_PARALLEL
-  // Send data from old to new blocks
-  std::vector<MPI_Request> send_reqs;
-  { // AMR Send region
-    PARTHENON_INSTRUMENT
-    for (int n = onbs; n <= onbe; n++) {
-      int nn = oldtonew[n];
-      LogicalLocation &oloc = loclist[n];
-      LogicalLocation &nloc = newloc[nn];
-      auto pb = FindMeshBlock(n);
-      if (nloc.level() == oloc.level() &&
-          newrank[nn] != Globals::my_rank) { // same level, different rank
-        for (auto &var : pb->vars_cc_)
-          send_reqs.emplace_back(SendSameToSame(nn - nslist[newrank[nn]], newrank[nn],
-                                                var.get(), pb.get(), this));
-      } else if (nloc.level() > oloc.level()) { // c2f
-        // c2f must communicate to multiple leaf blocks (unlike f2c, same2same)
-        for (int l = 0; l < nleaf; l++) {
-          const int nl = nn + l; // Leaf block index in new global block list
-          LogicalLocation &nloc = newloc[nl];
-          for (auto &var : pb->vars_cc_)
-            send_reqs.emplace_back(SendCoarseToFine(nl - nslist[newrank[nl]], newrank[nl],
-                                                    nloc, var.get(), this));
-        } // end loop over nleaf (unique to c2f branch in this step 6)
-      } else if (nloc.level() < oloc.level()) { // f2c: restrict + pack + send
-        for (auto &var : pb->vars_cc_)
-          send_reqs.emplace_back(SendFineToCoarse(nn - nslist[newrank[nn]], newrank[nn],
-                                                  oloc, var.get(), this));
-      }
-    }
-  } // AMR Send region
-#endif // MPI_PARALLEL
-
-  // Construct a new MeshBlock list (moving the data within the MPI rank)
+  // The new MeshBlock list, reusing the blocks that stay in place on this rank
   BlockList_t new_block_list(nbe - nbs + 1);
-  { // AMR Construct new MeshBlockList region
-    PARTHENON_INSTRUMENT
-    RegionSize block_size = GetDefaultBlockSize();
 
-    for (int n = nbs; n <= nbe; n++) {
-      int on = newtoold[n];
-      if ((ranklist[on] == Globals::my_rank) &&
-          (loclist[on].level() == newloc[n].level())) {
-        // on the same MPI rank and same level -> just move it
-        new_block_list[n - nbs] = FindMeshBlock(on);
-        if (!new_block_list[n - nbs]) {
-          BoundaryFlag block_bcs[6];
-          SetBlockSizeAndBoundaries(newloc[n], block_size, block_bcs);
-          new_block_list[n - nbs] =
-              MeshBlock::Make(n, n - nbs, newloc[n], block_size, block_bcs, this, pin,
-                              app_in, packages, resolved_packages, gflag);
+  // Prolongation from the coarse buffers of blocks that were newly refined (c2f). The
+  // cache is built once the remesh data has been received, since receiving allocates
+  // sparse variables on the new blocks
+  bool any_newly_refined = false;
+  for (int nn = nbs; nn <= nbe; nn++)
+    any_newly_refined = any_newly_refined || overlap.IsRefined(nn);
+  ProResCache_t prolongation_cache;
+  int nprolong = 0;
+  auto build_prolongation_cache = [&]() {
+    for (int nn = nbs; nn <= nbe; nn++) {
+      if (overlap.IsRefined(nn)) nprolong += new_block_list[nn - nbs]->vars_cc_.size();
+    }
+    prolongation_cache.Initialize(nprolong, resolved_packages.get());
+    int iprolong = 0;
+    for (int nn = nbs; nn <= nbe; nn++) {
+      if (overlap.IsRefined(nn)) {
+        auto &pmb = new_block_list[nn - nbs];
+        for (auto &var : pmb->vars_cc_) {
+          prolongation_cache.RegisterRegionHost(
+              iprolong++,
+              ProResInfo::GetInteriorProlongate(pmb.get(), NeighborBlock(), var),
+              var.get(), resolved_packages.get());
         }
-      } else {
-        // on a different refinement level or MPI rank - create a new block
-        BoundaryFlag block_bcs[6];
-        SetBlockSizeAndBoundaries(newloc[n], block_size, block_bcs);
-        // append new block to list of MeshBlocks
-        new_block_list[n - nbs] =
-            MeshBlock::Make(n, n - nbs, newloc[n], block_size, block_bcs, this, pin,
-                            app_in, packages, resolved_packages, gflag);
       }
     }
-  } // AMR Construct new MeshBlockList region
+    prolongation_cache.CopyToDevice();
+  };
+
+  { // AMR communicate field data from the old blocks to the new blocks
+    PARTHENON_INSTRUMENT
+    ResetCommunicationInfrastructure(this);
+    auto new_remesh_neighbors =
+        SetRemeshNeighbors_(block_list, onbs, nbs, nbe, old_layout, new_layout, overlap);
+
+    // The channels (and so their tags) follow from the remesh neighbor lists, so the
+    // send side can be completely set up before the new blocks exist. Coalesced comms
+    // identify the sending MeshData by its partition, so the old and new block lists
+    // need their own (leaf grid) partitions.
+    auto md_old = std::make_shared<MeshData<Real>>("base", block_list, this);
+    md_old->partition =
+        std::make_shared<BlockListPartition>(0, GridIdentifier::leaf(), block_list, this);
+    AddToTagMap<BoundaryType::remesh_send>(md_old);
+    LockCommLaneNumbers(BoundaryType::remesh_recv);
+    const int recv_lanes = GetNumberOfCommLanes(BoundaryType::remesh_recv);
+    for (int nn = nbs; nn <= nbe; nn++)
+      tag_map.AddBlockToMap(nn, new_remesh_neighbors[nn - nbs], recv_lanes);
+    tag_map.ResolveMap();
+
+    std::shared_ptr<MeshData<Real>> md_new;
+    TaskCollection tc;
+    TaskRegion &region = tc.AddRegion(1);
+    auto &tl = region[0];
+    // Send from the old blocks, restricting first where the new block is coarser
+    auto send_bufs =
+        tl.AddTask(TaskID(), TF(BuildBuffers<BoundaryType::remesh_send>), md_old);
+    if (do_coalesced_remesh_comms) {
+      send_bufs = tl.AddTask(send_bufs, "SendCoalescedBufferInfo", [&]() {
+        pcoalesced_comms->ResolveAndSendSendBuffers();
+        return TaskStatus::complete;
+      });
+    }
+    auto send =
+        tl.AddTask(send_bufs, TF(SendBoundBufs<BoundaryType::remesh_send>), md_old);
+    tl.AddTask(send, TF(SendBoundBufsComplete<BoundaryType::remesh_send>), md_old);
+
+    // While the sends are in flight, create the new blocks (without allocating their
+    // data) and set up receiving into them
+    auto create = tl.AddTask(TaskID(), "CreateOrMoveNewBlocks", [&]() {
+      RegionSize block_size = GetDefaultBlockSize();
+      for (int gid = nbs; gid <= nbe; gid++) {
+        const int lid = gid - nbs;
+        const auto &loc = new_layout.Loc(gid);
+        const int on = overlap.SameOldGid(gid);
+        if (on >= 0 && old_layout.Rank(on) == Globals::my_rank) {
+          // on the same MPI rank and same location -> just move it
+          new_block_list[lid] = FindMeshBlock(on);
+        } else {
+          // on a different refinement level or MPI rank - create a new block
+          BoundaryFlag block_bcs[6];
+          SetBlockSizeAndBoundaries(loc, block_size, block_bcs);
+          constexpr bool defer_allocation = true;
+          auto pmb =
+              MeshBlock::Make(gid, lid, loc, block_size, block_bcs, this, pin, app_in,
+                              packages, resolved_packages, gflag, 1.0, defer_allocation);
+          pmb->remesh_neighbors = std::move(new_remesh_neighbors[lid]);
+          new_block_list[lid] = pmb;
+        }
+      }
+      md_new = std::make_shared<MeshData<Real>>("base", new_block_list, this);
+      md_new->partition = std::make_shared<BlockListPartition>(0, GridIdentifier::leaf(),
+                                                               new_block_list, this);
+      return TaskStatus::complete;
+    });
+    // md_new is set by the create task, so the tasks below take it by reference
+    auto recv_bufs =
+        tl.AddTask(create, TF(BuildBuffers<BoundaryType::remesh_recv>), std::ref(md_new));
+
+    auto info = recv_bufs;
+    if (do_coalesced_remesh_comms) {
+      info = tl.AddTask(recv_bufs, "ReceiveCoalescedBufferInfo", [&]() {
+        return pcoalesced_comms->TryReceiveBufferInfo() ? TaskStatus::complete
+                                                        : TaskStatus::incomplete;
+      });
+    }
+    auto start = tl.AddTask(info, TF(StartReceiveBoundBufs<BoundaryType::remesh_recv>),
+                            std::ref(md_new));
+    auto alloc = tl.AddTask(create, "AllocateNewBlocks", [&]() {
+      for (auto &pmb : new_block_list)
+        pmb->AllocateDeferred(pin);
+      return TaskStatus::complete;
+    });
+
+    // Receive into the new blocks and prolongate onto the newly refined ones
+    auto recv = tl.AddTask(start | alloc, TF(ReceiveBoundBufs<BoundaryType::remesh_recv>),
+                           std::ref(md_new));
+    auto set =
+        tl.AddTask(recv, TF(SetBounds<BoundaryType::remesh_recv>), std::ref(md_new));
+    if (any_newly_refined) {
+      tl.AddTask(set, "ProlongateShared", [&]() {
+        build_prolongation_cache();
+        refinement::ProlongateShared(resolved_packages.get(), prolongation_cache,
+                                     new_block_list[0]->cellbounds,
+                                     new_block_list[0]->c_cellbounds);
+        return TaskStatus::complete;
+      });
+    }
+    TaskListStatus status = tc.Execute(task_collection_timeout_in_seconds);
+    PARTHENON_REQUIRE(status == TaskListStatus::complete, "Remesh communication failed.");
+
+    Kokkos::fence();
+  }
 
   // Replace the MeshBlock list
   auto old_block_list = std::move(block_list);
@@ -820,129 +664,29 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
   for (int n = nbs; n <= nbe; n++) {
     block_list[n - nbs]->gid = n;
     block_list[n - nbs]->lid = n - nbs;
+    block_list[n - nbs]->remesh_neighbors.clear();
   }
   BuildBlockPartitions(GridIdentifier::leaf());
 
-  // Receive the data and load into MeshBlocks
-  { // AMR Recv and unpack data
+  { // AMR finalize new mesh
     PARTHENON_INSTRUMENT
-    bool all_received;
-    int niter = 0;
-    if (block_list.size() > 0) {
-      // Create a vector for holding the status of all communications, it is sized to fit
-      // the maximal number of calculations that this rank could receive: the number of
-      // blocks on the rank x the number of variables x times the number of fine blocks
-      // that would communicate if every block had been coarsened (8 in 3D)
-      std::vector<bool> finished(
-          std::max((nbe - nbs + 1), 1) * FindMeshBlock(nbs)->vars_cc_.size() * 8, false);
-      do {
-        all_received = true;
-        niter++;
-        int idx = 0;
-        for (int n = nbs; n <= nbe; n++) {
-          int on = newtoold[n];
-          LogicalLocation &oloc = loclist[on];
-          LogicalLocation &nloc = newloc[n];
-          auto pb = FindMeshBlock(n);
-          if (oloc.level() == nloc.level() &&
-              ranklist[on] != Globals::my_rank) { // same level, different rank
-#ifdef MPI_PARALLEL
-            for (auto &var : pb->vars_cc_) {
-              if (!finished[idx])
-                finished[idx] =
-                    TryRecvSameToSame(n - nbs, ranklist[on], var.get(), pb.get(), this);
-              all_received = finished[idx++] && all_received;
-            }
-#endif
-          } else if (oloc.level() > nloc.level()) { // f2c
-            for (int l = 0; l < nleaf; l++) {
-              auto pob = pb;
-              if (ranklist[on + l] == Globals::my_rank)
-                pob = old_block_list[on + l - onbs];
-              LogicalLocation &oloc = loclist[on + l];
-              for (auto &var : pb->vars_cc_) {
-                if (!finished[idx]) {
-                  auto var_in = pob->meshblock_data.Get()->GetVarPtr(var->label());
-                  finished[idx] =
-                      TryRecvFineToCoarse(n - nbs, ranklist[on + l], oloc, var_in.get(),
-                                          var.get(), pb.get(), this);
-                }
-                all_received = finished[idx++] && all_received;
-              }
-            }
-          } else if (oloc.level() < nloc.level()) { // c2f
-            for (auto &var : pb->vars_cc_) {
-              if (!finished[idx]) {
-                auto pob = pb;
-                if (ranklist[on] == Globals::my_rank) pob = old_block_list[on - onbs];
-                auto var_in = pob->meshblock_data.Get()->GetVarPtr(var->label());
-                finished[idx] = TryRecvCoarseToFine(
-                    n - nbs, ranklist[on], nloc, var_in.get(), var.get(), pb.get(), this);
-              }
-              all_received = finished[idx++] && all_received;
-            }
-          }
-        }
-        // rb_idx is a running index, so we repeat the loop until all vals are true
-      } while (!all_received && niter < 1e7);
-      if (!all_received) PARTHENON_FAIL("AMR Receive failed");
-    }
-    // Fence here to be careful that all communication is finished before moving
-    // on to prolongation
-    Kokkos::fence();
-
-    // Prolongate blocks that had a coarse buffer filled (i.e. c2f blocks)
-    ProResCache_t prolongation_cache;
-    int nprolong = 0;
-    for (int nn = nbs; nn <= nbe; nn++) {
-      int on = newtoold[nn];
-      auto pmb = FindMeshBlock(nn);
-      if (newloc[nn].level() > loclist[on].level()) nprolong += pmb->vars_cc_.size();
-    }
-    if (nprolong > 0) {
-      prolongation_cache.Initialize(nprolong, resolved_packages.get());
-      int iprolong = 0;
-      for (int nn = nbs; nn <= nbe; nn++) {
-        int on = newtoold[nn];
-        if (newloc[nn].level() > loclist[on].level()) {
-          auto pmb = FindMeshBlock(nn);
-          for (auto &var : pmb->vars_cc_) {
-            prolongation_cache.RegisterRegionHost(
-                iprolong++,
-                ProResInfo::GetInteriorProlongate(pmb.get(), NeighborBlock(), var),
-                var.get(), resolved_packages.get());
-          }
-        }
-        prolongation_cache.CopyToDevice();
-      }
-      refinement::ProlongateShared(resolved_packages.get(), prolongation_cache,
-                                   block_list[0]->cellbounds,
-                                   block_list[0]->c_cellbounds);
-    }
-
-    // Field data is transferred by the usual AMR same-level, restriction, and
-    // prolongation paths above because the field layout is tied directly to block
-    // topology. Swarms are different: after remesh, ownership is determined by which new
-    // leaf block contains each particle. Run that ownership-based redistribution only
-    // after the new leaf mesh and field state are already in place.
-    const SwarmRemeshContext swarm_remesh_context(onbs, onbe, oldtonew, loclist, newloc,
-                                                  ranklist, newrank);
+    // Field data is transferred by the remesh channels above because the field layout
+    // is tied directly to block topology. Swarms are different: after remesh, ownership
+    // is determined by which new leaf block contains each particle. Run that
+    // ownership-based redistribution only after the new leaf mesh and field state are
+    // already in place.
+    const SwarmRemeshContext swarm_remesh_context(onbs, onbe, old_layout, new_layout,
+                                                  overlap);
     RemeshSwarms(resolved_packages, old_block_list, this, swarm_remesh_context);
     ClearSwarmCachesAfterRemesh(this, block_list);
 
     // update the lists
-    loclist = std::move(newloc);
-    ranklist = std::move(newrank);
-    costlist = std::move(newcost);
+    loclist = new_layout.Locs();
+    ranklist = new_layout.Ranks();
+    costlist = new_layout.Costs();
 
     BuildGMGBlockLists(pin, app_in);
 
-    // Make sure all old sends/receives are done before we reconfigure the mesh
-#ifdef MPI_PARALLEL
-    if (send_reqs.size() != 0)
-      PARTHENON_MPI_CHECK(
-          MPI_Waitall(send_reqs.size(), send_reqs.data(), MPI_STATUSES_IGNORE));
-#endif
     // init meshblock data
     for (auto &pmb : block_list) {
       if (pmb->InitMeshBlockUserData != nullptr) {
@@ -965,6 +709,9 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
       // in order to maintain a consistent global state.
       // Thus we rebuild and synchronize the mesh now, but using a unique
       // neighbor precedence favoring the "old" fine blocks over "new" ones
+      std::unordered_set<LogicalLocation> newly_refined;
+      for (int nn = 0; nn < nbtotal; nn++)
+        if (overlap.IsRefined(nn)) newly_refined.insert(new_layout.Loc(nn));
       SetMeshBlockNeighbors(this, GridIdentifier::leaf(), block_list, ranklist,
                             newly_refined);
       SetGMGNeighbors();
@@ -1002,7 +749,7 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
 
     // Initialize the "base" MeshData object
     mesh_data.Add("base", GetBasePartition());
-  } // AMR Recv and unpack data
+  } // AMR finalize new mesh
 
   ResetLoadBalanceVariables();
 }

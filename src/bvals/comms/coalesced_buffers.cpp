@@ -38,10 +38,46 @@ namespace parthenon {
 namespace {
 // All comm lanes of a sender BoundaryType share a communicator, so combine the partition
 // tag and the lane into a unique MPI tag for the data message (the sparse status message
-// uses this tag + 1)
+// uses this tag + 1). Tags below nlanes are the info messages (see CoalescedBuffersRank).
+// These must not overlap: after an exchange, a receiver may already have posted the data
+// receive for the next exchange, and that receive must not match the next info message.
 int CoalescedDataTag(Mesh *pmesh, BoundaryType b_type, int partition_tag, int lane) {
   const int nlanes = pmesh->GetNumberOfCommLanes(GetAssociatedSender(b_type));
-  return 2 * (nlanes * partition_tag + lane);
+  return nlanes + 2 * (nlanes * partition_tag + lane);
+}
+
+// Copy between the var-boundary buffers and the coalesced buffer, splitting each buffer
+// among enough teams that the kernel launches at least
+// minimum_number_of_teams_for_boundary_kernel teams
+template <bool TO_COALESCED>
+void CopyCoalesced(Mesh *pmesh, ParArray1DRaw<BndId> &bids) {
+  const int nbound = bids.size();
+  if (nbound == 0) return;
+  const int nteams_per_buffer = GetNteamsPerBoundaryBuffer(pmesh, nbound);
+  Kokkos::parallel_for(
+      PARTHENON_AUTO_LABEL,
+      Kokkos::TeamPolicy<>(parthenon::DevExecSpace(), nbound * nteams_per_buffer,
+                           Kokkos::AUTO),
+      KOKKOS_LAMBDA(parthenon::team_mbr_t team_member) {
+        const int b = team_member.league_rank() / nteams_per_buffer;
+        const int bteam = team_member.league_rank() % nteams_per_buffer;
+        if (bids[b].CommunicatedSize() > 0) {
+          const SplitFlatIndexRangeAmongTeams split(nteams_per_buffer, 1,
+                                                    bids[b].CommunicatedSize());
+          Real *com_buf = &(bids[b].coalesced_buf(bids[b].start_idx()));
+          Real *buf = &(bids[b].buf(0));
+          Kokkos::parallel_for(Kokkos::TeamThreadRange<>(team_member,
+                                                         split.GetStart(bteam),
+                                                         split.GetEnd(bteam)),
+                               [&](const int idx) {
+                                 if constexpr (TO_COALESCED) {
+                                   com_buf[idx] = buf[idx];
+                                 } else {
+                                   buf[idx] = com_buf[idx];
+                                 }
+                               });
+        }
+      });
 }
 } // namespace
 
@@ -53,7 +89,13 @@ CoalescedBuffer::CoalescedBuffer(bool sender, int partition_tag, int lane, int o
       coalesced_comm_buffer(
           CoalescedDataTag(pmesh, b_type, partition_tag, lane),
           sender ? Globals::my_rank : other_rank, sender ? other_rank : Globals::my_rank,
-          comm, [](int size) { return buf_t("Combined Buffer", 2 * size); }, true),
+          comm,
+          [](int size) {
+            return buf_t(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "Combined Buffer"),
+                2 * size);
+          },
+          true),
       sparse_status_buffer(
           CoalescedDataTag(pmesh, b_type, partition_tag, lane) + 1,
           sender ? Globals::my_rank : other_rank, sender ? other_rank : Globals::my_rank,
@@ -73,6 +115,8 @@ ParArray1DRaw<BndId> &CoalescedBuffer::GetBndIdsOnDevice(const std::set<Uid_t> &
       auto buf_state = pvbbuf->GetState();
       if ((buf_state == BufferState::sending) || (buf_state == BufferState::received))
         comb_size += bnd_id.size();
+      else
+        comb_size += pvbbuf->MetadataSize();
     }
   }
   if (pcomb_size != nullptr) *pcomb_size = comb_size;
@@ -122,11 +166,12 @@ ParArray1DRaw<BndId> &CoalescedBuffer::GetBndIdsOnDevice(const std::set<Uid_t> &
         updated = true;
         bid_h = bnd_id;
         bid_h.buf_allocated = alloc;
+        bid_h.metadata_size = pvbbuf->MetadataSize();
         bid_h.start_idx() = c_buf_idx;
         bid_h.coalesced_buf = coalesced_comm_buffer.buffer();
-        if (bid_h.buf_allocated) bid_h.buf = pvbbuf->buffer();
+        if (bid_h.CommunicatedSize() > 0) bid_h.buf = pvbbuf->buffer();
       }
-      if (bid_h.buf_allocated) c_buf_idx += bid_h.size();
+      c_buf_idx += bid_h.CommunicatedSize();
       idx++;
     }
   }
@@ -140,19 +185,7 @@ void CoalescedBuffer::PackAndSend(const std::set<Uid_t> &vars) {
                     "Trying to write to a buffer that is in use.");
   int comb_size;
   auto &bids = GetBndIdsOnDevice(vars, &comb_size);
-  Kokkos::parallel_for(
-      PARTHENON_AUTO_LABEL,
-      Kokkos::TeamPolicy<>(parthenon::DevExecSpace(), bids.size(), Kokkos::AUTO),
-      KOKKOS_LAMBDA(parthenon::team_mbr_t team_member) {
-        const int b = team_member.league_rank();
-        if (bids[b].buf_allocated) {
-          const std::size_t buf_size = bids[b].size();
-          Real *com_buf = &(bids[b].coalesced_buf(bids[b].start_idx()));
-          Real *buf = &(bids[b].buf(0));
-          Kokkos::parallel_for(Kokkos::TeamThreadRange<>(team_member, buf_size),
-                               [&](const int idx) { com_buf[idx] = buf[idx]; });
-        }
-      });
+  CopyCoalesced<true>(pmesh, bids);
 #ifdef MPI_PARALLEL
   Kokkos::fence();
 #endif
@@ -222,29 +255,22 @@ bool CoalescedBuffer::TryReceiveAndUnpack(const std::set<Uid_t> &vars) {
     for (auto &[bnd_id, pvbbuf] : coalesced_info_buf.at(uid)) {
       if (stat[idx] == 1) {
         pvbbuf->SetReceived();
-        if (!pvbbuf->IsActive()) pvbbuf->Allocate();
+        if (!pvbbuf->HasDataBuffer()) pvbbuf->Allocate();
+        // The sender sizes bnd_id from its BndInfo and the receiver sizes the buffer from
+        // its own, so check they agree before unpacking into the buffer
+        PARTHENON_REQUIRE(pvbbuf->buffer().size() >=
+                              static_cast<std::size_t>(bnd_id.size()),
+                          "Coalesced message is larger than its receive buffer.");
       } else {
         pvbbuf->SetReceivedNull();
-        if (pvbbuf->IsActive()) pvbbuf->Free();
+        pvbbuf->AllocateMetadataOnly();
       }
       idx++;
     }
   }
 
   auto &bids = GetBndIdsOnDevice(vars);
-  Kokkos::parallel_for(
-      PARTHENON_AUTO_LABEL,
-      Kokkos::TeamPolicy<>(parthenon::DevExecSpace(), bids.size(), Kokkos::AUTO),
-      KOKKOS_LAMBDA(parthenon::team_mbr_t team_member) {
-        const int b = team_member.league_rank();
-        if (bids[b].buf_allocated) {
-          const std::size_t buf_size = bids[b].size();
-          Real *com_buf = &(bids[b].coalesced_buf(bids[b].start_idx()));
-          Real *buf = &(bids[b].buf(0));
-          Kokkos::parallel_for(Kokkos::TeamThreadRange<>(team_member, buf_size),
-                               [&](const int idx) { buf[idx] = com_buf[idx]; });
-        }
-      });
+  CopyCoalesced<false>(pmesh, bids);
   coalesced_comm_buffer.Stale();
   sparse_status_buffer.Stale();
 
@@ -260,6 +286,16 @@ void CoalescedBuffer::AddVarBoundary(BndId &bnd_id) {
   current_size += bnd_id.size(); // This will be the maximum size of communication since
                                  // it includes all variables
   all_vars.insert(bnd_id.var_id());
+  has_sparse = has_sparse || pbuf->IsSparseReceiver();
+}
+
+void CoalescedBuffer::SetReceiveSizeBounds() {
+  PARTHENON_REQUIRE(!sender, "Only receiving buffers have size bounds.");
+  // Post the receives without probing first. With only dense variables every message has
+  // the full size, so allocating the bound costs nothing; with sparse ones the bound is
+  // only used when an earlier message left a large enough buffer.
+  coalesced_comm_buffer.SetReceiveSizeBound(current_size, !has_sparse);
+  sparse_status_buffer.SetReceiveSizeBound(static_cast<int>(TotalBuffers()), true);
 }
 
 void CoalescedBuffer::AddVarBoundary(MeshBlock *pmb, const NeighborBlock &nb,
@@ -279,7 +315,8 @@ CoalescedBuffersRank::CoalescedBuffersRank(int o_rank, BoundaryType b_type, int 
       comm(comm), pmesh(pmesh) {
 
   // There is a separate communicator for each sender BoundaryType, so the comm lane is
-  // sufficient to make the info message tag unique
+  // sufficient to make the info message tag unique. The data messages use larger tags,
+  // see CoalescedDataTag.
   int tag = lane;
   if (sender) {
     message = com_buf_t(tag, Globals::my_rank, other_rank, comm,
@@ -333,6 +370,7 @@ bool CoalescedBuffersRank::TryReceiveBufInfo() {
         coal_buf.AddVarBoundary(bnd_id);
         idx += BndId::NDAT;
       }
+      coal_buf.SetReceiveSizeBounds();
     }
     message.Stale();
 
@@ -410,9 +448,9 @@ bool CoalescedBuffersRank::TryReceiveAndUnpack(MeshData<Real> *pmd, int partitio
 //----------------------------------------------------------------------------------------
 CoalescedComms::CoalescedComms(Mesh *pmesh) : pmesh(pmesh) {
   // TODO(LFR): Switch to a different communicator for each BoundaryType pair
-  for (auto b_type :
-       {BoundaryType::any, BoundaryType::flxcor_send, BoundaryType::gmg_same,
-        BoundaryType::gmg_restrict_send, BoundaryType::gmg_prolongate_send}) {
+  for (auto b_type : {BoundaryType::any, BoundaryType::flxcor_send,
+                      BoundaryType::gmg_same, BoundaryType::gmg_restrict_send,
+                      BoundaryType::gmg_prolongate_send, BoundaryType::remesh_send}) {
     auto &comm = comms[b_type];
 #ifdef MPI_PARALLEL
     PARTHENON_MPI_CHECK(MPI_Comm_dup(MPI_COMM_WORLD, &comm));
@@ -508,18 +546,20 @@ void CoalescedComms::ResolveAndSendSendBuffers() {
 //----------------------------------------------------------------------------------------
 void CoalescedComms::ReceiveBufferInfo() {
   constexpr std::int64_t max_it = 1e10;
-  std::vector<bool> received(coalesced_recv_buffers.size(), false);
-  bool all_received;
   std::int64_t receive_iters = 0;
-  do {
-    all_received = true;
-    for (auto &[id, buf] : coalesced_recv_buffers)
-      all_received = buf.TryReceiveBufInfo() && all_received;
+  while (!TryReceiveBufferInfo() && receive_iters < max_it)
     receive_iters++;
-  } while (!all_received && receive_iters < max_it);
   PARTHENON_REQUIRE(
       receive_iters < max_it,
       "Too many iterations waiting to receive boundary communication buffers.");
+}
+
+//----------------------------------------------------------------------------------------
+bool CoalescedComms::TryReceiveBufferInfo() {
+  bool all_received = true;
+  for (auto &[id, buf] : coalesced_recv_buffers)
+    all_received = buf.TryReceiveBufInfo() && all_received;
+  return all_received;
 }
 
 //----------------------------------------------------------------------------------------

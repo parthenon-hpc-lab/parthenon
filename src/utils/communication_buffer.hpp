@@ -3,7 +3,7 @@
 // Copyright(C) 2022 The Parthenon collaboration
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
-// (C) (or copyright) 2022. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2022-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -14,6 +14,8 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
 
 #ifndef UTILS_COMMUNICATION_BUFFER_HPP_
 #define UTILS_COMMUNICATION_BUFFER_HPP_
@@ -65,8 +67,20 @@ class CommBuffer {
   using buf_base_t = std::remove_pointer_t<decltype(std::declval<T>().data())>;
   buf_base_t null_buf_ = std::numeric_limits<buf_base_t>::signaling_NaN();
   bool active_ = false;
+  // Sparse receivers: known upper bound on the message size and whether a buffer of that
+  // size may be allocated to post the receive before the message arrives (see
+  // SetReceiveSizeBound)
+  int recv_size_bound_ = -1;
+  bool allocate_to_bound_ = false;
+  // Number of values at the front of the buffer that every message carries, so a null
+  // message is one of exactly this size. With metadata, a buffer without data holds just
+  // the metadata.
+  int metadata_size_ = 0;
+  bool metadata_only_ = false;
 
   get_resource_func_t get_resource_;
+  // Returns a buffer for just the metadata
+  get_resource_func_t get_metadata_resource_;
 
   T buf_;
 
@@ -95,8 +109,11 @@ class CommBuffer {
            status.c_str(), send_rank_, recv_rank_, tag_, comm_);
   }
 
+  // A buffer with metadata_size > 0 takes its metadata-only buffers from
+  // get_metadata_resource and its full buffers from get_resource
   CommBuffer(int tag, int send_rank, int recv_rank, mpi_comm_t comm_,
-             get_resource_func_t get_resource, bool do_sparse_allocation = false);
+             get_resource_func_t get_resource, bool do_sparse_allocation = false,
+             int metadata_size = 0, get_resource_func_t get_metadata_resource = nullptr);
 
   ~CommBuffer();
 
@@ -113,18 +130,45 @@ class CommBuffer {
   const T &buffer() const { return buf_; }
 
   void Allocate(int size = -1) {
-    if (!active_ || (size > 0 && buf_.size() != size)) {
+    if (!active_ || metadata_only_ || (size > 0 && buf_.size() != size)) {
       buf_ = get_resource_(size);
       active_ = true;
+      metadata_only_ = false;
+    }
+  }
+
+  // Hold only the metadata, or nothing if there is none
+  void AllocateMetadataOnly() {
+    if (metadata_size_ == 0) {
+      Free();
+    } else if (!active_ || !metadata_only_) {
+      buf_ = get_metadata_resource_(metadata_size_);
+      active_ = true;
+      metadata_only_ = true;
     }
   }
 
   void Free() {
     buf_ = T();
     active_ = false;
+    metadata_only_ = false;
   }
 
-  bool IsActive() const { return active_; }
+  // Whether the buffer has space for data, beyond any metadata
+  bool HasDataBuffer() const { return active_ && !metadata_only_; }
+  int MetadataSize() const { return metadata_size_; }
+
+  bool IsSparseReceiver() const { return *comm_type_ == BuffCommType::sparse_receiver; }
+
+  // A sparse receiver normally probes for its message to learn the size before posting
+  // the receive, so a large message only starts moving once the receiver polls. Given an
+  // upper bound on the size, the receive is posted right away when the current buffer is
+  // large enough or allocate is true (the bound is then allocated); otherwise it still
+  // probes.
+  void SetReceiveSizeBound(int size, bool allocate) {
+    recv_size_bound_ = size;
+    allocate_to_bound_ = allocate;
+  }
 
   BufferState GetState() { return *state_; }
 
@@ -163,7 +207,8 @@ class CommBuffer {
 
 template <class T>
 CommBuffer<T>::CommBuffer(int tag, int send_rank, int recv_rank, mpi_comm_t comm,
-                          get_resource_func_t get_resource, bool do_sparse_allocation)
+                          get_resource_func_t get_resource, bool do_sparse_allocation,
+                          int metadata_size, get_resource_func_t get_metadata_resource)
     : state_(std::make_shared<BufferState>(BufferState::stale)),
       comm_type_(std::make_shared<BuffCommType>(BuffCommType::both)),
       started_irecv_(std::make_shared<bool>(false)),
@@ -172,7 +217,10 @@ CommBuffer<T>::CommBuffer(int tag, int send_rank, int recv_rank, mpi_comm_t comm
       my_request_(std::make_shared<MPI_Request>(MPI_REQUEST_NULL)),
 #endif
       tag_(tag), send_rank_(send_rank), recv_rank_(recv_rank), comm_(comm),
-      get_resource_(get_resource), buf_() {
+      metadata_size_(metadata_size), get_resource_(get_resource),
+      get_metadata_resource_(get_metadata_resource), buf_() {
+  PARTHENON_REQUIRE(metadata_size_ == 0 || get_metadata_resource_,
+                    "A buffer with metadata needs a metadata resource.");
   my_rank = Globals::my_rank;
   if (send_rank == recv_rank) {
     assert(my_rank == send_rank);
@@ -195,7 +243,9 @@ CommBuffer<T>::CommBuffer(const CommBuffer<U> &in)
       started_irecv_(in.started_irecv_), nrecv_tries_(in.nrecv_tries_),
       my_request_(in.my_request_), tag_(in.tag_), send_rank_(in.send_rank_),
       recv_rank_(in.recv_rank_), comm_(in.comm_), active_(in.active_),
-      get_resource_(in.get_resource_) {
+      recv_size_bound_(in.recv_size_bound_), allocate_to_bound_(in.allocate_to_bound_),
+      metadata_size_(in.metadata_size_), metadata_only_(in.metadata_only_),
+      get_resource_(in.get_resource_), get_metadata_resource_(in.get_metadata_resource_) {
   my_rank = Globals::my_rank;
 }
 
@@ -234,14 +284,19 @@ CommBuffer<T> &CommBuffer<T>::operator=(const CommBuffer<U> &in) {
   recv_rank_ = in.recv_rank_;
   comm_ = in.comm_;
   active_ = in.active_;
+  recv_size_bound_ = in.recv_size_bound_;
+  allocate_to_bound_ = in.allocate_to_bound_;
+  metadata_size_ = in.metadata_size_;
+  metadata_only_ = in.metadata_only_;
   my_rank = Globals::my_rank;
   get_resource_ = in.get_resource_;
+  get_metadata_resource_ = in.get_metadata_resource_;
   return *this;
 }
 
 template <class T>
 void CommBuffer<T>::Send(bool local, int size) noexcept {
-  if (!active_) {
+  if (!HasDataBuffer()) {
     SendNull(local);
     return;
   }
@@ -256,7 +311,8 @@ void CommBuffer<T>::Send(bool local, int size) noexcept {
     PARTHENON_REQUIRE(
         buf_.size() > 0,
         "Trying to send zero size buffer, which will be interpreted as sending_null.");
-    if (size < 0) size = buf_.size();
+    // size counts the data, which follows the metadata
+    size = size < 0 ? buf_.size() : size + metadata_size_;
     PARTHENON_REQUIRE(size <= buf_.size(), "Asking to send too much");
     PARTHENON_MPI_CHECK(MPI_Wait(my_request_.get(), MPI_STATUS_IGNORE));
     PARTHENON_MPI_CHECK(MPI_Isend(buf_.data(), size, MPITypeMap<buf_base_t>::type(),
@@ -279,8 +335,15 @@ void CommBuffer<T>::SendNull(bool local) noexcept {
 // this could be blocking
 #ifdef MPI_PARALLEL
     PARTHENON_MPI_CHECK(MPI_Wait(my_request_.get(), MPI_STATUS_IGNORE));
-    PARTHENON_MPI_CHECK(MPI_Isend(&null_buf_, 0, MPITypeMap<buf_base_t>::type(),
-                                  recv_rank_, tag_, comm_, my_request_.get()));
+    if (metadata_size_ > 0) {
+      PARTHENON_REQUIRE(active_, "A null send with metadata needs a buffer.");
+      PARTHENON_MPI_CHECK(MPI_Isend(buf_.data(), metadata_size_,
+                                    MPITypeMap<buf_base_t>::type(), recv_rank_, tag_,
+                                    comm_, my_request_.get()));
+    } else {
+      PARTHENON_MPI_CHECK(MPI_Isend(&null_buf_, 0, MPITypeMap<buf_base_t>::type(),
+                                    recv_rank_, tag_, comm_, my_request_.get()));
+    }
 #endif
   }
   if (*comm_type_ == BuffCommType::receiver) {
@@ -322,7 +385,18 @@ void CommBuffer<T>::TryStartReceive() noexcept {
         *my_request_ == MPI_REQUEST_NULL,
         "Cannot have another pending request in a buffer that is starting to receive.");
     // For early start of Irecv, always need storage space even if not used
-    if (!IsActive()) Allocate(-1);
+    if (!HasDataBuffer()) Allocate(-1);
+    PARTHENON_MPI_CHECK(MPI_Irecv(buf_.data(), buf_.size(),
+                                  MPITypeMap<buf_base_t>::type(), send_rank_, tag_, comm_,
+                                  my_request_.get()));
+    *started_irecv_ = true;
+  } else if (*comm_type_ == BuffCommType::sparse_receiver && !*started_irecv_ &&
+             recv_size_bound_ > 0 &&
+             (allocate_to_bound_ ||
+              (HasDataBuffer() && buf_.size() >= recv_size_bound_))) {
+    // The message fits in a buffer of the bound, so post the receive without probing. A
+    // null message leaves the buffer allocated.
+    if (!HasDataBuffer() || buf_.size() < recv_size_bound_) Allocate(recv_size_bound_);
     PARTHENON_MPI_CHECK(MPI_Irecv(buf_.data(), buf_.size(),
                                   MPITypeMap<buf_base_t>::type(), send_rank_, tag_, comm_,
                                   my_request_.get()));
@@ -337,8 +411,13 @@ void CommBuffer<T>::TryStartReceive() noexcept {
       // size of the incoming buffer
       int size;
       PARTHENON_MPI_CHECK(MPI_Get_count(&status, MPITypeMap<buf_base_t>::type(), &size));
-      if (size > 0) {
-        if (!active_ || buf_.size() < size) Allocate(size);
+      if (size > metadata_size_) {
+        if (!HasDataBuffer() || buf_.size() < size) Allocate(size);
+        PARTHENON_MPI_CHECK(MPI_Irecv(buf_.data(), buf_.size(),
+                                      MPITypeMap<buf_base_t>::type(), send_rank_, tag_,
+                                      comm_, my_request_.get()));
+      } else if (metadata_size_ > 0) {
+        AllocateMetadataOnly();
         PARTHENON_MPI_CHECK(MPI_Irecv(buf_.data(), buf_.size(),
                                       MPITypeMap<buf_base_t>::type(), send_rank_, tag_,
                                       comm_, my_request_.get()));
@@ -411,7 +490,7 @@ bool CommBuffer<T>::TryReceive(bool local) noexcept {
         // Set flags based on a finished receive
         *started_irecv_ = false;
         *nrecv_tries_ = 0;
-        if (size > 0)
+        if (size > metadata_size_)
           *state_ = BufferState::received;
         else
           *state_ = BufferState::received_null;

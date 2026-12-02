@@ -23,6 +23,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "bnd_info.hpp"
@@ -49,16 +50,6 @@ namespace parthenon {
 using namespace loops;
 using namespace loops::shorthands;
 
-namespace {
-int GetNteamsPerBoundaryBuffer(const Mesh *pmesh, const int nbound) {
-  PARTHENON_REQUIRE_THROWS(
-      nbound > 0,
-      "Cannot calculate the number of teams per boundary buffer without boundaries.");
-  return std::max(1, (pmesh->minimum_number_of_teams_for_boundary_kernel + nbound - 1) /
-                         nbound);
-}
-} // namespace
-
 template <BoundaryType bound_type>
 TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
                                            bool do_restriction) {
@@ -79,7 +70,7 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
   }
 
   bool can_write_combined{true};
-  if (pmesh->do_coalesced_comms)
+  if (pmesh->UseCoalescedComms(bound_type))
     can_write_combined =
         pmesh->pcoalesced_comms->IsAvailableForWrite(md.get(), bound_type);
 
@@ -88,7 +79,9 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
   }
 
   if (rebuild) {
-    if constexpr (bound_type == BoundaryType::gmg_restrict_send) {
+    if constexpr (bound_type == BoundaryType::gmg_restrict_send ||
+                  bound_type == BoundaryType::remesh_send) {
+      // Restrict whole blocks into their coarse buffers where the receiver is coarser
       RebuildBufferCache<bound_type, true>(md, nbound, BndInfo::GetSendBndInfo,
                                            ProResInfo::GetInteriorRestrict);
     } else if constexpr (bound_type == BoundaryType::gmg_prolongate_send) {
@@ -129,14 +122,30 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
         const int bteam = team_member.league_rank() % nteams_per_buffer;
         const int iflag = team_member.league_rank();
 
+        // The metadata is sent even when the variable is unallocated
+        // A plain if, since NVCC can't first-capture a variable inside if constexpr
+        constexpr int nmeta = BufferMetadataSize(bound_type);
+        if (nmeta > 0) {
+          if (bteam == 0) {
+            Kokkos::single(Kokkos::PerTeam(team_member), [&]() {
+              for (int m = 0; m < nmeta; ++m)
+                bnd_info(b).buf(m) = bnd_info(b).meta[m];
+            });
+          }
+        }
         if (!bnd_info(b).allocated || bnd_info(b).same_to_same) {
           Kokkos::single(Kokkos::PerTeam(team_member),
                          [&]() { sending_nonzero_flags(iflag) = false; });
           return;
         }
-        Real threshold = bnd_info(b).var.allocation_threshold;
+        const Real threshold = bnd_info(b).var.allocation_threshold;
+        // Dense variables have a zero threshold, and flux correction and remesh buffers
+        // are always sent, so none of these need the check for non-zero values
+        const bool check_threshold = (threshold > 0.0) &&
+                                     (bound_type != BoundaryType::flxcor_send) &&
+                                     (bound_type != BoundaryType::remesh_send);
         bool non_zero[3]{false, false, false};
-        int idx_offset = 0;
+        int idx_offset = nmeta;
         for (int it = 0; it < bnd_info(b).ntopological_elements; ++it) {
           auto &idxer = bnd_info(b).idxer[it];
           const int iel = static_cast<int>(bnd_info(b).topo_idx[it]) % 3;
@@ -158,16 +167,17 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
                 Kokkos::parallel_for(Kokkos::ThreadVectorRange<>(team_member, Ni),
                                      [&](int m) { buf[m] = var[m]; });
 
-                bool mnon_zero = false;
-                Kokkos::parallel_reduce(
-                    Kokkos::ThreadVectorRange<>(team_member, Ni),
-                    [&](int m, bool &llnon_zero) {
-                      llnon_zero = llnon_zero || (std::abs(buf[m]) >= threshold);
-                    },
-                    Kokkos::LOr<bool, parthenon::DevMemSpace>(mnon_zero));
+                bool mnon_zero = !check_threshold;
+                if (check_threshold) {
+                  Kokkos::parallel_reduce(
+                      Kokkos::ThreadVectorRange<>(team_member, Ni),
+                      [&](int m, bool &llnon_zero) {
+                        llnon_zero = llnon_zero || (std::abs(buf[m]) >= threshold);
+                      },
+                      Kokkos::LOr<bool, parthenon::DevMemSpace>(mnon_zero));
+                }
 
                 lnon_zero = lnon_zero || mnon_zero;
-                if (bound_type == BoundaryType::flxcor_send) lnon_zero = true;
               },
               Kokkos::LOr<bool, parthenon::DevMemSpace>(non_zero[iel]));
           idx_offset += idxer.size();
@@ -180,12 +190,17 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
   // Send buffers
   if (Globals::sparse_config.enabled)
     Kokkos::deep_copy(sending_nonzero_flags_h, sending_nonzero_flags);
-  const bool coal_comm = pmesh->do_coalesced_comms;
+  const bool coal_comm = pmesh->UseCoalescedComms(bound_type);
 #ifdef MPI_PARALLEL
   if (!coal_comm) Kokkos::fence();
 #endif
   for (std::size_t ibuf = 0; ibuf < cache.buf_vec.size(); ++ibuf) {
     auto &buf = *cache.buf_vec[ibuf];
+    // Send buffers are sized exactly for what is packed into them
+    PARTHENON_DEBUG_REQUIRE(!buf.HasDataBuffer() ||
+                                buf.buffer().size() == cache.bnd_info_h(ibuf).size() +
+                                                           BufferMetadataSize(bound_type),
+                            "Send buffer size does not match the packed size.");
     if (!Globals::sparse_config.enabled) {
       buf.Send(coal_comm);
     } else {
@@ -201,7 +216,7 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
       }
     }
   }
-  if (pmesh->do_coalesced_comms)
+  if (pmesh->UseCoalescedComms(bound_type))
     pmesh->pcoalesced_comms->PackAndSend(md.get(), bound_type);
 
   return TaskStatus::complete;
@@ -225,6 +240,36 @@ template TaskStatus SendBoundBufsWithRestrictOption<BoundaryType::flxcor_send>(
 template TaskStatus
 SendBoundBufsWithRestrictOption<BoundaryType::gmg_same>(std::shared_ptr<MeshData<Real>> &,
                                                         bool);
+template TaskStatus SendBoundBufsWithRestrictOption<BoundaryType::remesh_send>(
+    std::shared_ptr<MeshData<Real>> &, bool);
+
+template <BoundaryType bound_type>
+TaskStatus SendBoundBufsComplete(std::shared_ptr<MeshData<Real>> &md) {
+  Mesh *pmesh = md->GetMeshPointer();
+  auto &cache = md->GetBvarsCache().GetSubCache(bound_type, true);
+  bool done = std::all_of(cache.buf_vec.begin(), cache.buf_vec.end(),
+                          [](auto pbuf) { return pbuf->IsAvailableForWrite(); });
+  if (pmesh->UseCoalescedComms(bound_type))
+    done = pmesh->pcoalesced_comms->IsAvailableForWrite(md.get(), bound_type) && done;
+  return done ? TaskStatus::complete : TaskStatus::incomplete;
+}
+
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::any>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::local>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::nonlocal>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::gmg_restrict_send>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus SendBoundBufsComplete<BoundaryType::gmg_prolongate_send>(
+    std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::flxcor_send>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::gmg_same>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SendBoundBufsComplete<BoundaryType::remesh_send>(std::shared_ptr<MeshData<Real>> &);
 
 template <BoundaryType bound_type>
 TaskStatus StartReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md) {
@@ -234,7 +279,7 @@ TaskStatus StartReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md) {
   if (cache.RequiresReinitialize(pmesh))
     InitializeBufferCache<bound_type>(md, &(pmesh->boundary_comm_map), &cache,
                                       ReceiveKey<sp_cv_t>);
-  if (!pmesh->do_coalesced_comms) {
+  if (!pmesh->UseCoalescedComms(bound_type)) {
     std::for_each(std::begin(cache.buf_vec), std::end(cache.buf_vec),
                   [](auto pbuf) { pbuf->TryStartReceive(); });
   }
@@ -256,6 +301,8 @@ template TaskStatus
 StartReceiveBoundBufs<BoundaryType::flxcor_recv>(std::shared_ptr<MeshData<Real>> &);
 template TaskStatus
 StartReceiveBoundBufs<BoundaryType::gmg_same>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+StartReceiveBoundBufs<BoundaryType::remesh_recv>(std::shared_ptr<MeshData<Real>> &);
 
 template <BoundaryType bound_type>
 TaskStatus ReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md) {
@@ -267,13 +314,20 @@ TaskStatus ReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md) {
     InitializeBufferCache<bound_type>(md, &(pmesh->boundary_comm_map), &cache,
                                       ReceiveKey<sp_cv_t>);
 
-  const bool coal_comm = pmesh->do_coalesced_comms;
+  const bool coal_comm = pmesh->UseCoalescedComms(bound_type);
   if (coal_comm) pmesh->pcoalesced_comms->TryReceiveAny(md.get(), bound_type);
   bool all_received = true;
   std::for_each(std::begin(cache.buf_vec), std::end(cache.buf_vec),
                 [&all_received, coal_comm](auto pbuf) {
                   all_received = pbuf->TryReceive(coal_comm) && all_received;
                 });
+  // Some MPIs only progress rendezvous sends while the sender is in MPI, so optionally
+  // wait for this rank's sends too (remesh waits on its sends separately). The MPI
+  // progress thread (PARTHENON_MPI_PROGRESS_US) may make this unnecessary.
+  if (coal_comm && all_received && pmesh->coalesced_wait_for_sends &&
+      !IsRemeshTransfer(bound_type))
+    all_received = pmesh->pcoalesced_comms->IsAvailableForWrite(
+        md.get(), GetAssociatedSender(bound_type));
 
   int ibound = 0;
   if (Globals::sparse_config.enabled && all_received) {
@@ -311,6 +365,46 @@ template TaskStatus
 ReceiveBoundBufs<BoundaryType::flxcor_recv>(std::shared_ptr<MeshData<Real>> &);
 template TaskStatus
 ReceiveBoundBufs<BoundaryType::gmg_same>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+ReceiveBoundBufs<BoundaryType::remesh_recv>(std::shared_ptr<MeshData<Real>> &);
+
+namespace {
+// Set the counters received at the front of the remesh buffers on the new blocks that
+// moved from another rank at the same level
+void SetRemeshCounters(std::shared_ptr<MeshData<Real>> &md, const int nbound) {
+  constexpr auto bound_type = BoundaryType::remesh_recv;
+  constexpr int nmeta = BufferMetadataSize(bound_type);
+  auto &cache = md->GetBvarsCache().GetSubCache(bound_type, false);
+  bool any_moved = false;
+  ForEachBoundary<bound_type>(
+      md, [&](auto pmb, sp_mbd_t rc, const nb_t &nb, const sp_cv_t v) {
+        any_moved = any_moved || nb.loc == pmb->loc;
+      });
+  if (!any_moved) return;
+
+  // Every remesh receive buffer holds at least the metadata, since a null send still
+  // sends it and the receive allocates a metadata-only buffer for it
+  for (int b = 0; b < nbound; ++b) {
+    PARTHENON_DEBUG_REQUIRE(cache.bnd_info_h(b).buf.size() >= nmeta,
+                            "Remesh receive buffer is missing its metadata.");
+  }
+  auto &bnd_info = cache.bnd_info;
+  ParArray2D<Real> meta("remesh counters", nbound, nmeta);
+  parthenon::par_for(
+      PARTHENON_AUTO_LABEL, 0, nbound - 1, 0, nmeta - 1,
+      KOKKOS_LAMBDA(const int b, const int m) { meta(b, m) = bnd_info(b).buf(m); });
+  auto meta_h = meta.GetHostMirrorAndCopy();
+
+  int ibound = 0;
+  ForEachBoundary<bound_type>(
+      md, [&](auto pmb, sp_mbd_t rc, const nb_t &nb, const sp_cv_t v) {
+        const std::size_t ibuf = cache.idx_vec[ibound++];
+        if (nb.loc != pmb->loc) return;
+        if (pmb->pmr) pmb->pmr->DerefinementCount() = static_cast<int>(meta_h(ibuf, 0));
+        v->dealloc_count = static_cast<int>(meta_h(ibuf, 1));
+      });
+}
+} // namespace
 
 template <BoundaryType bound_type>
 TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
@@ -326,10 +420,15 @@ TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
   }
 
   if (rebuild) {
+    constexpr bool set_without_prolongation =
+        bound_type == BoundaryType::gmg_restrict_recv ||
+        bound_type == BoundaryType::remesh_recv;
     if constexpr (bound_type == BoundaryType::gmg_prolongate_recv) {
       RebuildBufferCache<bound_type, false>(md, nbound, BndInfo::GetSetBndInfo,
                                             ProResInfo::GetInteriorProlongate);
-    } else if constexpr (bound_type == BoundaryType::gmg_restrict_recv) {
+    } else if constexpr (set_without_prolongation) {
+      // Remesh prolongation onto newly refined blocks happens after all of the remesh
+      // data has arrived, so nothing is prolongated when setting
       RebuildBufferCache<bound_type, false>(md, nbound, BndInfo::GetSetBndInfo,
                                             ProResInfo::GetNull);
     } else {
@@ -350,7 +449,7 @@ TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
         const int b = team_member.league_rank() / nteams_per_buffer;
         const int bteam = team_member.league_rank() % nteams_per_buffer;
         if (bnd_info(b).same_to_same) return;
-        int idx_offset = 0;
+        int idx_offset = BufferMetadataSize(bound_type);
         for (int it = 0; it < bnd_info(b).ntopological_elements; ++it) {
           auto &idxer = bnd_info(b).idxer[it];
           auto &lcoord_trans = bnd_info(b).lcoord_trans;
@@ -360,18 +459,37 @@ TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
           Real fac = ftemp; // Can't capture structured bindings
           const int iel = static_cast<int>(tel) % 3;
           const int Ni = idxer.template EndIdx<5>() - idxer.template StartIdx<5>() + 1;
-          if (bnd_info(b).allocated) {
+          const bool use_buf = bnd_info(b).buf_allocated;
+          if (bnd_info(b).allocated &&
+              (use_buf || bound_type != BoundaryType::flxcor_recv)) {
             const auto idxer_size = idxer.size();
             if (Ni <= 0 || idxer_size == 0) continue;
             const int n_units = static_cast<int>(idxer_size / Ni);
             const SplitFlatIndexRangeAmongTeams split(nteams_per_buffer, work_chunk_size,
                                                       n_units);
-            if (bnd_info(b).buf_allocated) {
+            const Real default_val = bnd_info(b).var.sparse_default_val;
+            // Use simpler loops when the index transformation is trivial and/or every
+            // index in the range is active
+            const bool identity = lcoord_trans.IsIdentity();
+            const bool all_active = idxer.AllActive();
+            // Templating on whether or not data comes from the buffer keeps the
+            // innermost loops free of branches
+            auto unpack = [&](auto use_buf_t) {
+              using use_buf_type = decltype(use_buf_t);
               Kokkos::parallel_for(
                   Kokkos::TeamThreadRange<>(team_member, split.GetStart(bteam),
                                             split.GetEnd(bteam)),
                   [&](const int idx) {
-                    Real *buf = &bnd_info(b).buf(idx * Ni + idx_offset);
+                    [[maybe_unused]] const Real *buf = nullptr;
+                    if constexpr (use_buf_type::value)
+                      buf = &bnd_info(b).buf(idx * Ni + idx_offset);
+                    auto val = [&](const int m) {
+                      if constexpr (use_buf_type::value) {
+                        return fac * buf[m];
+                      } else {
+                        return default_val;
+                      }
+                    };
                     const auto [t, u, v, k, j, i] = idxer(idx * Ni);
                     // Have to do this because of some weird issue about structure
                     // bindings being captured
@@ -381,35 +499,31 @@ TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
                     const int kk = k;
                     const int jj = j;
                     const int ii = i;
-                    Kokkos::parallel_for(
-                        Kokkos::ThreadVectorRange<>(team_member, Ni), [&](int m) {
-                          const auto [il, jl, kl] =
-                              lcoord_trans.InverseTransform({ii + m, jj, kk});
-                          if (idxer.IsActive(kl, jl, il))
-                            var(iel, tt, uu, vv, kl, jl, il) = fac * buf[m];
-                        });
+                    if (identity && all_active) {
+                      Real *var_ptr = &var(iel, tt, uu, vv, kk, jj, ii);
+                      Kokkos::parallel_for(Kokkos::ThreadVectorRange<>(team_member, Ni),
+                                           [&](int m) { var_ptr[m] = val(m); });
+                    } else if (identity) {
+                      Kokkos::parallel_for(
+                          Kokkos::ThreadVectorRange<>(team_member, Ni), [&](int m) {
+                            if (idxer.IsActive(kk, jj, ii + m))
+                              var(iel, tt, uu, vv, kk, jj, ii + m) = val(m);
+                          });
+                    } else {
+                      Kokkos::parallel_for(
+                          Kokkos::ThreadVectorRange<>(team_member, Ni), [&](int m) {
+                            const auto [il, jl, kl] =
+                                lcoord_trans.InverseTransform({ii + m, jj, kk});
+                            if (idxer.IsActive(kl, jl, il))
+                              var(iel, tt, uu, vv, kl, jl, il) = val(m);
+                          });
+                    }
                   });
-            } else if (bound_type != BoundaryType::flxcor_recv) {
-              const Real default_val = bnd_info(b).var.sparse_default_val;
-              Kokkos::parallel_for(
-                  Kokkos::TeamThreadRange<>(team_member, split.GetStart(bteam),
-                                            split.GetEnd(bteam)),
-                  [&](const int idx) {
-                    const auto [t, u, v, k, j, i] = idxer(idx * Ni);
-                    const int tt = t;
-                    const int uu = u;
-                    const int vv = v;
-                    const int kk = k;
-                    const int jj = j;
-                    const int ii = i;
-                    Kokkos::parallel_for(
-                        Kokkos::ThreadVectorRange<>(team_member, Ni), [&](int m) {
-                          const auto [il, jl, kl] =
-                              lcoord_trans.InverseTransform({ii + m, jj, kk});
-                          if (idxer.IsActive(kl, jl, il))
-                            var(iel, tt, uu, vv, kl, jl, il) = default_val;
-                        });
-                  });
+            };
+            if (use_buf) {
+              unpack(std::true_type());
+            } else {
+              unpack(std::false_type());
             }
           }
           idx_offset += idxer.size();
@@ -418,6 +532,7 @@ TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
 #ifdef MPI_PARALLEL
   Kokkos::fence();
 #endif
+  if constexpr (bound_type == BoundaryType::remesh_recv) SetRemeshCounters(md, nbound);
   std::for_each(std::begin(cache.buf_vec), std::end(cache.buf_vec),
                 [](auto pbuf) { pbuf->Stale(); });
   if (nbound > 0 && pmesh->multilevel && md->NumBlocks() > 0) {
@@ -440,6 +555,8 @@ SetBounds<BoundaryType::gmg_prolongate_recv>(std::shared_ptr<MeshData<Real>> &);
 template TaskStatus
 SetBounds<BoundaryType::flxcor_recv>(std::shared_ptr<MeshData<Real>> &);
 template TaskStatus SetBounds<BoundaryType::gmg_same>(std::shared_ptr<MeshData<Real>> &);
+template TaskStatus
+SetBounds<BoundaryType::remesh_recv>(std::shared_ptr<MeshData<Real>> &);
 
 template <BoundaryType bound_type>
 TaskStatus ProlongateBounds(std::shared_ptr<MeshData<Real>> &md) {

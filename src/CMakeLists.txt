@@ -220,6 +220,8 @@ add_library(parthenon
   mesh/mesh-gmg.cpp
   mesh/mesh.cpp
   mesh/mesh.hpp
+  mesh/mesh_layout.cpp
+  mesh/mesh_layout.hpp
   mesh/mesh_neighbors.hpp
   mesh/meshblock.hpp
   mesh/meshblock_pack.hpp
@@ -341,6 +343,8 @@ add_library(parthenon
   utils/interpolation.hpp
   utils/loop_utils.hpp
   utils/morton_number.hpp
+  utils/mpi_progress.cpp
+  utils/mpi_progress.hpp
   utils/mpi_types.hpp
   utils/multi_pointer.hpp
   utils/object_pool.hpp
