@@ -81,7 +81,8 @@ void MeshBlock::AllocateDeferred(ParameterInput *pin) {
   // Allocate what MeshBlockData would have allocated on construction
   auto &real_container = meshblock_data.Get();
   for (auto &v : real_container->GetVariableVector()) {
-    if (!Globals::sparse_config.enabled || !v->IsSparse()) v->Allocate(shared_from_this());
+    if (!Globals::sparse_config.enabled || !v->IsSparse())
+      v->Allocate(shared_from_this());
   }
   Metadata::FlagCollection flags({Metadata::Sparse, Metadata::ForceAllocOnNewBlocks});
   for (auto &v : real_container->GetVariablesByFlag(flags).vars()) {

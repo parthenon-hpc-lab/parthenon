@@ -34,6 +34,7 @@
 #define UTILS_MPI_PROGRESS_HPP_
 
 #include <atomic>
+#include <cstdint>
 #include <string>
 #include <thread>
 
@@ -80,7 +81,7 @@ class MPIProgressThread {
   std::thread thread_;
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_{false};
-  long long iterations_{0}; // written by the progress thread, read after join
+  std::int64_t iterations_{0}; // written by the progress thread, read after join
   double t_start_{0.0};
 #ifdef MPI_PARALLEL
   MPI_Comm comm_{MPI_COMM_NULL};

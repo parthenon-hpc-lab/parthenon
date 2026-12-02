@@ -60,20 +60,19 @@ void CopyCoalesced(Mesh *pmesh, ParArray1DRaw<BndId> &bids) {
         const int b = team_member.league_rank() / nteams_per_buffer;
         const int bteam = team_member.league_rank() % nteams_per_buffer;
         if (bids[b].buf_allocated) {
-          const SplitFlatIndexRangeAmongTeams split(nteams_per_buffer, 1,
-                                                    bids[b].size());
+          const SplitFlatIndexRangeAmongTeams split(nteams_per_buffer, 1, bids[b].size());
           Real *com_buf = &(bids[b].coalesced_buf(bids[b].start_idx()));
           Real *buf = &(bids[b].buf(0));
-          Kokkos::parallel_for(
-              Kokkos::TeamThreadRange<>(team_member, split.GetStart(bteam),
-                                        split.GetEnd(bteam)),
-              [&](const int idx) {
-                if constexpr (TO_COALESCED) {
-                  com_buf[idx] = buf[idx];
-                } else {
-                  buf[idx] = com_buf[idx];
-                }
-              });
+          Kokkos::parallel_for(Kokkos::TeamThreadRange<>(team_member,
+                                                         split.GetStart(bteam),
+                                                         split.GetEnd(bteam)),
+                               [&](const int idx) {
+                                 if constexpr (TO_COALESCED) {
+                                   com_buf[idx] = buf[idx];
+                                 } else {
+                                   buf[idx] = com_buf[idx];
+                                 }
+                               });
         }
       });
 }
@@ -89,8 +88,9 @@ CoalescedBuffer::CoalescedBuffer(bool sender, int partition_tag, int lane, int o
           sender ? Globals::my_rank : other_rank, sender ? other_rank : Globals::my_rank,
           comm,
           [](int size) {
-            return buf_t(Kokkos::view_alloc(Kokkos::WithoutInitializing, "Combined Buffer"),
-                         2 * size);
+            return buf_t(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "Combined Buffer"),
+                2 * size);
           },
           true),
       sparse_status_buffer(
@@ -436,10 +436,9 @@ bool CoalescedBuffersRank::TryReceiveAndUnpack(MeshData<Real> *pmd, int partitio
 //----------------------------------------------------------------------------------------
 CoalescedComms::CoalescedComms(Mesh *pmesh) : pmesh(pmesh) {
   // TODO(LFR): Switch to a different communicator for each BoundaryType pair
-  for (auto b_type :
-       {BoundaryType::any, BoundaryType::flxcor_send, BoundaryType::gmg_same,
-        BoundaryType::gmg_restrict_send, BoundaryType::gmg_prolongate_send,
-        BoundaryType::remesh_send}) {
+  for (auto b_type : {BoundaryType::any, BoundaryType::flxcor_send,
+                      BoundaryType::gmg_same, BoundaryType::gmg_restrict_send,
+                      BoundaryType::gmg_prolongate_send, BoundaryType::remesh_send}) {
     auto &comm = comms[b_type];
 #ifdef MPI_PARALLEL
     PARTHENON_MPI_CHECK(MPI_Comm_dup(MPI_COMM_WORLD, &comm));

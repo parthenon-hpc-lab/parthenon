@@ -5,9 +5,10 @@
 ## Current develop
 
 ### Added (new features/APIs/variables/...)
-
+- [[PR XXXX]](https://github.com/parthenon-hpc-lab/parthenon/pull/XXXX) Add opt-in MPI progress thread (`PARTHENON_MPI_PROGRESS_US`, `PARTHENON_MPI_PROGRESS_CPU`) and `parthenon/mesh/coalesced_wait_for_sends` option to keep polling coalesced sends in receive tasks
 
 ### Changed (changing behavior/API/variables/...)
+- [[PR XXXX]](https://github.com/parthenon-hpc-lab/parthenon/pull/XXXX) Transfer remesh data with `remesh_send`/`remesh_recv` boundary communication in a task list that also creates new blocks and exchanges remesh counters; size boundary buffers exactly; send only the packed part of non-coalesced buffers; speed up boundary pack/unpack kernels
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
 - [[PR 1481]](https://github.com/parthenon-hpc-lab/parthenon/pull/1481) Show warning for non standard compliant characters field labels and support internal replacement on output
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Rename boundary buffer ids/comm channels to comm lanes (`MeshData::SetBoundBufferId` -> `MeshData::SetCommLane`, `Mesh::SetNumberOfCommChannels` -> `Mesh::SetNumberOfCommLanes`, old names are removed) and make `MeshData::partition` a pointer to the `BlockListPartition` the `MeshData` was built from

@@ -3,7 +3,7 @@
 // Copyright(C) 2022 The Parthenon collaboration
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
-// (C) (or copyright) 2022. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2022-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -14,6 +14,8 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
 
 #ifndef UTILS_COMMUNICATION_BUFFER_HPP_
 #define UTILS_COMMUNICATION_BUFFER_HPP_
@@ -133,10 +135,11 @@ class CommBuffer {
 
   bool IsSparseReceiver() const { return *comm_type_ == BuffCommType::sparse_receiver; }
 
-  // A sparse receiver normally probes for its message to learn the size before posting the
-  // receive, so a large message only starts moving once the receiver polls. Given an upper
-  // bound on the size, the receive is posted right away when the current buffer is large
-  // enough or allocate is true (the bound is then allocated); otherwise it still probes.
+  // A sparse receiver normally probes for its message to learn the size before posting
+  // the receive, so a large message only starts moving once the receiver polls. Given an
+  // upper bound on the size, the receive is posted right away when the current buffer is
+  // large enough or allocate is true (the bound is then allocated); otherwise it still
+  // probes.
   void SetReceiveSizeBound(int size, bool allocate) {
     recv_size_bound_ = size;
     allocate_to_bound_ = allocate;

@@ -99,7 +99,7 @@ void MPIProgressThread::Loop() {
   }
 #endif
   const auto interval = std::chrono::microseconds(interval_us_);
-  long long n = 0;
+  std::int64_t n = 0;
   while (!stop_.load(std::memory_order_relaxed)) {
     int flag;
     MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, comm_, &flag, MPI_STATUS_IGNORE);

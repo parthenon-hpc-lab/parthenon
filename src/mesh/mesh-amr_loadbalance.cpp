@@ -177,10 +177,11 @@ SortedRemeshLabels(const std::vector<std::shared_ptr<Variable<Real>>> &vars) {
 }
 } // namespace
 
-Mesh::RemeshCounterBuffers_
-Mesh::SendRemeshCounters_(const BlockList_t &old_blocks, int onbs, int nbs, int nbe,
-                          const MeshLayout &old_layout, const MeshLayout &new_layout,
-                          const MeshLayoutOverlap &overlap) {
+Mesh::RemeshCounterBuffers_ Mesh::SendRemeshCounters_(const BlockList_t &old_blocks,
+                                                      int onbs, int nbs, int nbe,
+                                                      const MeshLayout &old_layout,
+                                                      const MeshLayout &new_layout,
+                                                      const MeshLayoutOverlap &overlap) {
   RemeshCounterBuffers_ counters;
 #ifdef MPI_PARALLEL
   MPI_Comm comm = GetMPIComm(remesh_counter_comm_label);
@@ -197,11 +198,10 @@ Mesh::SendRemeshCounters_(const BlockList_t &old_blocks, int onbs, int nbs, int 
       data.push_back(pmb->meshblock_data.Get()->GetVarPtr(label)->dealloc_count);
   }
   for (auto &[rank, data] : send_data) {
-    auto &buf =
-        counters.send
-            .emplace(rank, CommBuffer<std::vector<int>>(0, Globals::my_rank, rank, comm,
-                                                        get_resource))
-            .first->second;
+    auto &buf = counters.send
+                    .emplace(rank, CommBuffer<std::vector<int>>(0, Globals::my_rank, rank,
+                                                                comm, get_resource))
+                    .first->second;
     buf.Allocate(data.size());
     buf.buffer() = std::move(data);
     buf.Send();
@@ -216,8 +216,8 @@ Mesh::SendRemeshCounters_(const BlockList_t &old_blocks, int onbs, int nbs, int 
   // cannot know the number of counters per block
   for (auto &[rank, gids] : counters.recv_gids) {
     auto &buf = counters.recv
-                    .emplace(rank, CommBuffer<std::vector<int>>(
-                                       0, rank, Globals::my_rank, comm, get_resource, true))
+                    .emplace(rank, CommBuffer<std::vector<int>>(0, rank, Globals::my_rank,
+                                                                comm, get_resource, true))
                     .first->second;
     buf.TryStartReceive();
   }
@@ -628,8 +628,7 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     // Calculate new load balance
     std::vector<int> newrank(nbtotal);
     CalculateLoadBalance(newcost, newrank, nslist, nblist);
-    new_layout =
-        MeshLayout(std::move(newloc), std::move(newrank), std::move(newcost));
+    new_layout = MeshLayout(std::move(newloc), std::move(newrank), std::move(newcost));
   } // Construct new list region
 
   int nbs = nslist[Globals::my_rank];
@@ -648,8 +647,7 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
   int nprolong = 0;
   auto build_prolongation_cache = [&]() {
     for (int nn = nbs; nn <= nbe; nn++) {
-      if (overlap.IsRefined(nn))
-        nprolong += new_block_list[nn - nbs]->vars_cc_.size();
+      if (overlap.IsRefined(nn)) nprolong += new_block_list[nn - nbs]->vars_cc_.size();
     }
     prolongation_cache.Initialize(nprolong, resolved_packages.get());
     int iprolong = 0;
@@ -697,7 +695,8 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     TaskRegion &region = tc.AddRegion(1);
     auto &tl = region[0];
     // Send from the old blocks, restricting first where the new block is coarser
-    auto send = tl.AddTask(TaskID(), TF(SendBoundBufs<BoundaryType::remesh_send>), md_old);
+    auto send =
+        tl.AddTask(TaskID(), TF(SendBoundBufs<BoundaryType::remesh_send>), md_old);
     tl.AddTask(send, TF(RemeshSendsComplete), md_old);
 
     // While the sends are in flight, create the new blocks (without allocating their
@@ -715,21 +714,22 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
           BoundaryFlag block_bcs[6];
           SetBlockSizeAndBoundaries(loc, block_size, block_bcs);
           constexpr bool defer_allocation = true;
-          auto pmb = MeshBlock::Make(n, n - nbs, loc, block_size, block_bcs, this,
-                                     pin, app_in, packages, resolved_packages, gflag, 1.0,
-                                     defer_allocation);
+          auto pmb =
+              MeshBlock::Make(n, n - nbs, loc, block_size, block_bcs, this, pin, app_in,
+                              packages, resolved_packages, gflag, 1.0, defer_allocation);
           pmb->remesh_neighbors = std::move(new_remesh_neighbors[n - nbs]);
           new_block_list[n - nbs] = pmb;
         }
       }
       md_new = std::make_shared<MeshData<Real>>("base", new_block_list, this);
-      md_new->partition = std::make_shared<BlockListPartition>(
-          0, GridIdentifier::leaf(), new_block_list, this);
+      md_new->partition = std::make_shared<BlockListPartition>(0, GridIdentifier::leaf(),
+                                                               new_block_list, this);
       return BuildRemeshReceiveBuffers(md_new);
     });
     // Counters of the blocks moving between ranks at the same level
     tl.AddTask(TaskID(), "RemeshCountersSent", [&]() {
-      return RemeshCountersSent_(counters) ? TaskStatus::complete : TaskStatus::incomplete;
+      return RemeshCountersSent_(counters) ? TaskStatus::complete
+                                           : TaskStatus::incomplete;
     });
     auto counters_recv = tl.AddTask(TaskID(), "ReceiveRemeshCounters", [&]() {
       return TryReceiveRemeshCounters_(counters) ? TaskStatus::complete
@@ -760,8 +760,8 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     auto recv = tl.AddTask(start | alloc, "Receive", [&]() {
       return ReceiveBoundBufs<BoundaryType::remesh_recv>(md_new);
     });
-    auto set = tl.AddTask(
-        recv, "SetBounds", [&]() { return SetBounds<BoundaryType::remesh_recv>(md_new); });
+    auto set = tl.AddTask(recv, "SetBounds",
+                          [&]() { return SetBounds<BoundaryType::remesh_recv>(md_new); });
     if (any_newly_refined) {
       tl.AddTask(set, "ProlongateShared", [&]() {
         build_prolongation_cache();
@@ -772,8 +772,7 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
       });
     }
     TaskListStatus status = tc.Execute(task_collection_timeout_in_seconds);
-    PARTHENON_REQUIRE(status == TaskListStatus::complete,
-                      "Remesh communication failed.");
+    PARTHENON_REQUIRE(status == TaskListStatus::complete, "Remesh communication failed.");
 
     Kokkos::fence();
   }

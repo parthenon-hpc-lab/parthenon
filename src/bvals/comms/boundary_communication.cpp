@@ -343,11 +343,13 @@ TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
   }
 
   if (rebuild) {
+    constexpr bool set_without_prolongation =
+        bound_type == BoundaryType::gmg_restrict_recv ||
+        bound_type == BoundaryType::remesh_recv;
     if constexpr (bound_type == BoundaryType::gmg_prolongate_recv) {
       RebuildBufferCache<bound_type, false>(md, nbound, BndInfo::GetSetBndInfo,
                                             ProResInfo::GetInteriorProlongate);
-    } else if constexpr (bound_type == BoundaryType::gmg_restrict_recv ||
-                         bound_type == BoundaryType::remesh_recv) {
+    } else if constexpr (set_without_prolongation) {
       // Remesh prolongation onto newly refined blocks happens after all of the remesh
       // data has arrived, so nothing is prolongated when setting
       RebuildBufferCache<bound_type, false>(md, nbound, BndInfo::GetSetBndInfo,
@@ -396,15 +398,16 @@ TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
             // Templating on whether or not data comes from the buffer keeps the
             // innermost loops free of branches
             auto unpack = [&](auto use_buf_t) {
-              constexpr bool USE_BUF = decltype(use_buf_t)::value;
+              using use_buf_type = decltype(use_buf_t);
               Kokkos::parallel_for(
                   Kokkos::TeamThreadRange<>(team_member, split.GetStart(bteam),
                                             split.GetEnd(bteam)),
                   [&](const int idx) {
-                    const Real *buf = nullptr;
-                    if constexpr (USE_BUF) buf = &bnd_info(b).buf(idx * Ni + idx_offset);
+                    [[maybe_unused]] const Real *buf = nullptr;
+                    if constexpr (use_buf_type::value)
+                      buf = &bnd_info(b).buf(idx * Ni + idx_offset);
                     auto val = [&](const int m) {
-                      if constexpr (USE_BUF) {
+                      if constexpr (use_buf_type::value) {
                         return fac * buf[m];
                       } else {
                         return default_val;

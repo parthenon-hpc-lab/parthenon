@@ -107,16 +107,16 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
   };
 
   int ibound = 0;
-  ForEachBoundary<BTYPE>(md, [&](auto pmb, sp_mbd_t /*rc*/, const nb_t &nb,
-                                 const sp_cv_t v) {
-    const auto [send_size, recv_size] = buf_sizes[ibound++];
-    const int receiver_rank = nb.rank;
-    const int sender_rank = Globals::my_rank;
+  ForEachBoundary<BTYPE>(
+      md, [&](auto pmb, sp_mbd_t /*rc*/, const nb_t &nb, const sp_cv_t v) {
+        const auto [send_size, recv_size] = buf_sizes[ibound++];
+        const int receiver_rank = nb.rank;
+        const int sender_rank = Globals::my_rank;
 
 #ifdef MPI_PARALLEL
-    // Get a bi-directional mpi tag for this pair of blocks
-    auto comm_label = v->label();
-    mpi_comm_t comm = pmesh->GetMPIComm(comm_label);
+        // Get a bi-directional mpi tag for this pair of blocks
+        auto comm_label = v->label();
+        mpi_comm_t comm = pmesh->GetMPIComm(comm_label);
 
 #else
       // Setting to zero is fine here since this doesn't actually get used when everything
@@ -124,38 +124,38 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
       mpi_comm_t comm = 0;
 #endif
 
-    bool use_sparse_buffers = v->IsSet(Metadata::Sparse);
+        bool use_sparse_buffers = v->IsSet(Metadata::Sparse);
 
-    // Build send buffer (unless this is a receiving flux boundary)
-    if constexpr (IsSender(BTYPE)) {
-      reserve_pool(send_size);
-      pmesh->LockCommLaneNumbers(BTYPE);
-      for (int lane = 0; lane < pmesh->GetNumberOfCommLanes(BTYPE); ++lane) {
-        auto s_key = SendKey(pmb, nb, v, BTYPE, lane);
-        const int tag = pmesh->tag_map.GetTag(pmb, nb, lane);
-        if (buf_map.count(s_key) == 0)
-          buf_map[s_key] = CommBuffer<buf_pool_t<Real>::owner_t>(
-              tag, sender_rank, receiver_rank, comm, get_resource_method(send_size),
-              use_sparse_buffers);
-      }
-    }
-
-    // Also build the non-local receive buffers here
-    if constexpr (IsReceiver(BTYPE)) {
-      if (sender_rank != receiver_rank) {
-        reserve_pool(recv_size);
-        pmesh->LockCommLaneNumbers(BTYPE);
-        for (int lane = 0; lane < pmesh->GetNumberOfCommLanes(BTYPE); ++lane) {
-          auto r_key = ReceiveKey(pmb, nb, v, BTYPE, lane);
-          const int tag = pmesh->tag_map.GetTag(pmb, nb, lane);
-          if (buf_map.count(r_key) == 0)
-            buf_map[r_key] = CommBuffer<buf_pool_t<Real>::owner_t>(
-                tag, receiver_rank, sender_rank, comm,
-                get_resource_method(recv_size), use_sparse_buffers);
+        // Build send buffer (unless this is a receiving flux boundary)
+        if constexpr (IsSender(BTYPE)) {
+          reserve_pool(send_size);
+          pmesh->LockCommLaneNumbers(BTYPE);
+          for (int lane = 0; lane < pmesh->GetNumberOfCommLanes(BTYPE); ++lane) {
+            auto s_key = SendKey(pmb, nb, v, BTYPE, lane);
+            const int tag = pmesh->tag_map.GetTag(pmb, nb, lane);
+            if (buf_map.count(s_key) == 0)
+              buf_map[s_key] = CommBuffer<buf_pool_t<Real>::owner_t>(
+                  tag, sender_rank, receiver_rank, comm, get_resource_method(send_size),
+                  use_sparse_buffers);
+          }
         }
-      }
-    }
-  });
+
+        // Also build the non-local receive buffers here
+        if constexpr (IsReceiver(BTYPE)) {
+          if (sender_rank != receiver_rank) {
+            reserve_pool(recv_size);
+            pmesh->LockCommLaneNumbers(BTYPE);
+            for (int lane = 0; lane < pmesh->GetNumberOfCommLanes(BTYPE); ++lane) {
+              auto r_key = ReceiveKey(pmb, nb, v, BTYPE, lane);
+              const int tag = pmesh->tag_map.GetTag(pmb, nb, lane);
+              if (buf_map.count(r_key) == 0)
+                buf_map[r_key] = CommBuffer<buf_pool_t<Real>::owner_t>(
+                    tag, receiver_rank, sender_rank, comm, get_resource_method(recv_size),
+                    use_sparse_buffers);
+            }
+          }
+        }
+      });
 }
 
 template <BoundaryType BTYPE>
