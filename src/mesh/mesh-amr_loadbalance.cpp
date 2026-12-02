@@ -679,7 +679,7 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     // Send from the old blocks, restricting first where the new block is coarser
     auto send_bufs =
         tl.AddTask(TaskID(), TF(BuildBuffers<BoundaryType::remesh_send>), md_old);
-    if (do_coalesced_comms) {
+    if (do_coalesced_remesh_comms) {
       send_bufs = tl.AddTask(send_bufs, "SendCoalescedBufferInfo", [&]() {
         pcoalesced_comms->ResolveAndSendSendBuffers();
         return TaskStatus::complete;
@@ -741,7 +741,7 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     });
 
     auto info = recv_bufs;
-    if (do_coalesced_comms) {
+    if (do_coalesced_remesh_comms) {
       info = tl.AddTask(recv_bufs, "ReceiveCoalescedBufferInfo", [&]() {
         return pcoalesced_comms->TryReceiveBufferInfo() ? TaskStatus::complete
                                                         : TaskStatus::incomplete;

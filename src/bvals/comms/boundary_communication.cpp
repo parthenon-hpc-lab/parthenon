@@ -70,7 +70,7 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
   }
 
   bool can_write_combined{true};
-  if (pmesh->do_coalesced_comms)
+  if (pmesh->UseCoalescedComms(bound_type))
     can_write_combined =
         pmesh->pcoalesced_comms->IsAvailableForWrite(md.get(), bound_type);
 
@@ -179,7 +179,7 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
   // Send buffers
   if (Globals::sparse_config.enabled)
     Kokkos::deep_copy(sending_nonzero_flags_h, sending_nonzero_flags);
-  const bool coal_comm = pmesh->do_coalesced_comms;
+  const bool coal_comm = pmesh->UseCoalescedComms(bound_type);
 #ifdef MPI_PARALLEL
   if (!coal_comm) Kokkos::fence();
 #endif
@@ -204,7 +204,7 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
       }
     }
   }
-  if (pmesh->do_coalesced_comms)
+  if (pmesh->UseCoalescedComms(bound_type))
     pmesh->pcoalesced_comms->PackAndSend(md.get(), bound_type);
 
   return TaskStatus::complete;
@@ -237,7 +237,7 @@ TaskStatus SendBoundBufsComplete(std::shared_ptr<MeshData<Real>> &md) {
   auto &cache = md->GetBvarsCache().GetSubCache(bound_type, true);
   bool done = std::all_of(cache.buf_vec.begin(), cache.buf_vec.end(),
                           [](auto pbuf) { return pbuf->IsAvailableForWrite(); });
-  if (pmesh->do_coalesced_comms)
+  if (pmesh->UseCoalescedComms(bound_type))
     done = pmesh->pcoalesced_comms->IsAvailableForWrite(md.get(), bound_type) && done;
   return done ? TaskStatus::complete : TaskStatus::incomplete;
 }
@@ -267,7 +267,7 @@ TaskStatus StartReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md) {
   if (cache.RequiresReinitialize(pmesh))
     InitializeBufferCache<bound_type>(md, &(pmesh->boundary_comm_map), &cache,
                                       ReceiveKey<sp_cv_t>);
-  if (!pmesh->do_coalesced_comms) {
+  if (!pmesh->UseCoalescedComms(bound_type)) {
     std::for_each(std::begin(cache.buf_vec), std::end(cache.buf_vec),
                   [](auto pbuf) { pbuf->TryStartReceive(); });
   }
@@ -302,7 +302,7 @@ TaskStatus ReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md) {
     InitializeBufferCache<bound_type>(md, &(pmesh->boundary_comm_map), &cache,
                                       ReceiveKey<sp_cv_t>);
 
-  const bool coal_comm = pmesh->do_coalesced_comms;
+  const bool coal_comm = pmesh->UseCoalescedComms(bound_type);
   if (coal_comm) pmesh->pcoalesced_comms->TryReceiveAny(md.get(), bound_type);
   bool all_received = true;
   std::for_each(std::begin(cache.buf_vec), std::end(cache.buf_vec),

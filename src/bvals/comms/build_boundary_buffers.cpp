@@ -161,6 +161,7 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
 template <BoundaryType BTYPE>
 void RegisterCoalescedCommsSubset(std::shared_ptr<MeshData<Real>> &md) {
   Mesh *pmesh = md->GetMeshPointer();
+  if (!pmesh->UseCoalescedComms(BTYPE)) return;
   // Register the partition even if it has no off-rank neighbors, so that coalesced
   // communication on it is a no-op rather than an error
   if constexpr (IsSender(BTYPE)) {
@@ -196,7 +197,7 @@ TaskStatus BuildBuffers(std::shared_ptr<MeshData<Real>> &md) {
   PARTHENON_INSTRUMENT
   Mesh *pmesh = md->GetMeshPointer();
   (BuildBoundaryBufferSubset<BTYPES>(md, pmesh->boundary_comm_map), ...);
-  if (pmesh->do_coalesced_comms) (RegisterCoalescedCommsSubset<BTYPES>(md), ...);
+  (RegisterCoalescedCommsSubset<BTYPES>(md), ...);
   return TaskStatus::complete;
 }
 

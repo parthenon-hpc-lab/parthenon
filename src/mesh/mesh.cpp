@@ -102,6 +102,9 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
       do_coalesced_comms{pin->GetOrAddBoolean(
           "parthenon/mesh", "do_coalesced_comms", false,
           "Use coalesced MPI messages for inter-block communication")},
+      do_coalesced_remesh_comms{pin->GetOrAddBoolean(
+          "parthenon/mesh", "do_coalesced_remesh_comms", false,
+          "Use coalesced MPI messages for communication during remeshing")},
       coalesced_wait_for_sends{pin->GetOrAddBoolean(
           "parthenon/mesh", "coalesced_wait_for_sends", false,
           "Keep polling MPI in coalesced receive tasks until this rank's coalesced "

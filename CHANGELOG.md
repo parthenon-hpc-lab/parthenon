@@ -5,7 +5,7 @@
 ## Current develop
 
 ### Added (new features/APIs/variables/...)
-- [[PR XXXX]](https://github.com/parthenon-hpc-lab/parthenon/pull/XXXX) Add opt-in MPI progress thread (`PARTHENON_MPI_PROGRESS_US`, `PARTHENON_MPI_PROGRESS_CPU`) and `parthenon/mesh/coalesced_wait_for_sends` option to keep polling coalesced sends in receive tasks
+- [[PR XXXX]](https://github.com/parthenon-hpc-lab/parthenon/pull/XXXX) Add opt-in MPI progress thread (`PARTHENON_MPI_PROGRESS_US`, `PARTHENON_MPI_PROGRESS_CPU`) and `parthenon/mesh/coalesced_wait_for_sends` option to keep polling coalesced sends in receive tasks, and `parthenon/mesh/do_coalesced_remesh_comms` to coalesce remesh communication separately from ghost exchange
 
 ### Changed (changing behavior/API/variables/...)
 - [[PR XXXX]](https://github.com/parthenon-hpc-lab/parthenon/pull/XXXX) Transfer remesh data with `remesh_send`/`remesh_recv` boundary communication in a task list that also creates new blocks and exchanges remesh counters; size boundary buffers exactly; send only the packed part of non-coalesced buffers; speed up boundary pack/unpack kernels

@@ -610,7 +610,16 @@ To use coalesced communication, your input must include:
    
    parthenon/mesh/do_coalesced_comms = true
 
-curently by default this is set to ``false``.
+curently by default this is set to ``false``. The communication that moves field data
+from the old to the new blocks during a remesh is coalesced separately, with
+
+.. code::
+
+   parthenon/mesh/do_coalesced_remesh_comms = true
+
+which is also ``false`` by default. Each remesh sets up its communication channels once and
+uses them once, so the cost of setting up the coalesced buffers is not amortized over many
+exchanges as it is for ghost exchange.
 
 Implementation Details
 ~~~~~~~~~~~~~~~~~~~~~~
