@@ -123,8 +123,9 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
         const int iflag = team_member.league_rank();
 
         // The metadata is sent even when the variable is unallocated
+        // A plain if, since NVCC can't first-capture a variable inside if constexpr
         constexpr int nmeta = BufferMetadataSize(bound_type);
-        if constexpr (nmeta > 0) {
+        if (nmeta > 0) {
           if (bteam == 0) {
             Kokkos::single(Kokkos::PerTeam(team_member), [&]() {
               for (int m = 0; m < nmeta; ++m)
