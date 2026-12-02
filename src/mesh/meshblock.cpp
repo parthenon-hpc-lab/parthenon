@@ -192,19 +192,13 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
   // potentially used in the load balancing calculation, but not all
   // variables that we may want to communicate are necessarily relevant
   // to the cost per meshblock.
+  for (const auto &v : real_container->GetVariableVector())
+    if (IsRemeshedVariable(v)) vars_cc_.push_back(v);
+
+  // No RemeshComm
   using FC_t = Metadata::FlagCollection;
   // union of Independent and FillGhost
   FC_t flags({Metadata::Independent, Metadata::FillGhost}, true);
-  // Toss in RemeshComm for this one
-  const auto vars =
-      real_container
-          ->GetVariablesByFlag(flags + FC_t({Metadata::ForceRemeshComm}, true), {},
-                               FluxRequest::Any)
-          .vars();
-  for (const auto &v : vars)
-    vars_cc_.push_back(v);
-
-  // No RemeshComm
   if (pm->multilevel) {
     const auto refine_vars = real_container->GetVariablesByFlag(flags).vars();
     pmr = std::make_unique<MeshRefinement>(shared_from_this(), pin);

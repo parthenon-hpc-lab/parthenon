@@ -27,6 +27,9 @@
 //                               none: don't pin
 //                               N: pin the thread to CPU N
 //
+// Other values of either variable are an error. The thread is stopped by
+// ParthenonFinalize, or by MPI_Finalize if the application finalizes MPI itself.
+//
 // Requesting the thread requires MPI_THREAD_MULTIPLE. If MPI does not provide it, a
 // warning is printed and no thread is started.
 
@@ -34,7 +37,6 @@
 #define UTILS_MPI_PROGRESS_HPP_
 
 #include <atomic>
-#include <cstdint>
 #include <string>
 #include <thread>
 
@@ -57,8 +59,8 @@ class MPIProgressThread {
   // Start the progress thread if it was requested and MPI supports it. Collective.
   void Start();
 
-  // Stop the progress thread (if running) and print its statistics. Collective if the
-  // thread was started.
+  // Stop the progress thread (if running). Collective if the thread was started. If it
+  // is not called before MPI_Finalize, MPI_Finalize calls it.
   void Stop();
 
   bool Running() const { return running_; }
@@ -70,6 +72,7 @@ class MPIProgressThread {
 
   void ReadEnvironment();
   void ChooseCPU();
+  bool PinThread();
   void Loop();
 
   bool requested_{false};
@@ -81,8 +84,6 @@ class MPIProgressThread {
   std::thread thread_;
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_{false};
-  std::int64_t iterations_{0}; // written by the progress thread, read after join
-  double t_start_{0.0};
 #ifdef MPI_PARALLEL
   MPI_Comm comm_{MPI_COMM_NULL};
 #endif

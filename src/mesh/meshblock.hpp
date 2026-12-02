@@ -71,6 +71,14 @@ KOKKOS_FORCEINLINE_FUNCTION void par_for_inner(const team_mbr_t &team_member,
 std::array<IndexShape, 3> GetIndexShapes(const int nx1, const int nx2, const int nx3,
                                          bool multilevel, const Mesh *pmesh);
 
+// Variables whose state is carried across a remesh. This defines MeshBlock::vars_cc_ and
+// the variables that remesh communication loops over.
+template <class V>
+inline bool IsRemeshedVariable(const V &v) {
+  return v->IsSet(Metadata::Independent) || v->IsSet(Metadata::FillGhost) ||
+         v->IsSet(Metadata::ForceRemeshComm);
+}
+
 //----------------------------------------------------------------------------------------
 //! \class MeshBlock
 //! \brief data/functions associated with a single block

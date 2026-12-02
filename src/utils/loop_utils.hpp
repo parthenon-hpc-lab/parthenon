@@ -28,6 +28,7 @@
 #include "interface/metadata.hpp"
 #include "mesh/domain.hpp" // TODO(JMM): Remove me when possible
 #include "mesh/mesh.hpp"
+#include "mesh/meshblock.hpp"
 
 namespace parthenon {
 
@@ -94,14 +95,6 @@ inline auto &GetNeighborsOnFinerGMGGrid(MeshBlock *pmb, const GridIdentifier &gr
     return pmb->GetGMGSelfNeighbors();
   }
   return pmb->GetGMGFinerNeighbors();
-}
-
-// Variables whose state is carried across a remesh (this matches the selection of
-// MeshBlock::vars_cc_)
-template <class V>
-inline bool IsRemeshedVariable(const V &v) {
-  return v->IsSet(Metadata::Independent) || v->IsSet(Metadata::FillGhost) ||
-         v->IsSet(Metadata::ForceRemeshComm);
 }
 
 // Loop over boundaries (or shared geometric elements) for blocks contained

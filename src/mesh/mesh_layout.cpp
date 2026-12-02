@@ -39,7 +39,8 @@ MeshLayoutOverlap::MeshLayoutOverlap(const std::vector<LogicalLocation> &old_loc
     const auto &oloc = old_locs[on];
     const auto &nloc = new_locs[nn];
     if (nloc.level() == oloc.level()) {
-      PARTHENON_REQUIRE(nloc == oloc, "Old and new meshes are not in the same order.");
+      PARTHENON_REQUIRE_THROWS(nloc == oloc,
+                               "Old and new meshes are not in the same order.");
       old_of_new_[nn] = {on, 1};
       new_of_old_[on] = {nn, 1};
       change_[nn] = Change::same;
@@ -53,7 +54,8 @@ MeshLayoutOverlap::MeshLayoutOverlap(const std::vector<LogicalLocation> &old_loc
         old_of_new_[nn] = {on, 1};
         change_[nn] = Change::refined;
       }
-      PARTHENON_REQUIRE(nn > first, "Old and new meshes are not in the same order.");
+      PARTHENON_REQUIRE_THROWS(nn > first,
+                               "Old and new meshes are not in the same order.");
       new_of_old_[on++] = {first, nn - first};
     } else if (nloc.level() + 1 == oloc.level()) {
       // The old blocks starting at on were derefined into new block nn
@@ -62,15 +64,16 @@ MeshLayoutOverlap::MeshLayoutOverlap(const std::vector<LogicalLocation> &old_loc
              old_locs[on].GetParent() == nloc;
            ++on)
         new_of_old_[on] = {nn, 1};
-      PARTHENON_REQUIRE(on > first, "Old and new meshes are not in the same order.");
+      PARTHENON_REQUIRE_THROWS(on > first,
+                               "Old and new meshes are not in the same order.");
       old_of_new_[nn] = {first, on - first};
       change_[nn++] = Change::derefined;
     } else {
-      PARTHENON_FAIL("Remeshing only supports one level of refinement per block.");
+      PARTHENON_THROW("Remeshing only supports one level of refinement per block.");
     }
   }
-  PARTHENON_REQUIRE(on == nold && nn == nnew,
-                    "Old and new meshes do not cover the same domain.");
+  PARTHENON_REQUIRE_THROWS(on == nold && nn == nnew,
+                           "Old and new meshes do not cover the same domain.");
 }
 
 } // namespace parthenon

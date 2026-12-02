@@ -74,7 +74,7 @@ struct BndInfo {
   int alloc_status;
   bool same_to_same = false;
   // Values sent at the front of the buffer, see BufferMetadataSize
-  Real meta[2]{0.0, 0.0};
+  Real meta[MaxBufferMetadataSize()]{};
 
   buf_pool_t<Real>::weak_t buf;        // comm buffer from pool
   ParArrayND<Real, VariableState> var; // data variable used for comms

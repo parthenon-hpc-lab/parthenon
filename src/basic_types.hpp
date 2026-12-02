@@ -100,6 +100,16 @@ inline constexpr int BufferMetadataSize(BoundaryType btype) {
   return IsRemeshTransfer(btype) ? 2 : 0;
 }
 
+// Largest BufferMetadataSize over all boundary types
+inline constexpr int MaxBufferMetadataSize() {
+  int max_size = 0;
+  for (int b = 0; b < NUM_BNDRY_TYPES; ++b) {
+    const int size = BufferMetadataSize(static_cast<BoundaryType>(b));
+    if (size > max_size) max_size = size;
+  }
+  return max_size;
+}
+
 inline constexpr bool IsSender(BoundaryType btype) {
   if (btype == BoundaryType::flxcor_recv) return false;
   if (btype == BoundaryType::gmg_restrict_recv) return false;

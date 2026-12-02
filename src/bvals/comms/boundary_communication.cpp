@@ -195,12 +195,13 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
 #endif
   for (std::size_t ibuf = 0; ibuf < cache.buf_vec.size(); ++ibuf) {
     auto &buf = *cache.buf_vec[ibuf];
-    // Send what was packed, which fills the buffer except for the empty buffers of
-    // (local) multigrid messages from a block to itself
-    const int packed_size = cache.bnd_info_h(ibuf).size();
-    const int send_size = packed_size > 0 ? packed_size : -1;
+    // Send buffers are sized exactly for what is packed into them
+    PARTHENON_DEBUG_REQUIRE(!buf.HasDataBuffer() ||
+                                buf.buffer().size() == cache.bnd_info_h(ibuf).size() +
+                                                           BufferMetadataSize(bound_type),
+                            "Send buffer size does not match the packed size.");
     if (!Globals::sparse_config.enabled) {
-      buf.Send(coal_comm, send_size);
+      buf.Send(coal_comm);
     } else {
       // Reduce flags over all of the teams that contributed to filling a given buffer
       bool sending_nonz{false};
@@ -208,7 +209,7 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
         sending_nonz = sending_nonz || sending_nonzero_flags_h(i);
 
       if (sending_nonz) {
-        buf.Send(coal_comm, send_size);
+        buf.Send(coal_comm);
       } else {
         buf.SendNull(coal_comm);
       }
@@ -319,12 +320,9 @@ TaskStatus ReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md) {
                 [&all_received, coal_comm](auto pbuf) {
                   all_received = pbuf->TryReceive(coal_comm) && all_received;
                 });
-  // Some MPI implementations only progress rendezvous sends while the sending rank is
-  // inside MPI, so if we leave the exchange with sends in flight the receiving rank
-  // can be stalled until we next call MPI. Remesh transfers send from a different
-  // MeshData than they receive into, so the remesh driver has to wait on those instead.
-  // Running the MPI progress thread (PARTHENON_MPI_PROGRESS_US) may make this wait
-  // unnecessary.
+  // Some MPIs only progress rendezvous sends while the sender is in MPI, so optionally
+  // wait for this rank's sends too (remesh waits on its sends separately). The MPI
+  // progress thread (PARTHENON_MPI_PROGRESS_US) may make this unnecessary.
   if (coal_comm && all_received && pmesh->coalesced_wait_for_sends &&
       !IsRemeshTransfer(bound_type))
     all_received = pmesh->pcoalesced_comms->IsAvailableForWrite(

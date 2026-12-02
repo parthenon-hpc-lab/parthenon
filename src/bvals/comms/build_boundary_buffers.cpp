@@ -53,14 +53,10 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
   // Number of buffers of each size, and how many of those are for allocated variables
   std::unordered_map<std::size_t, std::size_t> nbufs, nbufs_allocated;
 
-  // The exact sizes of the send and receive buffers of each boundary, in the order
-  // ForEachBoundary visits them. Multigrid logic requires blocks sending messages to
-  // themselves (since the same block can show up on two multigrid levels). This doesn't
-  // require any data transfer, so the message size can be zero. It is essentially just a
-  // flag to show that the block is done being used on one level and can be used on the
-  // next level. Remesh transfers between an old and a new block that share a gid do
-  // carry data. Buffers with metadata hold just the metadata (from a pool of that size)
-  // while their variable is unallocated.
+  // Exact send and receive sizes of each boundary, in ForEachBoundary order. Multigrid
+  // blocks send empty messages to themselves to flag that a level is done; remesh
+  // transfers between old and new blocks with the same gid do carry data. Unallocated
+  // variables with metadata get a metadata-only buffer from its own pool.
   constexpr int metadata_size = BufferMetadataSize(BTYPE);
   std::vector<std::pair<int, int>> buf_sizes;
   const auto count_buffer = [&](int buf_size, bool allocated) {

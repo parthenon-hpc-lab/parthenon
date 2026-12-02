@@ -88,13 +88,10 @@ void ResetCommunicationInfrastructure(Mesh *pmesh) {
 } // namespace
 
 //----------------------------------------------------------------------------------------
-// \brief Build the remesh "neighbor" lists connecting old blocks on this rank to the new
-// blocks that overlap them, and new blocks on this rank (gids nbs to nbe) to the old
-// blocks that overlap them. The old blocks' lists are set directly; the new blocks'
-// lists are returned (indexed by gid - nbs), since the new blocks may not exist yet.
-// Blocks that are reused in place (same location, same rank) get no channels. Old and
-// new blocks can share a gid, which is unambiguous since a remesh channel always goes
-// from an old block to a new block.
+// \brief Connect old blocks on this rank to the new blocks overlapping them (stored on
+// the old blocks) and new blocks nbs..nbe to the old blocks overlapping them (returned,
+// indexed by gid - nbs, since the new blocks don't exist yet). Blocks reused in place
+// get no channels.
 
 std::vector<std::vector<NeighborBlock>>
 Mesh::SetRemeshNeighbors_(const BlockList_t &old_blocks, int onbs, int nbs, int nbe,

@@ -217,6 +217,8 @@ class TestCase(utils.test_case.TestCaseAbs):
                 "gold.out0.00004.rhdf",
                 "parthenon/job/problem_id=silver_coalesced",
                 "parthenon/mesh/do_coalesced_comms=true",
+                "parthenon/mesh/do_coalesced_remesh_comms=true",
+                "parthenon/mesh/coalesced_wait_for_sends=true",
             ]
         # check that we can dynamically enable outputs
         else:

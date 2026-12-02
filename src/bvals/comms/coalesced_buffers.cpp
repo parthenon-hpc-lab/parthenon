@@ -256,6 +256,11 @@ bool CoalescedBuffer::TryReceiveAndUnpack(const std::set<Uid_t> &vars) {
       if (stat[idx] == 1) {
         pvbbuf->SetReceived();
         if (!pvbbuf->HasDataBuffer()) pvbbuf->Allocate();
+        // The sender sizes bnd_id from its BndInfo and the receiver sizes the buffer from
+        // its own, so check they agree before unpacking into the buffer
+        PARTHENON_REQUIRE(pvbbuf->buffer().size() >=
+                              static_cast<std::size_t>(bnd_id.size()),
+                          "Coalesced message is larger than its receive buffer.");
       } else {
         pvbbuf->SetReceivedNull();
         pvbbuf->AllocateMetadataOnly();

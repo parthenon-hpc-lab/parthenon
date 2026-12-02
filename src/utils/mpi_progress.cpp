@@ -22,7 +22,6 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
-#include <vector>
 
 #ifdef __linux__
 #include <pthread.h>
@@ -36,10 +35,22 @@
 namespace parthenon {
 
 namespace {
-double Now() {
-  using clock = std::chrono::steady_clock;
-  return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+// Parse a non-negative integer, returning -1 if str is not one
+int ParseNonNegativeInt(const std::string &str) {
+  if (str.empty() || str.size() > 9 ||
+      !std::all_of(str.begin(), str.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    return -1;
+  return std::stoi(str);
 }
+
+#ifdef MPI_PARALLEL
+// Delete callback of an MPI_COMM_SELF attribute, which MPI_Finalize calls before it shuts
+// MPI down, so the thread is stopped even if the application finalizes MPI itself
+int StopOnFinalize(MPI_Comm /*comm*/, int keyval, void * /*attr*/, void * /*extra*/) {
+  MPIProgressThread::Instance().Stop();
+  return MPI_Comm_free_keyval(&keyval);
+}
+#endif
 } // namespace
 
 MPIProgressThread &MPIProgressThread::Instance() {
@@ -58,10 +69,19 @@ void MPIProgressThread::ReadEnvironment() {
   const char *us = std::getenv("PARTHENON_MPI_PROGRESS_US");
   if (us != nullptr && std::string(us) != "") {
     requested_ = true;
-    interval_us_ = std::max(0, std::atoi(us));
+    interval_us_ = ParseNonNegativeInt(us);
+    PARTHENON_REQUIRE_THROWS(interval_us_ >= 0,
+                             "PARTHENON_MPI_PROGRESS_US must be a non-negative integer "
+                             "number of microseconds, got '" +
+                                 std::string(us) + "'");
   }
   const char *cpu = std::getenv("PARTHENON_MPI_PROGRESS_CPU");
   if (cpu != nullptr && std::string(cpu) != "") cpu_setting_ = cpu;
+  PARTHENON_REQUIRE_THROWS(cpu_setting_ == "auto" || cpu_setting_ == "none" ||
+                               ParseNonNegativeInt(cpu_setting_) >= 0,
+                           "PARTHENON_MPI_PROGRESS_CPU must be 'auto', 'none' or a CPU "
+                           "number, got '" +
+                               cpu_setting_ + "'");
 }
 
 // Decide which CPU to pin the progress thread to, and remove it from the main thread's
@@ -70,7 +90,7 @@ void MPIProgressThread::ChooseCPU() {
 #ifdef __linux__
   if (cpu_setting_ == "none") return;
   if (cpu_setting_ != "auto") {
-    pinned_cpu_ = std::atoi(cpu_setting_.c_str());
+    pinned_cpu_ = ParseNonNegativeInt(cpu_setting_);
     return;
   }
   cpu_set_t mask;
@@ -88,29 +108,31 @@ void MPIProgressThread::ChooseCPU() {
 #endif
 }
 
+// Pin the progress thread to pinned_cpu_. Returns false if that failed.
+bool MPIProgressThread::PinThread() {
+#ifdef __linux__
+  if (pinned_cpu_ < 0) return true;
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  CPU_SET(pinned_cpu_, &mask);
+  return pthread_setaffinity_np(thread_.native_handle(), sizeof(mask), &mask) == 0;
+#else
+  return true;
+#endif
+}
+
 void MPIProgressThread::Loop() {
 #ifdef MPI_PARALLEL
-#ifdef __linux__
-  if (pinned_cpu_ >= 0) {
-    cpu_set_t mask;
-    CPU_ZERO(&mask);
-    CPU_SET(pinned_cpu_, &mask);
-    pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
-  }
-#endif
   const auto interval = std::chrono::microseconds(interval_us_);
-  std::int64_t n = 0;
   while (!stop_.load(std::memory_order_relaxed)) {
     int flag;
     MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, comm_, &flag, MPI_STATUS_IGNORE);
-    ++n;
     if (interval_us_ > 0) {
       std::this_thread::sleep_for(interval);
     } else {
       std::this_thread::yield();
     }
   }
-  iterations_ = n;
 #endif
 }
 
@@ -138,36 +160,36 @@ void MPIProgressThread::Start() {
   PARTHENON_MPI_CHECK(MPI_Query_thread(&provided));
   if (provided < MPI_THREAD_MULTIPLE) {
     if (Globals::my_rank == 0)
-      std::printf(
-          "### WARNING: PARTHENON_MPI_PROGRESS_US is set but MPI does not provide "
-          "MPI_THREAD_MULTIPLE (provided = %d), not starting the MPI progress "
-          "thread\n",
-          provided);
+      PARTHENON_WARN("PARTHENON_MPI_PROGRESS_US is set but MPI does not provide "
+                     "MPI_THREAD_MULTIPLE (provided = " +
+                     std::to_string(provided) +
+                     "), not starting the MPI progress thread");
     requested_ = false;
     return;
   }
   PARTHENON_MPI_CHECK(MPI_Comm_dup(MPI_COMM_WORLD, &comm_));
   ChooseCPU();
   stop_ = false;
-  t_start_ = Now();
   thread_ = std::thread([this]() { Loop(); });
   running_ = true;
-
-  // Report the pinning of every rank on rank 0
-  int info[3] = {pinned_cpu_, removed_from_main_ ? 1 : 0, 0};
-#ifdef __linux__
-  info[2] = sched_getcpu();
-#endif
-  std::vector<int> all(Globals::my_rank == 0 ? 3 * Globals::nranks : 0);
+  const bool pin_failed = !PinThread();
+  int keyval;
   PARTHENON_MPI_CHECK(
-      MPI_Gather(info, 3, MPI_INT, all.data(), 3, MPI_INT, 0, MPI_COMM_WORLD));
+      MPI_Comm_create_keyval(MPI_COMM_NULL_COPY_FN, StopOnFinalize, &keyval, nullptr));
+  PARTHENON_MPI_CHECK(MPI_Comm_set_attr(MPI_COMM_SELF, keyval, nullptr));
+
+  // Summarize the pinning over all ranks on rank 0
+  int counts[3] = {pinned_cpu_ >= 0 && !pin_failed, removed_from_main_, pin_failed};
+  int totals[3] = {0, 0, 0};
+  PARTHENON_MPI_CHECK(MPI_Reduce(counts, totals, 3, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD));
   if (Globals::my_rank == 0) {
-    std::printf("MPI progress thread started: interval %d us (%s), CPU setting '%s'\n",
-                interval_us_, interval_us_ > 0 ? "sleep" : "yield", cpu_setting_.c_str());
-    for (int r = 0; r < Globals::nranks; ++r)
-      std::printf("  rank %d: progress thread CPU %d%s, main thread on CPU %d\n", r,
-                  all[3 * r], all[3 * r + 1] ? " (removed from main thread mask)" : "",
-                  all[3 * r + 2]);
+    std::printf("MPI progress thread started: interval %d us (%s), CPU setting '%s', "
+                "pinned on %d of %d ranks (CPU removed from the main thread on %d)\n",
+                interval_us_, interval_us_ > 0 ? "sleep" : "yield", cpu_setting_.c_str(),
+                totals[0], Globals::nranks, totals[1]);
+    if (totals[2] > 0)
+      PARTHENON_WARN("Pinning the MPI progress thread failed on " +
+                     std::to_string(totals[2]) + " ranks");
     std::fflush(stdout);
   }
 #endif
@@ -179,18 +201,6 @@ void MPIProgressThread::Stop() {
   stop_ = true;
   thread_.join();
   running_ = false;
-  const double dt = Now() - t_start_;
-  double loc[2] = {static_cast<double>(iterations_), dt};
-  double mx[2], mn[2];
-  PARTHENON_MPI_CHECK(MPI_Reduce(loc, mx, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD));
-  PARTHENON_MPI_CHECK(MPI_Reduce(loc, mn, 2, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD));
-  if (Globals::my_rank == 0) {
-    std::printf("MPI progress thread: %.0f-%.0f iterations over %.3f s, mean period "
-                "%.2f-%.2f us\n",
-                mn[0], mx[0], dt, 1e6 * dt / std::max(mx[0], 1.0),
-                1e6 * dt / std::max(mn[0], 1.0));
-    std::fflush(stdout);
-  }
   PARTHENON_MPI_CHECK(MPI_Comm_free(&comm_));
 #endif
 }
