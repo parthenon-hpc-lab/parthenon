@@ -59,27 +59,31 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
   // require any data transfer, so the message size can be zero. It is essentially just a
   // flag to show that the block is done being used on one level and can be used on the
   // next level. Remesh transfers between an old and a new block that share a gid do
-  // carry data.
+  // carry data. Buffers with metadata hold just the metadata (from a pool of that size)
+  // while their variable is unallocated.
+  constexpr int metadata_size = BufferMetadataSize(BTYPE);
   std::vector<std::pair<int, int>> buf_sizes;
+  const auto count_buffer = [&](int buf_size, bool allocated) {
+    nbufs[buf_size] += 1;
+    nbufs_allocated[buf_size] += allocated;
+    if (metadata_size > 0) {
+      nbufs[metadata_size] += 1;
+      nbufs_allocated[metadata_size] += !allocated;
+    }
+  };
   ForEachBoundary<BTYPE>(
       md, [&](auto pmb, sp_mbd_t /*rc*/, const nb_t &nb, const sp_cv_t v) {
-        int send_size = 0, recv_size = 0;
+        int send_size = metadata_size, recv_size = metadata_size;
         if (pmb->gid != nb.gid || !nb.offsets.IsCell() || nb.remesh_transfer) {
-          if constexpr (IsSender(BTYPE)) send_size = GetSendBufferSize(pmb, nb, v);
+          if constexpr (IsSender(BTYPE)) send_size += GetSendBufferSize(pmb, nb, v);
           if constexpr (IsReceiver(BTYPE))
-            if (nb.rank != Globals::my_rank) recv_size = GetReceiveBufferSize(pmb, nb, v);
+            if (nb.rank != Globals::my_rank)
+              recv_size += GetReceiveBufferSize(pmb, nb, v);
         }
         buf_sizes.emplace_back(send_size, recv_size);
-        if constexpr (IsSender(BTYPE)) {
-          nbufs[send_size] += 1;
-          nbufs_allocated[send_size] += v->IsAllocated();
-        }
-        if constexpr (IsReceiver(BTYPE)) {
-          if (nb.rank != Globals::my_rank) {
-            nbufs[recv_size] += 1;
-            nbufs_allocated[recv_size] += v->IsAllocated();
-          }
-        }
+        if constexpr (IsSender(BTYPE)) count_buffer(send_size, v->IsAllocated());
+        if constexpr (IsReceiver(BTYPE))
+          if (nb.rank != Globals::my_rank) count_buffer(recv_size, v->IsAllocated());
       });
 
   // Make sure there is a pool for buffers of a size, with enough free buffers
@@ -106,6 +110,8 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
     };
   };
 
+  const auto get_metadata_resource = get_resource_method(metadata_size);
+
   int ibound = 0;
   ForEachBoundary<BTYPE>(
       md, [&](auto pmb, sp_mbd_t /*rc*/, const nb_t &nb, const sp_cv_t v) {
@@ -129,6 +135,7 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
         // Build send buffer (unless this is a receiving flux boundary)
         if constexpr (IsSender(BTYPE)) {
           reserve_pool(send_size);
+          if (metadata_size > 0) reserve_pool(metadata_size);
           pmesh->LockCommLaneNumbers(BTYPE);
           for (int lane = 0; lane < pmesh->GetNumberOfCommLanes(BTYPE); ++lane) {
             auto s_key = SendKey(pmb, nb, v, BTYPE, lane);
@@ -136,7 +143,7 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
             if (buf_map.count(s_key) == 0)
               buf_map[s_key] = CommBuffer<buf_pool_t<Real>::owner_t>(
                   tag, sender_rank, receiver_rank, comm, get_resource_method(send_size),
-                  use_sparse_buffers);
+                  use_sparse_buffers, metadata_size, get_metadata_resource);
           }
         }
 
@@ -144,6 +151,7 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
         if constexpr (IsReceiver(BTYPE)) {
           if (sender_rank != receiver_rank) {
             reserve_pool(recv_size);
+            if (metadata_size > 0) reserve_pool(metadata_size);
             pmesh->LockCommLaneNumbers(BTYPE);
             for (int lane = 0; lane < pmesh->GetNumberOfCommLanes(BTYPE); ++lane) {
               auto r_key = ReceiveKey(pmb, nb, v, BTYPE, lane);
@@ -151,7 +159,7 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
               if (buf_map.count(r_key) == 0)
                 buf_map[r_key] = CommBuffer<buf_pool_t<Real>::owner_t>(
                     tag, receiver_rank, sender_rank, comm, get_resource_method(recv_size),
-                    use_sparse_buffers);
+                    use_sparse_buffers, metadata_size, get_metadata_resource);
             }
           }
         }

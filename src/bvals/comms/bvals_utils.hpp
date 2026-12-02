@@ -181,7 +181,7 @@ inline auto CheckSendBufferCacheForRebuild(std::shared_ptr<MeshData<Real>> md) {
     if (v->IsAllocated()) {
       buf.Allocate();
     } else {
-      buf.Free();
+      buf.AllocateMetadataOnly();
     }
 
     if (ibuf < cache.bnd_info_h.size()) {

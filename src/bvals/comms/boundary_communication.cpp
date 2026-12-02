@@ -122,6 +122,16 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
         const int bteam = team_member.league_rank() % nteams_per_buffer;
         const int iflag = team_member.league_rank();
 
+        // The metadata is sent even when the variable is unallocated
+        constexpr int nmeta = BufferMetadataSize(bound_type);
+        if constexpr (nmeta > 0) {
+          if (bteam == 0) {
+            Kokkos::single(Kokkos::PerTeam(team_member), [&]() {
+              for (int m = 0; m < nmeta; ++m)
+                bnd_info(b).buf(m) = bnd_info(b).meta[m];
+            });
+          }
+        }
         if (!bnd_info(b).allocated || bnd_info(b).same_to_same) {
           Kokkos::single(Kokkos::PerTeam(team_member),
                          [&]() { sending_nonzero_flags(iflag) = false; });
@@ -134,7 +144,7 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
                                      (bound_type != BoundaryType::flxcor_send) &&
                                      (bound_type != BoundaryType::remesh_send);
         bool non_zero[3]{false, false, false};
-        int idx_offset = 0;
+        int idx_offset = nmeta;
         for (int it = 0; it < bnd_info(b).ntopological_elements; ++it) {
           auto &idxer = bnd_info(b).idxer[it];
           const int iel = static_cast<int>(bnd_info(b).topo_idx[it]) % 3;
@@ -359,6 +369,44 @@ ReceiveBoundBufs<BoundaryType::gmg_same>(std::shared_ptr<MeshData<Real>> &);
 template TaskStatus
 ReceiveBoundBufs<BoundaryType::remesh_recv>(std::shared_ptr<MeshData<Real>> &);
 
+namespace {
+// Set the counters received at the front of the remesh buffers on the new blocks that
+// moved from another rank at the same level
+void SetRemeshCounters(std::shared_ptr<MeshData<Real>> &md, const int nbound) {
+  constexpr auto bound_type = BoundaryType::remesh_recv;
+  constexpr int nmeta = BufferMetadataSize(bound_type);
+  auto &cache = md->GetBvarsCache().GetSubCache(bound_type, false);
+  bool any_moved = false;
+  ForEachBoundary<bound_type>(
+      md, [&](auto pmb, sp_mbd_t rc, const nb_t &nb, const sp_cv_t v) {
+        any_moved = any_moved || nb.loc == pmb->loc;
+      });
+  if (!any_moved) return;
+
+  // Every remesh receive buffer holds at least the metadata, since a null send still
+  // sends it and the receive allocates a metadata-only buffer for it
+  for (int b = 0; b < nbound; ++b) {
+    PARTHENON_DEBUG_REQUIRE(cache.bnd_info_h(b).buf.size() >= nmeta,
+                            "Remesh receive buffer is missing its metadata.");
+  }
+  auto &bnd_info = cache.bnd_info;
+  ParArray2D<Real> meta("remesh counters", nbound, nmeta);
+  parthenon::par_for(
+      PARTHENON_AUTO_LABEL, 0, nbound - 1, 0, nmeta - 1,
+      KOKKOS_LAMBDA(const int b, const int m) { meta(b, m) = bnd_info(b).buf(m); });
+  auto meta_h = meta.GetHostMirrorAndCopy();
+
+  int ibound = 0;
+  ForEachBoundary<bound_type>(
+      md, [&](auto pmb, sp_mbd_t rc, const nb_t &nb, const sp_cv_t v) {
+        const std::size_t ibuf = cache.idx_vec[ibound++];
+        if (nb.loc != pmb->loc) return;
+        if (pmb->pmr) pmb->pmr->DerefinementCount() = static_cast<int>(meta_h(ibuf, 0));
+        v->dealloc_count = static_cast<int>(meta_h(ibuf, 1));
+      });
+}
+} // namespace
+
 template <BoundaryType bound_type>
 TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
   PARTHENON_INSTRUMENT
@@ -402,7 +450,7 @@ TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
         const int b = team_member.league_rank() / nteams_per_buffer;
         const int bteam = team_member.league_rank() % nteams_per_buffer;
         if (bnd_info(b).same_to_same) return;
-        int idx_offset = 0;
+        int idx_offset = BufferMetadataSize(bound_type);
         for (int it = 0; it < bnd_info(b).ntopological_elements; ++it) {
           auto &idxer = bnd_info(b).idxer[it];
           auto &lcoord_trans = bnd_info(b).lcoord_trans;
@@ -485,6 +533,7 @@ TaskStatus SetBounds(std::shared_ptr<MeshData<Real>> &md) {
 #ifdef MPI_PARALLEL
   Kokkos::fence();
 #endif
+  if constexpr (bound_type == BoundaryType::remesh_recv) SetRemeshCounters(md, nbound);
   std::for_each(std::begin(cache.buf_vec), std::end(cache.buf_vec),
                 [](auto pbuf) { pbuf->Stale(); });
   if (nbound > 0 && pmesh->multilevel && md->NumBlocks() > 0) {

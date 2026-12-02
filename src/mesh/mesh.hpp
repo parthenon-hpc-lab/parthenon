@@ -506,22 +506,6 @@ class Mesh {
   SetRemeshNeighbors_(const BlockList_t &old_blocks, int onbs, int nbs, int nbe,
                       const MeshLayout &old_layout, const MeshLayout &new_layout,
                       const MeshLayoutOverlap &overlap);
-  // Derefinement and sparse deallocation counters of the blocks that move between ranks
-  // at the same level, by the other rank
-  struct RemeshCounterBuffers_ {
-    std::map<int, CommBuffer<std::vector<int>>> send, recv;
-    std::map<int, std::vector<int>> recv_gids;
-  };
-  RemeshCounterBuffers_ SendRemeshCounters_(const BlockList_t &old_blocks, int onbs,
-                                            int nbs, int nbe,
-                                            const MeshLayout &old_layout,
-                                            const MeshLayout &new_layout,
-                                            const MeshLayoutOverlap &overlap);
-  bool RemeshCountersSent_(RemeshCounterBuffers_ &counters);
-  bool TryReceiveRemeshCounters_(RemeshCounterBuffers_ &counters);
-  void SetRemeshCounters_(const RemeshCounterBuffers_ &counters,
-                          const BlockList_t &new_blocks, int nbs);
-  static constexpr const char *remesh_counter_comm_label = "parthenon::remesh_counters";
   void BuildGMGBlockLists(ParameterInput *pin, ApplicationInput *app_in);
   void SetGMGNeighbors();
 

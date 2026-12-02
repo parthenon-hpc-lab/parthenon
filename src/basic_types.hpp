@@ -93,6 +93,13 @@ inline constexpr bool IsRemeshTransfer(BoundaryType btype) {
   return btype == BoundaryType::remesh_send || btype == BoundaryType::remesh_recv;
 }
 
+// Number of values at the front of each communication buffer of btype that are sent
+// even by a null send. Remesh transfers carry the derefinement count of the block and the
+// sparse deallocation count of the variable.
+inline constexpr int BufferMetadataSize(BoundaryType btype) {
+  return IsRemeshTransfer(btype) ? 2 : 0;
+}
+
 inline constexpr bool IsSender(BoundaryType btype) {
   if (btype == BoundaryType::flxcor_recv) return false;
   if (btype == BoundaryType::gmg_restrict_recv) return false;

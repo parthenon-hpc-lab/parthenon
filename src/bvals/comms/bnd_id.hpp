@@ -74,6 +74,11 @@ struct BndId {
   int &start_idx() { return data[9]; }
 
   bool buf_allocated{false};
+  // Size of the buffer metadata, which is communicated even when buf_allocated is false
+  int metadata_size{0};
+  // Number of values this buffer contributes to the coalesced buffer
+  KOKKOS_FORCEINLINE_FUNCTION
+  int CommunicatedSize() { return buf_allocated ? size() : metadata_size; }
   buf_pool_t<Real>::weak_t buf;   // comm buffer from pool
   BufArray1D<Real> coalesced_buf; // Combined buffer
 

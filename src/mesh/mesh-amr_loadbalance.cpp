@@ -146,102 +146,6 @@ Mesh::SetRemeshNeighbors_(const BlockList_t &old_blocks, int onbs, int nbs, int 
 }
 
 //----------------------------------------------------------------------------------------
-// \brief Same-level moves between ranks also carry per-block and per-variable counters
-// (derefinement count, sparse deallocation counters) that are not field data. They are
-// sent in one integer message per pair of ranks, packed for each block as the
-// derefinement count followed by the dealloc count of each remeshed variable in label
-// order. The receives are posted here too; they need only the gids of the new blocks.
-
-namespace {
-std::vector<std::string>
-SortedRemeshLabels(const std::vector<std::shared_ptr<Variable<Real>>> &vars) {
-  std::vector<std::string> labels;
-  for (const auto &v : vars)
-    labels.push_back(v->label());
-  std::sort(labels.begin(), labels.end());
-  return labels;
-}
-} // namespace
-
-Mesh::RemeshCounterBuffers_ Mesh::SendRemeshCounters_(const BlockList_t &old_blocks,
-                                                      int onbs, int nbs, int nbe,
-                                                      const MeshLayout &old_layout,
-                                                      const MeshLayout &new_layout,
-                                                      const MeshLayoutOverlap &overlap) {
-  RemeshCounterBuffers_ counters;
-#ifdef MPI_PARALLEL
-  MPI_Comm comm = GetMPIComm(remesh_counter_comm_label);
-  auto get_resource = [](int size) { return std::vector<int>(size); };
-
-  std::map<int, std::vector<int>> send_data;
-  for (int i = 0; i < old_blocks.size(); ++i) {
-    const int nn = overlap.SameNewGid(onbs + i);
-    if (nn < 0 || new_layout.Rank(nn) == Globals::my_rank) continue;
-    auto &pmb = old_blocks[i];
-    auto &data = send_data[new_layout.Rank(nn)];
-    data.push_back(pmb->pmr ? pmb->pmr->DerefinementCount() : 0);
-    for (const auto &label : SortedRemeshLabels(pmb->vars_cc_))
-      data.push_back(pmb->meshblock_data.Get()->GetVarPtr(label)->dealloc_count);
-  }
-  for (auto &[rank, data] : send_data) {
-    auto &buf = counters.send
-                    .emplace(rank, CommBuffer<std::vector<int>>(0, Globals::my_rank, rank,
-                                                                comm, get_resource))
-                    .first->second;
-    buf.Allocate(data.size());
-    buf.buffer() = std::move(data);
-    buf.Send();
-  }
-
-  for (int nn = nbs; nn <= nbe; ++nn) {
-    const int on = overlap.SameOldGid(nn);
-    if (on < 0 || old_layout.Rank(on) == Globals::my_rank) continue;
-    counters.recv_gids[old_layout.Rank(on)].push_back(nn);
-  }
-  // Sparse receivers size their buffer from the message, since a rank without old blocks
-  // cannot know the number of counters per block
-  for (auto &[rank, gids] : counters.recv_gids) {
-    auto &buf = counters.recv
-                    .emplace(rank, CommBuffer<std::vector<int>>(0, rank, Globals::my_rank,
-                                                                comm, get_resource, true))
-                    .first->second;
-    buf.TryStartReceive();
-  }
-#endif
-  return counters;
-}
-
-bool Mesh::RemeshCountersSent_(RemeshCounterBuffers_ &counters) {
-  bool sent = true;
-  for (auto &[rank, buf] : counters.send)
-    sent = buf.IsAvailableForWrite() && sent;
-  return sent;
-}
-
-bool Mesh::TryReceiveRemeshCounters_(RemeshCounterBuffers_ &counters) {
-  bool received = true;
-  for (auto &[rank, buf] : counters.recv)
-    received = buf.TryReceive() && received;
-  return received;
-}
-
-void Mesh::SetRemeshCounters_(const RemeshCounterBuffers_ &counters,
-                              const BlockList_t &new_blocks, int nbs) {
-  for (const auto &[rank, gids] : counters.recv_gids) {
-    const auto &data = counters.recv.at(rank).buffer();
-    std::size_t idx = 0;
-    for (const int nn : gids) {
-      auto &pmb = new_blocks[nn - nbs];
-      const int deref = data[idx++];
-      if (pmb->pmr) pmb->pmr->DerefinementCount() = deref;
-      for (const auto &label : SortedRemeshLabels(pmb->vars_cc_))
-        pmb->meshblock_data.Get()->GetVarPtr(label)->dealloc_count = data[idx++];
-    }
-    PARTHENON_REQUIRE(idx == data.size(), "Unexpected number of remesh counters.");
-  }
-}
-
-//----------------------------------------------------------------------------------------
 // \!fn void Mesh::LoadBalancingAndAdaptiveMeshRefinement(ParameterInput *pin)
 // \brief Main function for adaptive mesh refinement
 
@@ -672,7 +576,6 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     tag_map.ResolveMap();
 
     std::shared_ptr<MeshData<Real>> md_new;
-    RemeshCounterBuffers_ counters;
     TaskCollection tc;
     TaskRegion &region = tc.AddRegion(1);
     auto &tl = region[0];
@@ -720,25 +623,6 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     // md_new is set by the create task, so the tasks below take it by reference
     auto recv_bufs =
         tl.AddTask(create, TF(BuildBuffers<BoundaryType::remesh_recv>), std::ref(md_new));
-
-    // Counters of the blocks moving between ranks at the same level
-    auto counters_post = tl.AddTask(TaskID(), "PostRemeshCounters", [&]() {
-      counters = SendRemeshCounters_(block_list, onbs, nbs, nbe, old_layout, new_layout,
-                                     overlap);
-      return TaskStatus::complete;
-    });
-    tl.AddTask(counters_post, "RemeshCountersSent", [&]() {
-      return RemeshCountersSent_(counters) ? TaskStatus::complete
-                                           : TaskStatus::incomplete;
-    });
-    auto counters_recv = tl.AddTask(counters_post, "ReceiveRemeshCounters", [&]() {
-      return TryReceiveRemeshCounters_(counters) ? TaskStatus::complete
-                                                 : TaskStatus::incomplete;
-    });
-    tl.AddTask(counters_recv | create, "SetRemeshCounters", [&]() {
-      SetRemeshCounters_(counters, new_block_list, nbs);
-      return TaskStatus::complete;
-    });
 
     auto info = recv_bufs;
     if (do_coalesced_remesh_comms) {

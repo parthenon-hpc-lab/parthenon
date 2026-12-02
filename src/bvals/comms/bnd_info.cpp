@@ -167,7 +167,13 @@ BndInfo BndInfo::GetSendBndInfo(MeshBlock *pmb, const NeighborBlock &nb,
   // parent or daughter block of pmb), and change the IndexRangeType
   // accordingly
   if (nb.offsets.IsCell()) idx_range_type = IndexRangeType::InteriorSend;
-  return BndInfo(pmb, nb, v, buf, idx_range_type);
+  BndInfo out(pmb, nb, v, buf, idx_range_type);
+  if (nb.remesh_transfer) {
+    static_assert(BufferMetadataSize(BoundaryType::remesh_send) == 2);
+    out.meta[0] = pmb->pmr ? pmb->pmr->DerefinementCount() : 0;
+    out.meta[1] = v->dealloc_count;
+  }
+  return out;
 }
 
 BndInfo BndInfo::GetSetBndInfo(MeshBlock *pmb, const NeighborBlock &nb,
