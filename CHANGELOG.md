@@ -5,7 +5,7 @@
 ## Current develop
 
 ### Added (new features/APIs/variables/...)
-
+- [[PR 1508]](https://github.com/parthenon-hpc-lab/parthenon/pull/1508) Add quadratic prolongation
 
 ### Changed (changing behavior/API/variables/...)
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
