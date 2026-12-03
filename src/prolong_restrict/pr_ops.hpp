@@ -317,7 +317,7 @@ struct ProlongateQuadratic {
   Do(const int l, const int m, const int n, const int k, const int j, const int i,
      const IndexRange &ckb, const IndexRange &cjb, const IndexRange &cib,
      const IndexRange &kb, const IndexRange &jb, const IndexRange &ib,
-     const Coordinates_t coords, const Coordinates_t &coarse_coords,
+     const Coordinates_t &coords, const Coordinates_t &coarse_coords,
      const ParArrayND<Real, VariableState> *pcoarse,
      const ParArrayND<Real, VariableState> *pfine) {
     using TE = TopologicalElement;
