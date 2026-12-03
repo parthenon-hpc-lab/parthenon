@@ -291,6 +291,9 @@ using ProlongateSharedMinMod = ProlongateSharedGeneral<true, false>;
 using ProlongateSharedLinear = ProlongateSharedGeneral<false, false>;
 using ProlongatePiecewiseConstant = ProlongateSharedGeneral<false, true>;
 
+// Implements a quadratic prolongation based on a generalization of
+// Tomida and Stone (2022), Section 2.3.1, to non-uniform grids.
+// Note they they refer to this prolongation as tri-cubic.
 struct ProlongateQuadratic {
   static constexpr bool OperationRequired(TopologicalElement fel,
                                           TopologicalElement cel) {
@@ -306,6 +309,8 @@ struct ProlongateQuadratic {
     const Real xp = coarse_coords.X<DIM, el>(ci + 1);
     const Real xf = coords.X<DIM, el>(fi);
 
+    // Assuming a uniform grid recovers the weights given by
+    // Tomida and Stone (2022).
     w[0] = (xf - xc) * (xf - xp) / ((xm - xc) * (xm - xp));
     w[1] = (xf - xm) * (xf - xp) / ((xc - xm) * (xc - xp));
     w[2] = (xf - xm) * (xf - xc) / ((xp - xm) * (xp - xc));
@@ -332,9 +337,9 @@ struct ProlongateQuadratic {
     constexpr bool INCLUDE_X3 =
         (DIM > 2) && (el == TE::CC || el == TE::F1 || el == TE::F2 || el == TE::E3);
 
-    const int fi = INCLUDE_X1 ? (i - cib.s) * 2 + ib.s : ib.s;
-    const int fj = INCLUDE_X2 ? (j - cjb.s) * 2 + jb.s : jb.s;
-    const int fk = INCLUDE_X3 ? (k - ckb.s) * 2 + kb.s : kb.s;
+    const int fi = (DIM > 0) ? (i - cib.s) * 2 + ib.s : ib.s;
+    const int fj = (DIM > 1) ? (j - cjb.s) * 2 + jb.s : jb.s;
+    const int fk = (DIM > 2) ? (k - ckb.s) * 2 + kb.s : kb.s;
 
     for (int ok_child = 0; ok_child < 1 + INCLUDE_X3; ++ok_child) {
       Real wk[3]{0.0, 1.0, 0.0};
