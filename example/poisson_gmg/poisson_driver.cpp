@@ -11,6 +11,8 @@
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
 
+// This file was made in part with generative AI.
+
 #include <algorithm>
 #include <cstdio>
 #include <memory>
@@ -20,6 +22,7 @@
 // Local Includes
 #include "amr_criteria/refinement_package.hpp"
 #include "bvals/comms/bvals_in_one.hpp"
+#include "element_poisson_package.hpp"
 #include "interface/metadata.hpp"
 #include "interface/update.hpp"
 #include "mesh/meshblock_pack.hpp"
@@ -57,10 +60,11 @@ parthenon::DriverStatus PoissonDriver::Execute() {
 TaskCollection PoissonDriver::MakeTaskCollection(BlockList_t &blocks) {
   using namespace parthenon;
   using namespace poisson_package;
+  auto pkg = pmesh->packages.Get("poisson_package");
+  if (pkg->Param<std::string>("element") != "cell") return MakeElementTaskCollection();
+
   TaskCollection tc;
   TaskID none(0);
-
-  auto pkg = pmesh->packages.Get("poisson_package");
   auto use_exact_rhs = pkg->Param<bool>("use_exact_rhs");
   auto psolver =
       pkg->Param<std::shared_ptr<parthenon::solvers::SolverBase>>("solver_pointer");
@@ -122,6 +126,63 @@ TaskCollection PoissonDriver::MakeTaskCollection(BlockList_t &blocks) {
           },
           this, i);
     }
+  }
+  return tc;
+}
+
+TaskCollection PoissonDriver::MakeElementTaskCollection() {
+  using namespace parthenon;
+  using namespace poisson_package;
+  TaskCollection tc;
+  TaskID none(0);
+
+  auto pkg = pmesh->packages.Get("poisson_package");
+  auto psolver = pkg->Param<std::shared_ptr<solvers::SolverBase>>("solver_pointer");
+  auto *eq = pkg->MutableParam<ElementEq>("poisson_equation");
+  using TL = TypeList<u>;
+
+  auto partitions = pmesh->GetDefaultBlockPartitions();
+  const int num_partitions = partitions.size();
+  TaskRegion &region = tc.AddRegion(num_partitions);
+  for (int i = 0; i < num_partitions; ++i) {
+    TaskList &tl = region[i];
+    auto &md = pmesh->mesh_data.Add("base", partitions[i]);
+    auto &md_u = pmesh->mesh_data.Add("u", md, {u::name()});
+    auto &md_rhs = pmesh->mesh_data.Add("rhs", md, {u::name()});
+
+    // Set rhs = A.u_exact, or rhs = u_exact
+    TaskID get_rhs;
+    if (pkg->Param<bool>("use_exact_rhs")) {
+      auto copy_u = tl.AddTask(none, TF(solvers::utils::CopyData<TL>), md, md_u);
+      auto comm = AddBoundaryExchangeTasks<BoundaryType::any>(copy_u, tl, md_u,
+                                                              pmesh->multilevel);
+      get_rhs = eq->Ax(tl, comm, md, md_u, md_rhs);
+    } else {
+      get_rhs = tl.AddTask(none, TF(solvers::utils::CopyData<TL>), md, md_rhs);
+    }
+
+    // Solve A.u = rhs from u = 0
+    auto zero_u = tl.AddTask(get_rhs, TF(solvers::utils::SetToZero<TL>), md_u);
+    auto setup = psolver->AddSetupTasks(tl, zero_u, i, pmesh);
+    auto solve = psolver->AddTasks(tl, setup, i, pmesh);
+
+    // Compare to the exact solution
+    auto copy_back = tl.AddTask(solve, TF(solvers::utils::CopyData<TL>), md_u, md);
+    auto diff = tl.AddTask(copy_back, StoreElementError, md);
+    auto count = solvers::utils::GlobalElementCount<TL>(diff, tl, &nelements, md);
+    auto get_err = solvers::utils::DotProduct<TypeList<exact>>(count, tl, &err, md, md);
+    tl.AddTask(
+        get_err,
+        [](PoissonDriver *driver, int partition) {
+          if (partition != 0) return TaskStatus::complete;
+          driver->final_rms_error = std::sqrt(driver->err.val / driver->nelements.val);
+          if (Globals::my_rank == 0) {
+            printf("Owned elements: %.0f\n", driver->nelements.val);
+            printf("Final rms error: %e\n", driver->final_rms_error);
+          }
+          return TaskStatus::complete;
+        },
+        this, i);
   }
   return tc;
 }

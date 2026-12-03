@@ -323,6 +323,12 @@ the same index conventions as the loop body:
   packs and variable packs work in Parthenon, where you can request fluxes from the pack and do 
   it for any direction. Here the flux view only contains fluxes and only for the direction 
   requested on construction.
+- ``make_flux_pack_view(idx_range, pack)`` -- a flux view over all three directions. As in
+  ``SparsePack::flux(b, te, ...)``, the topological element selects the direction:
+  ``fv(TE::F2, var(), idx)`` is the ``X2DIR`` flux of a cell variable, and
+  ``fv(TE::E3, var(), idx)`` the ``X3DIR`` (edge) flux of a face variable. Kernels written
+  against ``pv(te, var(), idx)``, such as a discrete divergence, then take either a pack
+  view of a face field or this view of a cell variable's fluxes.
 
 Each view accepts the same index forms the body produces (flat ``int``, ``Index3``,
 or explicit ``k``, ``j``, ``i``), so a kernel can be written once and reused across inner

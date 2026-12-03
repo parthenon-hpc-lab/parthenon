@@ -17,8 +17,9 @@
 
 // Flux-side counterparts of the state views in pack_view.hpp.
 // flux_pack_view_t views the flux arrays of a set of pack variables for one sweep
-// direction; flux_view_t is the single-variable analog. They mirror pack_view_t /
-// var_view_t and reuse the shared check_* predicates from the pack-view header.
+// direction or all three; flux_view_t is the single-variable, one-direction analog. They
+// mirror pack_view_t / var_view_t and reuse the shared check_* predicates from the
+// pack-view header.
 
 #include "pack/sparse_pack/sparse_pack.hpp"
 #include "utils/type_list.hpp"
@@ -28,59 +29,100 @@
 
 namespace parthenon::loop_abstraction {
 
-// A view over the *flux* arrays of a pack for one sweep direction, mirroring
-// pack_view_t (which views state). Constructed with a fixed direction; index
-// contracts (int / MemoryOffset / Index3 / k,j,i) match pack_view_t.
+// A view over the *flux* arrays of a pack, mirroring pack_view_t (which views state).
+// With NDIR == 1 it is constructed for a fixed direction and accessed without a
+// topological element. With NDIR == 3 it holds all three directions and the element
+// selects one, as in SparsePack::flux(b, te, ...): a face for the flux of a cell
+// variable (TE::F1 is the X1DIR flux), an edge for that of a face variable (TE::E1 the
+// X1DIR flux). Index contracts (int / MemoryOffset / Index3 / k,j,i) match pack_view_t.
 //
 // NOTE: not every variable in a with_fluxes pack has a flux array -- a variable
 // present in the pack but without Metadata::WithFluxes leaves its flux slot
 // default-constructed (null data, size 0). make_flux_pack_view detects this and stores
 // nullptr for such variables; accessing one is a bug caught (debug builds only) by
 // the DEBUG_REQUIRE below.
-
-template <loop_tag LOOP_TAG, inner_tag INNER_TAG, class PackType, class... Ts>
+template <loop_tag LOOP_TAG, inner_tag INNER_TAG, int NDIR, class PackType, class... Ts>
 struct flux_pack_view_t {
+  static_assert(NDIR == 1 || NDIR == 3, "A flux view holds one or all three directions.");
   using TL = parthenon::TypeList<Ts...>;
   KOKKOS_DEFAULTED_FUNCTION
   flux_pack_view_t() = default;
 
   template <class var_t>
+    requires(NDIR == 1)
   KOKKOS_INLINE_FUNCTION parthenon::Real &operator()(var_t v, int idx) const {
-    static_assert(TL::template IsIn<var_t>(), "Type must be in flux view type list.");
-    parthenon::Real *base = data_[SumSizesBefore<TL, var_t>() + v.idx];
-    PARTHENON_DEBUG_REQUIRE(base != nullptr,
-                            "flux view accessed for a variable with no flux array");
-    return base[idx];
+    return Base(0, v)[idx];
   }
 
   template <class var_t>
+    requires(NDIR == 1)
   KOKKOS_INLINE_FUNCTION parthenon::Real &operator()(var_t v, MemoryOffset idx) const {
     return (*this)(v, idx.flat);
   }
 
   template <class var_t>
+    requires(NDIR == 1)
   KOKKOS_INLINE_FUNCTION parthenon::Real &operator()(var_t v, Index3 in) const {
-    static_assert(TL::template IsIn<var_t>(), "Type must be in flux view type list.");
-    parthenon::Real *base = data_[SumSizesBefore<TL, var_t>() + v.idx];
-    PARTHENON_DEBUG_REQUIRE(base != nullptr,
-                            "flux view accessed for a variable with no flux array");
-    return base[memory_indexer->GetFlatIdx(in.k, in.j, in.i) - shift_];
+    return Base(0, v)[memory_indexer->GetFlatIdx(in.k, in.j, in.i) - shift_];
   }
 
   template <class var_t>
+    requires(NDIR == 1)
   KOKKOS_INLINE_FUNCTION parthenon::Real &operator()(var_t v, int k, int j, int i) const {
     return (*this)(v, Index3{k, j, i});
   }
 
-  std::array<parthenon::Real *, SumSizesBefore<TL>()> data_{};
+  template <class var_t>
+    requires(NDIR == 3)
+  KOKKOS_INLINE_FUNCTION parthenon::Real &operator()(TopologicalElement te, var_t v,
+                                                     int idx) const {
+    return Base(static_cast<int>(te) % 3, v)[idx];
+  }
+
+  template <class var_t>
+    requires(NDIR == 3)
+  KOKKOS_INLINE_FUNCTION parthenon::Real &operator()(TopologicalElement te, var_t v,
+                                                     MemoryOffset idx) const {
+    return (*this)(te, v, idx.flat);
+  }
+
+  template <class var_t>
+    requires(NDIR == 3)
+  KOKKOS_INLINE_FUNCTION parthenon::Real &operator()(TopologicalElement te, var_t v,
+                                                     Index3 in) const {
+    return Base(static_cast<int>(te) % 3,
+                v)[memory_indexer->GetFlatIdx(in.k, in.j, in.i) - shift_];
+  }
+
+  template <class var_t>
+    requires(NDIR == 3)
+  KOKKOS_INLINE_FUNCTION parthenon::Real &operator()(TopologicalElement te, var_t v,
+                                                     int k, int j, int i) const {
+    return (*this)(te, v, Index3{k, j, i});
+  }
+
+  std::array<parthenon::Real *, NDIR * SumSizesBefore<TL>()> data_{};
   int shift_ = 0;
   const parthenon::Indexer3D *memory_indexer = nullptr;
+
+ private:
+  // Flux array of component v.idx of var_t along the d-th held direction
+  template <class var_t>
+  KOKKOS_FORCEINLINE_FUNCTION parthenon::Real *Base(const int d, var_t v) const {
+    static_assert(TL::template IsIn<var_t>(), "Type must be in flux view type list.");
+    parthenon::Real *base =
+        data_[d * SumSizesBefore<TL>() + SumSizesBefore<TL, var_t>() + v.idx];
+    PARTHENON_DEBUG_REQUIRE(base != nullptr,
+                            "flux view accessed for a variable with no flux array");
+    return base;
+  }
 };
 
 // logical_coords specialization: forward straight to pack.flux() with coordinates,
 // no cached pointers (mirrors pack_view_t's logical_coords specialization).
-template <loop_tag LOOP_TAG, class PackType, class... Ts>
-struct flux_pack_view_t<LOOP_TAG, inner_tag::logical_coords, PackType, Ts...> {
+template <loop_tag LOOP_TAG, int NDIR, class PackType, class... Ts>
+struct flux_pack_view_t<LOOP_TAG, inner_tag::logical_coords, NDIR, PackType, Ts...> {
+  static_assert(NDIR == 1 || NDIR == 3, "A flux view holds one or all three directions.");
   const PackType *pack = nullptr;
   int b = 0;
   int s = 0;
@@ -94,22 +136,39 @@ struct flux_pack_view_t<LOOP_TAG, inner_tag::logical_coords, PackType, Ts...> {
       : pack(pack_in), b(block), s(sparse), dir(dir_in) {}
 
   template <class var_t>
+    requires(NDIR == 1)
   KOKKOS_FORCEINLINE_FUNCTION parthenon::Real &operator()(var_t v, Index3 in) const {
-    static_assert(parthenon::TypeList<Ts...>::template IsIn<var_t>(),
-                  "Type must be in flux view type list.");
-    return pack->flux(b, dir, var_t(v.idx + s * var_t::size()), in.k, in.j, in.i);
+    return (*this)(v, in.k, in.j, in.i);
   }
 
   template <class var_t>
+    requires(NDIR == 1)
   KOKKOS_FORCEINLINE_FUNCTION parthenon::Real &operator()(var_t v, int k, int j,
                                                           int i) const {
     static_assert(parthenon::TypeList<Ts...>::template IsIn<var_t>(),
                   "Type must be in flux view type list.");
     return pack->flux(b, dir, var_t(v.idx + s * var_t::size()), k, j, i);
   }
+
+  template <class var_t>
+    requires(NDIR == 3)
+  KOKKOS_FORCEINLINE_FUNCTION parthenon::Real &operator()(TopologicalElement te, var_t v,
+                                                          Index3 in) const {
+    return (*this)(te, v, in.k, in.j, in.i);
+  }
+
+  template <class var_t>
+    requires(NDIR == 3)
+  KOKKOS_FORCEINLINE_FUNCTION parthenon::Real &operator()(TopologicalElement te, var_t v,
+                                                          int k, int j, int i) const {
+    static_assert(parthenon::TypeList<Ts...>::template IsIn<var_t>(),
+                  "Type must be in flux view type list.");
+    return pack->flux(b, te, var_t(v.idx + s * var_t::size()), k, j, i);
+  }
 };
 
-template <class IndexSpaceType, class sparse_pack_t, class... Ts>
+// dir is the direction of an NDIR == 1 view, and is ignored when NDIR == 3
+template <int NDIR, class IndexSpaceType, class sparse_pack_t, class... Ts>
 KOKKOS_INLINE_FUNCTION auto
 make_flux_pack_view_impl(const InnerIndexRange<IndexSpaceType> &idx_range,
                          const sparse_pack_t &pack_in, const int dir, const int s,
@@ -118,33 +177,37 @@ make_flux_pack_view_impl(const InnerIndexRange<IndexSpaceType> &idx_range,
   constexpr loop_tag LOOP_TAG = IndexSpaceType::loop_tag_v;
   constexpr inner_tag INNER_TAG = IndexSpaceType::inner_tag_v;
   if constexpr (INNER_TAG == inner_tag::logical_coords) {
-    return flux_pack_view_t<LOOP_TAG, INNER_TAG, sparse_pack_t, Ts...>{
+    return flux_pack_view_t<LOOP_TAG, INNER_TAG, NDIR, sparse_pack_t, Ts...>{
         &pack_in, idx_range.block, s, dir};
   } else {
-    flux_pack_view_t<LOOP_TAG, INNER_TAG, sparse_pack_t, Ts...> out;
+    flux_pack_view_t<LOOP_TAG, INNER_TAG, NDIR, sparse_pack_t, Ts...> out;
     const auto &memory_indexer = idx_range.pidx_space->GetMemoryIndexer();
     out.memory_indexer = &memory_indexer;
     out.shift_ = memory_indexer.GetFlatIdx(idx_range.ks, idx_range.js, idx_range.is);
-    (
-        [&] {
-          constexpr std::size_t vstart = SumSizesBefore<TL, Ts>();
-          const std::size_t sparse_offset = s * Ts::size();
-          for (std::size_t v = 0; v < Ts::size(); ++v) {
-            // Cache the flux base pointer only if this variable actually has a flux
-            // array; a with_fluxes pack may contain non-WithFluxes variables whose
-            // flux slot is empty (see note on flux_view_t).
-            if (pack_in.GetSize(idx_range.block, Ts()) > 0) {
-              const int vidx =
-                  pack_in.GetLowerBound(idx_range.block, Ts()) + (v + sparse_offset);
-              const auto &fvar = pack_in.flux(idx_range.block, dir, vidx);
-              out.data_[vstart + v] =
-                  fvar.size() > 0 ? fvar.data() + out.shift_ : nullptr;
-            } else {
-              out.data_[vstart + v] = nullptr;
+    for (int d = 0; d < NDIR; ++d) {
+      const int fdir = (NDIR == 1) ? dir : d + 1;
+      (
+          [&] {
+            constexpr std::size_t vstart = SumSizesBefore<TL, Ts>();
+            const std::size_t dstart = d * SumSizesBefore<TL>();
+            const std::size_t sparse_offset = s * Ts::size();
+            for (std::size_t v = 0; v < Ts::size(); ++v) {
+              // Cache the flux base pointer only if this variable actually has a flux
+              // array; a with_fluxes pack may contain non-WithFluxes variables whose
+              // flux slot is empty (see note on flux_view_t).
+              auto &ptr = out.data_[dstart + vstart + v];
+              if (pack_in.GetSize(idx_range.block, Ts()) > 0) {
+                const int vidx =
+                    pack_in.GetLowerBound(idx_range.block, Ts()) + (v + sparse_offset);
+                const auto &fvar = pack_in.flux(idx_range.block, fdir, vidx);
+                ptr = fvar.size() > 0 ? fvar.data() + out.shift_ : nullptr;
+              } else {
+                ptr = nullptr;
+              }
             }
-          }
-        }(),
-        ...);
+          }(),
+          ...);
+    }
     return out;
   }
 }
@@ -158,7 +221,20 @@ make_flux_pack_view(const InnerIndexRange<IndexSpaceType> &idx_range,
   using full_tl = parthenon::TypeList<Ts...>;
   using no_sparse_tl = parthenon::filter_type_list_t<full_tl, check_not_sparse_type>;
   using filtered_tl = parthenon::filter_type_list_t<no_sparse_tl, check_fixed_size>;
-  return make_flux_pack_view_impl(idx_range, pack_in, dir, 0, filtered_tl{});
+  return make_flux_pack_view_impl<1>(idx_range, pack_in, dir, 0, filtered_tl{});
+}
+
+// Flux view over the dense flux-carrying variables of `pack_in` in all three
+// directions, selected by topological element: fv(TE::F2, var(), idx) is the X2DIR
+// flux of a cell variable.
+template <class IndexSpaceType, class... Ts>
+KOKKOS_INLINE_FUNCTION auto
+make_flux_pack_view(const InnerIndexRange<IndexSpaceType> &idx_range,
+                    const parthenon::SparsePack<Ts...> &pack_in) {
+  using full_tl = parthenon::TypeList<Ts...>;
+  using no_sparse_tl = parthenon::filter_type_list_t<full_tl, check_not_sparse_type>;
+  using filtered_tl = parthenon::filter_type_list_t<no_sparse_tl, check_fixed_size>;
+  return make_flux_pack_view_impl<3>(idx_range, pack_in, 0, 0, filtered_tl{});
 }
 
 // Flux view over the sparse (material) flux-carrying variables, sparse index `s`.
@@ -170,7 +246,7 @@ make_sparse_flux_pack_view(const InnerIndexRange<IndexSpaceType> &idx_range,
   using full_tl = parthenon::TypeList<Ts...>;
   using no_sparse_tl = parthenon::filter_type_list_t<full_tl, check_sparse_type>;
   using filtered_tl = parthenon::filter_type_list_t<no_sparse_tl, check_fixed_size>;
-  return make_flux_pack_view_impl(idx_range, pack_in, dir, s, filtered_tl{});
+  return make_flux_pack_view_impl<1>(idx_range, pack_in, dir, s, filtered_tl{});
 }
 
 // A view over the *flux* array of a *single* (anonymous) variable of a pack, for one
