@@ -209,7 +209,10 @@ constexpr TopologicalElement FlatBoundsElement(TopologicalElement te) {
 // Whether element (k, j, i) of type el, with interior bounds kb, jb, ib, is owned by
 // block b of the pack. Only valid on the leaf grid. Every cell is owned, so callers need
 // no constexpr-if around this (nvcc rejects device lambdas that first capture kb, jb, ib
-// inside one).
+// inside one). Reductions weight by it rather than returning early on unowned elements:
+// with Kokkos_ENABLE_AGGRESSIVE_VECTORIZATION, host MDRange loops carry #pragma ivdep on
+// icpx, which then drops updates to array-valued (summable_array_t) reductions guarded by
+// an early return.
 template <TopologicalElement el, class pack_t>
 KOKKOS_FORCEINLINE_FUNCTION bool
 IsOwnedElement(const pack_t &pack, const int b, const IndexRange &kb,
@@ -657,14 +660,14 @@ Real DotProductElement(const std::shared_ptr<MeshData<Real>> &md_a, const pack_t
       pack_a.GetNBlocks() - 1, 0, nvars - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
       KOKKOS_LAMBDA(const int b, const int c, const int k, const int j, const int i,
                     Real &lsum) {
-        if (!IsOwnedElement<te>(pack_a, b, kb, jb, ib, k, j, i)) return;
+        const Real own = IsOwnedElement<te>(pack_a, b, kb, jb, ib, k, j, i);
         const Real var_a = pack_a(b, te, c, k, j, i);
         const Real var_b = pack_b(b, te, c, k, j, i);
         if constexpr (VolumeWeight) {
           const auto vol = pack_a.GetCoordinates(b).template Volume<te>(k, j, i);
-          lsum += var_a * var_b * vol * vol;
+          lsum += own * var_a * var_b * vol * vol;
         } else {
-          lsum += var_a * var_b;
+          lsum += own * var_a * var_b;
         }
       },
       Kokkos::Sum<Real>(gsum));
@@ -730,16 +733,16 @@ DoubleDotProductElement(const std::shared_ptr<MeshData<Real>> &md_a, const pack_
       pack_a.GetNBlocks() - 1, 0, nvars - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
       KOKKOS_LAMBDA(const int b, const int c, const int k, const int j, const int i,
                     summable_array_t<Real, 2> &lsum) {
-        if (!IsOwnedElement<te>(pack_a, b, kb, jb, ib, k, j, i)) return;
+        const Real own = IsOwnedElement<te>(pack_a, b, kb, jb, ib, k, j, i);
         const Real var_a = pack_a(b, te, c, k, j, i);
         const Real var_b = pack_b(b, te, c, k, j, i);
         if constexpr (VolumeWeight) {
           const auto vol = pack_a.GetCoordinates(b).template Volume<te>(k, j, i);
-          lsum[0] += var_a * var_a * vol * vol;
-          lsum[1] += var_a * var_b * vol * vol;
+          lsum[0] += own * var_a * var_a * vol * vol;
+          lsum[1] += own * var_a * var_b * vol * vol;
         } else {
-          lsum[0] += var_a * var_a;
-          lsum[1] += var_a * var_b;
+          lsum[0] += own * var_a * var_a;
+          lsum[1] += own * var_a * var_b;
         }
       },
       Kokkos::Sum<summable_array_t<Real, 2>>(gsum));
