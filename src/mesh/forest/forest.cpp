@@ -76,9 +76,8 @@ Forest Forest::HyperRectangular(RegionSize mesh_size, RegionSize block_size,
   for (auto dir : {X1DIR, X2DIR, X3DIR}) {
     if (mesh_size.symmetry(dir)) {
       nblock[dir - 1] = 1;
-      // Symmetry directions have just a single zone for
-      // both the mesh and for each block
-      max_common_power2_divisor = 1;
+      // Symmetry directions have just a single zone for both the mesh and for each
+      // block, and they are never refined, so they do not limit the tree size
       continue;
     }
     // Add error checking
