@@ -156,7 +156,8 @@ BndInfo::BndInfo(MeshBlock *pmb, const NeighborBlock &nb,
   if (v->IsSet(Metadata::Flux)) elements = GetFluxCorrectionElements(v, nb.offsets);
   ntopological_elements = elements.size();
 
-  lcoord_trans.ncell = var.GetDim(1);
+  // Node mem aligned cell fields have one more cell of storage than cells
+  lcoord_trans.ncell = var.GetDim(1) - (v->IsSet(Metadata::NodeMemAligned) ? 1 : 0);
   int idx{0};
   for (auto el : elements) {
     topo_idx[idx] = el;

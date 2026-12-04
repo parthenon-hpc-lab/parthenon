@@ -271,8 +271,9 @@ TaskStatus CopyData(const std::shared_ptr<MeshData<Real>> &md) {
   auto pack = desc.GetPack(md.get(), only_fine_on_composite);
   const int scratch_size = 0;
   const int scratch_level = 0;
-  // Warning: This inner loop strategy only works because we are using IndexDomain::entire
-  const int npoints_inner = (kb.e - kb.s + 1) * (jb.e - jb.s + 1) * (ib.e - ib.s + 1);
+  // Warning: This inner loop strategy only works because we are using IndexDomain::entire.
+  // The span is found by pointer arithmetic, so that it also covers node mem aligned
+  // cell fields.
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "CopyData", DevExecSpace(), scratch_size, scratch_level,
       0, pack.GetNBlocks() - 1, KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b) {
@@ -281,8 +282,8 @@ TaskStatus CopyData(const std::shared_ptr<MeshData<Real>> &md) {
         for (int c = 0; c < nvars; ++c) {
           Real *in = &pack(b, te, in_t(c), kb.s, jb.s, ib.s);
           Real *out = &pack(b, te, out_t(c), kb.s, jb.s, ib.s);
-          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, 0,
-                                   npoints_inner - 1,
+          const int npoints = &pack(b, te, out_t(c), kb.e, jb.e, ib.e) - out + 1;
+          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints - 1,
                                    [&](const int idx) { out[idx] = in[idx]; });
         }
       });
@@ -300,8 +301,9 @@ void CopyDataElement(const std::shared_ptr<MeshData<Real>> &md_in, const pack_t 
 
   const int scratch_size = 0;
   const int scratch_level = 0;
-  // Warning: This inner loop strategy only works because we are using IndexDomain::entire
-  const int npoints_inner = (kb.e - kb.s + 1) * (jb.e - jb.s + 1) * (ib.e - ib.s + 1);
+  // Warning: This inner loop strategy only works because we are using IndexDomain::entire.
+  // The span is found by pointer arithmetic, so that it also covers node mem aligned
+  // cell fields.
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "CopyData", DevExecSpace(), scratch_size, scratch_level,
       0, pack_in.GetNBlocks() - 1,
@@ -310,8 +312,8 @@ void CopyDataElement(const std::shared_ptr<MeshData<Real>> &md_in, const pack_t 
         for (int c = 0; c < nvars; ++c) {
           Real *in = &pack_in(b, te, c, kb.s, jb.s, ib.s);
           Real *out = &pack_out(b, te, c, kb.s, jb.s, ib.s);
-          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, 0,
-                                   npoints_inner - 1,
+          const int npoints = &pack_out(b, te, c, kb.e, jb.e, ib.e) - out + 1;
+          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints - 1,
                                    [&](const int idx) { out[idx] = in[idx]; });
         }
       });
@@ -394,8 +396,9 @@ TaskStatus AddFieldsAndStoreInteriorSelect(const std::shared_ptr<MeshData<Real>>
   auto pack = desc.GetPack(md.get(), include_block, only_fine_on_composite);
   const int scratch_size = 0;
   const int scratch_level = 0;
-  // Warning: This inner loop strategy only works because we are using IndexDomain::entire
-  const int npoints_inner = (kb.e - kb.s + 1) * (jb.e - jb.s + 1) * (ib.e - ib.s + 1);
+  // Warning: This inner loop strategy only works because we are using IndexDomain::entire.
+  // The span is found by pointer arithmetic, so that it also covers node mem aligned
+  // cell fields.
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "AddFieldsAndStore", DevExecSpace(), scratch_size,
       scratch_level, 0, pack.GetNBlocks() - 1,
@@ -405,8 +408,9 @@ TaskStatus AddFieldsAndStoreInteriorSelect(const std::shared_ptr<MeshData<Real>>
           Real *avar = &pack(b, te, a_t(c), kb.s, jb.s, ib.s);
           Real *bvar = &pack(b, te, b_t(c), kb.s, jb.s, ib.s);
           Real *out = &pack(b, te, out_t(c), kb.s, jb.s, ib.s);
+          const int npoints = &pack(b, te, out_t(c), kb.e, jb.e, ib.e) - out + 1;
           parthenon::par_for_inner(
-              DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints_inner - 1,
+              DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints - 1,
               [&](const int idx) { out[idx] = wa * avar[idx] + wb * bvar[idx]; });
         }
       });
@@ -432,8 +436,9 @@ void AddFieldsAndStoreElement(const std::shared_ptr<MeshData<Real>> &md_a,
 
   const int scratch_size = 0;
   const int scratch_level = 0;
-  // Warning: This inner loop strategy only works because we are using IndexDomain::entire
-  const int npoints_inner = (kb.e - kb.s + 1) * (jb.e - jb.s + 1) * (ib.e - ib.s + 1);
+  // Warning: This inner loop strategy only works because we are using IndexDomain::entire.
+  // The span is found by pointer arithmetic, so that it also covers node mem aligned
+  // cell fields.
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "AddFieldsAndStore", DevExecSpace(), scratch_size,
       scratch_level, 0, pack_a.GetNBlocks() - 1,
@@ -443,8 +448,9 @@ void AddFieldsAndStoreElement(const std::shared_ptr<MeshData<Real>> &md_a,
           Real *avar = &pack_a(b, te, c, kb.s, jb.s, ib.s);
           Real *bvar = &pack_b(b, te, c, kb.s, jb.s, ib.s);
           Real *out = &pack_out(b, te, c, kb.s, jb.s, ib.s);
+          const int npoints = &pack_out(b, te, c, kb.e, jb.e, ib.e) - out + 1;
           parthenon::par_for_inner(
-              DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints_inner - 1,
+              DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints - 1,
               [&](const int idx) { out[idx] = wa * avar[idx] + wb * bvar[idx]; });
         }
       });

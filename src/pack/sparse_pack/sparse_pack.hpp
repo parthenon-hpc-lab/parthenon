@@ -35,6 +35,7 @@ IndexShape GetIndexShape(const ParArray3D<Real, VariableState> &arr, int ng) {
   int extra_zone = std::max(TopologicalOffsetJ(arr.topological_element),
                             TopologicalOffsetK(arr.topological_element));
   extra_zone = std::max(extra_zone, TopologicalOffsetI(arr.topological_element));
+  if (arr.node_mem_aligned) extra_zone = 1;
   int nx1 = arr.GetDim(1) > 1 ? arr.GetDim(1) - extra_zone - 2 * ng : 0;
   int nx2 = arr.GetDim(2) > 1 ? arr.GetDim(2) - extra_zone - 2 * ng : 0;
   int nx3 = arr.GetDim(3) > 1 ? arr.GetDim(3) - extra_zone - 2 * ng : 0;
