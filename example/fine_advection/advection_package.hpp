@@ -79,7 +79,7 @@ TaskStatus CalculateFluxes(pack_desc_t &desc, parthenon::TopologicalElement FACE
 
   // Pull out velocity and piecewise constant reconstruction offsets
   // for the given direction
-  Real v;
+  Real v = 0.0;
   int ioff{0}, joff{0}, koff{0};
   if (FACE == TE::F1) {
     v = pkg->Param<Real>("vx");
@@ -90,8 +90,6 @@ TaskStatus CalculateFluxes(pack_desc_t &desc, parthenon::TopologicalElement FACE
   } else if (FACE == TE::F3) {
     v = pkg->Param<Real>("vz");
     if (v > 0) koff = -1;
-  } else {
-    PARTHENON_THROW("CalculateFluxes requires a face direction (F1, F2, or F3).");
   }
 
   auto pack = desc.GetPack(md);

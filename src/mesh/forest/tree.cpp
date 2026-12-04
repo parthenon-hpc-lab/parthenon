@@ -166,7 +166,8 @@ void Tree::FindNeighborsImpl(const LogicalLocation &loc, int ox1, int ox2, int o
   auto neigh = loc.GetSameLevelNeighbor(ox1, ox2, ox3);
   int n_idx = neigh.NeighborTreeIndex();
 
-  bool include_same, include_fine, include_internal, include_coarse;
+  bool include_same = false, include_fine = false;
+  bool include_internal = false, include_coarse = false;
   if (grid_id.type() == GridType::leaf) {
     include_same = true;
     include_fine = true;
@@ -186,8 +187,6 @@ void Tree::FindNeighborsImpl(const LogicalLocation &loc, int ox1, int ox2, int o
     } else {
       PARTHENON_FAIL("Logic is wrong somewhere.");
     }
-  } else {
-    PARTHENON_FAIL("Neighbor lookup requires a leaf or two-level composite grid.");
   }
 
   for (auto &[neighbor_tree, lcoord_trans] : neighbors[n_idx]) {

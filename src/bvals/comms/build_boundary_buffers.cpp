@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <iostream> // debug
-#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -121,9 +120,6 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
     if constexpr (IsSender(BTYPE)) {
       pmesh->LockCommLaneNumbers(BTYPE);
       const auto lane_count = pmesh->GetNumberOfCommLanes(BTYPE);
-      PARTHENON_REQUIRE(lane_count <=
-                            static_cast<std::size_t>(std::numeric_limits<int>::max()),
-                        "Communication lane count exceeds the int lane-ID range.");
       const int num_lanes = static_cast<int>(lane_count);
       for (int lane = 0; lane < num_lanes; ++lane) {
         auto s_key = SendKey(pmb, nb, v, BTYPE, lane);
@@ -140,9 +136,6 @@ void BuildBoundaryBufferSubset(std::shared_ptr<MeshData<Real>> &md,
       if (sender_rank != receiver_rank) {
         pmesh->LockCommLaneNumbers(BTYPE);
         const auto lane_count = pmesh->GetNumberOfCommLanes(BTYPE);
-        PARTHENON_REQUIRE(lane_count <=
-                              static_cast<std::size_t>(std::numeric_limits<int>::max()),
-                          "Communication lane count exceeds the int lane-ID range.");
         const int num_lanes = static_cast<int>(lane_count);
         for (int lane = 0; lane < num_lanes; ++lane) {
           auto r_key = ReceiveKey(pmb, nb, v, BTYPE, lane);

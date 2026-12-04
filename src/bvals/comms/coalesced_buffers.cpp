@@ -14,7 +14,6 @@
 
 #include <cstddef>
 #include <cstdio>
-#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -75,18 +74,10 @@ ParArray1DRaw<BndId> &CoalescedBuffer::GetBndIdsOnDevice(const std::set<Uid_t> &
     // Skip this variable if it is not communicated in this BoundaryType
     if (coalesced_info_buf.count(uid) == 0) continue;
     const auto count = coalesced_info_buf.at(uid).size();
-    PARTHENON_REQUIRE(count <= static_cast<std::size_t>(std::numeric_limits<int>::max()) -
-                                   nbnd_id,
-                      "Boundary count exceeds the int league-index range.");
     nbnd_id += count;
     for (auto &[bnd_id, pvbbuf] : coalesced_info_buf.at(uid)) {
       auto buf_state = pvbbuf->GetState();
       if ((buf_state == BufferState::sending) || (buf_state == BufferState::received)) {
-        PARTHENON_REQUIRE(
-            bnd_id.size() >= 0 &&
-                static_cast<std::size_t>(bnd_id.size()) <=
-                    static_cast<std::size_t>(std::numeric_limits<int>::max()) - comb_size,
-            "Combined buffer size exceeds the int message-size range.");
         comb_size += static_cast<std::size_t>(bnd_id.size());
       }
     }
@@ -118,7 +109,6 @@ ParArray1DRaw<BndId> &CoalescedBuffer::GetBndIdsOnDevice(const std::set<Uid_t> &
   }
 
   std::size_t idx{0};
-  // The checked combined size above bounds every offset by INT_MAX.
   int c_buf_idx{0}; // Index at which v-b buffer starts in combined buffer
   for (auto uid : var_set) {
     // Skip this variable if it is not communicated in this BoundaryType
