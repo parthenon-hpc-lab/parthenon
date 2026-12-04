@@ -152,6 +152,24 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
     }
   }
 
+  // Swarms developer warnings
+  // if (!resolved_packages->AllSwarms().empty()) {
+  //   const bool single_pack_per_rank =
+  //       use_pack_size_ ? default_pack_size_ < 1 : default_num_packs_ == 1;
+  //   PARTHENON_DEBUG_WARN(single_pack_per_rank,
+  //                        "TaskCollections operating on swarms always require a "
+  //                        "single partition, independent of pack_size.");
+  //   if constexpr (!std::is_same_v<Coordinates_t, UniformCartesian>) {
+  //     if (Globals::my_rank == 0) {
+  //       PARTHENON_DEBUG_WARN(
+  //           "Parthenon swarm infrastructure assumes a uniform mesh in native "
+  //           "(x1, x2, x3) coordinates. Treat swarm.{x,y,z} as {x1,x2,x3} when "
+  //           "calling utilities such as Xtoijk and during automatic remeshing "
+  //           "triggered by AMR refinement or coarsening.");
+  //     }
+  //   }
+  // }
+
   // Allow for user overrides to default Parthenon functions
   if (app_in->InitUserMeshData != nullptr) {
     InitUserMeshData = app_in->InitUserMeshData;
@@ -200,7 +218,8 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
     max_level = max_level_ref_;
   }
 
-  if (multigrid) SetNumberOfCommChannels(BoundaryType::gmg_restrict_send, 2);
+  // MGSolver puts md_res_err on lane 1 of gmg_restrict_* (see mg_solver.hpp)
+  if (multigrid) SetNumberOfCommLanes(BoundaryType::gmg_restrict_send, 2);
 
   SetupMPIComms();
 
@@ -770,6 +789,13 @@ void Mesh::Initialize(bool init_problem, ParameterInput *pin, ApplicationInput *
             (nmb != 0 && block_list[0]->PostProblemGenerator != nullptr)),
           "Mesh and MeshBlock PostProblemGenerators are defined. Please use only one.");
 
+      // Problem generation is repeated while initialization AMR resolves. Clear the
+      // particles remeshed from the preceding pass so this pass regenerates them rather
+      // than appending to them. Keep the allocated pools for reuse.
+      for (int i = 0; i < nmb; ++i) {
+        block_list[i]->meshblock_data.Get()->GetSwarmData()->ClearParticles();
+      }
+
       // Call Mesh ProblemGenerator
       if (ProblemGenerator != nullptr) {
         for (auto &partition : GetDefaultBlockPartitions()) {
@@ -809,19 +835,20 @@ void Mesh::Initialize(bool init_problem, ParameterInput *pin, ApplicationInput *
               (pkg->PostProblemGeneratorBlock != nullptr)),
             "Mesh and MeshBlock PostProblemGenerators are defined for package " + name +
                 ". Please use only one.");
-
-        // first on the mesh...
-        if (pkg->PostProblemGeneratorMesh != nullptr) {
-          for (auto &partition : GetDefaultBlockPartitions()) {
-            auto &md = mesh_data.Add("base", partition);
-            pkg->PostProblemGeneratorMesh(this, pin, md.get());
-          }
+      }
+      // first on the mesh...
+      for (const auto &post_problem_generator_mesh :
+           packages.Callbacks<&StateDescriptor::PostProblemGeneratorMesh>()) {
+        for (auto &partition : GetDefaultBlockPartitions()) {
+          auto &md = mesh_data.Add("base", partition);
+          post_problem_generator_mesh(this, pin, md.get());
         }
-        // and then per block
-        if (pkg->PostProblemGeneratorBlock != nullptr) {
-          for (auto &pmb : block_list) {
-            pkg->PostProblemGeneratorBlock(pmb.get(), pin);
-          }
+      }
+      // and then per block
+      for (const auto &post_problem_generator_block :
+           packages.Callbacks<&StateDescriptor::PostProblemGeneratorBlock>()) {
+        for (auto &pmb : block_list) {
+          post_problem_generator_block(pmb.get(), pin);
         }
       }
 
@@ -903,20 +930,21 @@ void Mesh::Initialize(bool init_problem, ParameterInput *pin, ApplicationInput *
             (pkg->PostInitializationBlock != nullptr)),
           "Mesh and MeshBlock PostInitializations are defined for package " + name +
               ". Please use only one.");
-
-      // first on the mesh...
-      if (pkg->PostInitializationMesh != nullptr) {
-        auto &base = mesh_data.Add("base", GetBasePartition());
-        pkg->PostInitializationMesh(this, pin, base.get());
-        post_init_invoked = true;
+    }
+    // first on the mesh...
+    for (const auto &post_initialization_mesh :
+         packages.Callbacks<&StateDescriptor::PostInitializationMesh>()) {
+      auto &base = mesh_data.Add("base", GetBasePartition());
+      post_initialization_mesh(this, pin, base.get());
+      post_init_invoked = true;
+    }
+    // and then per block
+    for (const auto &post_initialization_block :
+         packages.Callbacks<&StateDescriptor::PostInitializationBlock>()) {
+      for (auto &pmb : block_list) {
+        post_initialization_block(pmb.get(), pin);
       }
-      // and then per block
-      if (pkg->PostInitializationBlock != nullptr) {
-        for (auto &pmb : block_list) {
-          pkg->PostInitializationBlock(pmb.get(), pin);
-        }
-        post_init_invoked = true;
-      }
+      post_init_invoked = true;
     }
 
     if (post_init_invoked) {
@@ -1313,7 +1341,10 @@ void Mesh::BuildAndRegisterCommBuffers_() {
         auto &mdg = mesh_data.Add("base", partition);
         BuildBoundaryBuffers(mdg);
         BuildGMGBoundaryBuffers(mdg);
-        if (do_coalesced_comms) RegisterCoalescedCommsGMG(mdg);
+        if (do_coalesced_comms) {
+          RegisterCoalescedComms(mdg);
+          RegisterCoalescedCommsGMG(mdg);
+        }
       }
     }
   }

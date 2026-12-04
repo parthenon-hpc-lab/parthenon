@@ -1,5 +1,5 @@
 //========================================================================================
-// (C) (or copyright) 2023-2024. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2023-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -10,6 +10,9 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
+
 #ifndef SOLVERS_MG_SOLVER_HPP_
 #define SOLVERS_MG_SOLVER_HPP_
 
@@ -182,7 +185,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
       PARTHENON_FAIL("Does not work with non-default partitioning.");
     auto partition = partitions[default_partition_idx];
 
-    auto &md = pmesh->mesh_data.Add(container_base, partition);
+    auto &md = pmesh->mesh_data.Add(container_base, partition,
+                                    pmesh->mesh_data.GetCreationFields(container_base));
     auto &md_u = pmesh->mesh_data.Add(container_u, partition, sol_fields);
     auto &md_res_err = pmesh->mesh_data.Add(container_res_err, partition, sol_fields);
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
@@ -340,7 +344,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
                             bool input_is_zero) {
     using namespace utils;
 
-    auto &md_base = pmesh->mesh_data.Add(container_base, partition);
+    auto &md_base = pmesh->mesh_data.Add(
+        container_base, partition, pmesh->mesh_data.GetCreationFields(container_base));
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
     auto &md_diag = pmesh->mesh_data.Add(container_diag, partition, sol_fields);
     auto &md_ax = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
@@ -418,7 +423,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
     const int level = partition->grid.multigrid_level();
     const auto [min_level, max_level] = GetMinMaxLevel(pmesh);
 
-    auto &md = pmesh->mesh_data.Add(container_base, partition);
+    auto &md = pmesh->mesh_data.Add(container_base, partition,
+                                    pmesh->mesh_data.GetCreationFields(container_base));
     auto &md_diag = pmesh->mesh_data.Add(container_diag, partition, sol_fields);
 
     auto task_out = dependence;
@@ -457,17 +463,19 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
     bool do_FAS = params_.do_FAS;
 
-    auto &md = pmesh->mesh_data.Add(container_base, partition);
+    auto &md = pmesh->mesh_data.Add(container_base, partition,
+                                    pmesh->mesh_data.GetCreationFields(container_base));
     auto &md_u = pmesh->mesh_data.Add(container_u, partition, sol_fields);
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
     auto &md_res_err = pmesh->mesh_data.Add(container_res_err, partition, sol_fields);
     auto &md_temp = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
     auto &md_u0 = pmesh->mesh_data.Add(container_u0, partition, sol_fields);
     auto &md_diag = pmesh->mesh_data.Add(container_diag, partition, sol_fields);
-    md_res_err->SetBoundBufferId(BoundaryType::gmg_restrict_send,
-                                 1); // Use a separate set of communication buffers
-    md_res_err->SetBoundBufferId(BoundaryType::gmg_restrict_recv,
-                                 1); // Use a separate set of communication buffers
+    // Use a separate comm lane (i.e. set of communication buffers). This requires
+    // gmg_restrict_* to have at least two lanes, which the Mesh constructor sets up
+    // when multigrid is enabled (see SetNumberOfCommLanes in mesh.cpp)
+    md_res_err->SetCommLane(BoundaryType::gmg_restrict_send, 1);
+    md_res_err->SetCommLane(BoundaryType::gmg_restrict_recv, 1);
     auto timer_guard_total = TimingAccumulatorGuard(
         solver_timings.GetOrAddAndRegister(GetTimeLabel("Total", partition), tl));
 

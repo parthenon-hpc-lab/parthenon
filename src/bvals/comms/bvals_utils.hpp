@@ -1,9 +1,9 @@
 //========================================================================================
 // Parthenon performance portable AMR framework
-// Copyright(C) 2022 The Parthenon collaboration
+// Copyright(C) 2022-2026 The Parthenon collaboration
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
-// (C) (or copyright) 2022-2024. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2022-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -14,6 +14,9 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
+
 #ifndef BVALS_COMMS_BVALS_UTILS_HPP_
 #define BVALS_COMMS_BVALS_UTILS_HPP_
 
@@ -48,9 +51,11 @@ inline std::string GetLabel(Mesh::channel_key_t &key) {
          ", var: " + GetVariable(key) + ", location: " + std::to_string(GetLocIdx(key)) +
          ", other:" + std::to_string(GetOther(key));
 }
+// SendKey/ReceiveKey are templated on the field type since they only need
+// field->label().
+template <class Field>
 inline Mesh::channel_key_t SendKey(const MeshBlock *pmb, const NeighborBlock &nb,
-                                   const std::shared_ptr<Variable<Real>> &pcv,
-                                   BoundaryType btype, int id) {
+                                   const Field &pcv, BoundaryType btype, int lane) {
   const int sender_id = pmb->gid;
   const int receiver_id = nb.gid;
   const int location_idx = nb.offsets.GetIdx();
@@ -60,13 +65,13 @@ inline Mesh::channel_key_t SendKey(const MeshBlock *pmb, const NeighborBlock &nb
                           ? 1
                           : 0;
   int other =
-      gmg_self_comm + 2 * id; // Combine the id and gmg_self_comm into a single tag
+      gmg_self_comm + 2 * lane; // Combine the lane and gmg_self_comm into a single tag
   return {sender_id, receiver_id, pcv->label(), location_idx, other};
 }
 
+template <class Field>
 inline Mesh::channel_key_t ReceiveKey(const MeshBlock *pmb, const NeighborBlock &nb,
-                                      const std::shared_ptr<Variable<Real>> &pcv,
-                                      BoundaryType btype, int id) {
+                                      const Field &pcv, BoundaryType btype, int lane) {
   const int receiver_id = pmb->gid;
   const int sender_id = nb.gid;
   const int location_idx = nb.lcoord_trans.Transform(nb.offsets).GetReverseIdx();
@@ -75,7 +80,7 @@ inline Mesh::channel_key_t ReceiveKey(const MeshBlock *pmb, const NeighborBlock 
                           ? 1
                           : 0;
   int other =
-      gmg_self_comm + 2 * id; // Combine the id and gmg_self_comm into a single tag
+      gmg_self_comm + 2 * lane; // Combine the lane and gmg_self_comm into a single tag
   return {sender_id, receiver_id, pcv->label(), location_idx, other};
 }
 
@@ -112,7 +117,7 @@ void InitializeBufferCache(std::shared_ptr<MeshData<Real>> &md, COMM_MAP *comm_m
   int boundary_idx = 0;
   ForEachBoundary<bound_type>(
       md, [&](auto pmb, sp_mbd_t rc, const nb_t &nb, const sp_cv_t v) {
-        auto key = KeyFunc(pmb, nb, v, bound_type, md->GetBoundBufferId(bound_type));
+        auto key = KeyFunc(pmb, nb, v, bound_type, md->GetCommLane(bound_type));
         PARTHENON_DEBUG_REQUIRE(comm_map->count(key) > 0,
                                 "Boundary communicator does not exist");
         // Create a unique index by combining receiver gid (second element of the key
