@@ -1061,12 +1061,9 @@ void MhdDiagnostics::Write(openPMD::Iteration &iteration) const {
   for (const auto &[name, dataset] : datasets) {
     auto field = iteration.meshes[name][openPMD::MeshRecordComponent::SCALAR];
     field.resetDataset(openPMD::Dataset(openPMD::Datatype::DOUBLE, dataset.shape));
-    if (parthenon::Globals::my_rank == 0) {
-      field.storeChunkRaw(dataset.values.data(), openPMD::Offset(dataset.shape.size(), 0),
-                          dataset.shape);
-    }
+    field.storeChunkRaw(dataset.values.data(), openPMD::Offset(dataset.shape.size(), 0),
+                        dataset.shape);
   }
-  iteration.seriesFlush();
 }
 
 void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,

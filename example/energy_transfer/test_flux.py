@@ -63,6 +63,8 @@ def read_output(path):
                 if component == io.Mesh_Record_Component.SCALAR
                 else f"{name}/{component}"
             )
+            chunks = record.available_chunks()
+            assert len(chunks) == 1, f"{key} was written as {len(chunks)} chunks"
             data[key] = record.load_chunk()
     series.flush()
     series.close()

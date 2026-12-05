@@ -1373,13 +1373,14 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   } // end Q loop
 
   // Calculate the power spectra
+  const bool write_output = parthenon::Globals::my_rank == 0;
   parthenon::HostArray2D<TransferReal> spectra_u_h;
   parthenon::HostArray2D<TransferReal> spectra_rho_h;
   parthenon::HostArray2D<TransferReal> spectra_w_h;
   parthenon::HostArray2D<TransferReal> spectra_b_h;
   if (compute_spec_U) {
     auto spectra = parthenon::utils::fft::CalcSpectrum(pmesh, vel_flat, 3);
-    spectra_u_h = spectra.GetHostMirrorAndCopy();
+    if (write_output) spectra_u_h = spectra.GetHostMirrorAndCopy();
 
     // Sanity checks (compare power in real space to spectral space power)
     Kokkos::Array<TransferReal, 4> sums{{0.0, 0.0, 0.0, 0.0}};
@@ -1408,11 +1409,11 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     sums[2] /= norm;
     sums[3] /= norm;
 
-    TransferReal spec_sum = 0.0;
-    for (int i = 0; i < static_cast<int>(spectra_u_h.extent(0)); i++) {
-      spec_sum += spectra_u_h(i, 0);
-    }
-    if (parthenon::Globals::my_rank == 0) {
+    if (write_output) {
+      TransferReal spec_sum = 0.0;
+      for (int i = 0; i < static_cast<int>(spectra_u_h.extent(0)); i++) {
+        spec_sum += spectra_u_h(i, 0);
+      }
       std::cerr << "sum u^2=" << sums[0] << " sum uhat^2=" << spec_sum
                 << " <u>^2=" << SQR(sums[1]) + SQR(sums[2]) + SQR(sums[3])
                 << " uhat(0)^2=" << spectra_u_h(0, 0) << " sum u_1=" << sums[1]
@@ -1421,15 +1422,15 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   }
   if (compute_spec_rho) {
     auto spectra = parthenon::utils::fft::CalcSpectrum(pmesh, rho_flat, 1);
-    spectra_rho_h = spectra.GetHostMirrorAndCopy();
+    if (write_output) spectra_rho_h = spectra.GetHostMirrorAndCopy();
   }
   if (compute_spec_W) {
     auto spectra = parthenon::utils::fft::CalcSpectrum(pmesh, W_flat, 3);
-    spectra_w_h = spectra.GetHostMirrorAndCopy();
+    if (write_output) spectra_w_h = spectra.GetHostMirrorAndCopy();
   }
   if (compute_spec_B) {
     auto spectra = parthenon::utils::fft::CalcSpectrum(pmesh, mag_flat, 3);
-    spectra_b_h = spectra.GetHostMirrorAndCopy();
+    if (write_output) spectra_b_h = spectra.GetHostMirrorAndCopy();
   }
 
   // --- Write output via openPMD/ADIOS2 ---
@@ -1440,7 +1441,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   //   shell_edges = it.get_attribute("shell_edges")
   //   UU = it.meshes["UU"][io.Mesh_Record_Component.SCALAR].load_chunk()
   //   s.flush()
-  {
+  // The spectra have been reduced to rank 0. All other diagnostics are
+  // globally reduced as well, so they can be written through a serial series.
+  if (write_output) {
     std::string fname = output_file;
     const auto has_iteration_pattern = [](const std::string &name) {
       for (std::size_t pos = name.find('%'); pos != std::string::npos;
@@ -1468,11 +1471,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     if (fname.size() < 3 || fname.substr(fname.size() - 3) != ".bp") {
       fname += ".bp";
     }
-    openPMD::Series series(fname, openPMD::Access::CREATE,
-#ifdef MPI_PARALLEL
-                           MPI_COMM_WORLD,
-#endif
-                           "{}");
+    openPMD::Series series(fname, openPMD::Access::CREATE, "{}");
 
     series.setIterationEncoding(openPMD::IterationEncoding::fileBased);
 
@@ -1491,8 +1490,11 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
                                 static_cast<uint64_t>(n_shells)};
       comp.resetDataset(
           openPMD::Dataset(openPMD::determineDatatype<TransferReal>(), extent));
-      comp.storeChunkRaw(matrix.data(), {0, 0}, extent);
-      it.seriesFlush();
+      // Keep the view's allocation alive through the deferred write, including
+      // the totals constructed in the conditionals below.
+      auto owner = std::make_shared<parthenon::HostArray2D<TransferReal>>(matrix);
+      comp.storeChunk(std::shared_ptr<TransferReal>(owner, owner->data()), {0, 0},
+                      extent);
     };
 
     if (compute_UU) {
@@ -1548,21 +1550,15 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
           auto comp = mesh[component];
 
           const auto num_bins = matrix.extent(0);
-          std::vector<TransferReal> outdata(num_bins);
-          for (int i = 0; i < num_bins; i++) {
-            outdata.at(i) = matrix(i, idx);
+          auto outdata = std::make_shared<TransferReal[]>(num_bins);
+          for (std::size_t i = 0; i < num_bins; i++) {
+            outdata[i] = matrix(i, idx);
           }
 
           openPMD::Extent extent = {static_cast<uint64_t>(num_bins)};
-          // Result have been reduced to rank 0, so only rank 0 writes
-          if (parthenon::Globals::my_rank == 0) {
-            comp.resetDataset(
-                openPMD::Dataset(openPMD::determineDatatype<TransferReal>(), extent));
-
-            comp.storeChunkRaw(outdata.data(), {0}, extent);
-          }
-
-          it.seriesFlush();
+          comp.resetDataset(
+              openPMD::Dataset(openPMD::determineDatatype<TransferReal>(), extent));
+          comp.storeChunk(std::move(outdata), {0}, extent);
         };
 
     auto write_spectrum = [&](const std::string &prefix,
@@ -1594,9 +1590,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     }
 
     series.close();
-    if (parthenon::Globals::my_rank == 0) {
-      std::cout << "Wrote " << fname << " with iteration " << output_number << std::endl;
-    }
+    std::cout << "Wrote " << fname << " with iteration " << output_number << std::endl;
   }
 
   Driver::PostExecute(DriverStatus::complete);

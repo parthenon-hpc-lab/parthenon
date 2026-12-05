@@ -100,11 +100,15 @@ CalcSpectrum(Mesh *pm, const parthenon::ParArray1D<Real> &input, const int n_com
 #ifdef MPI_PARALLEL
   PARTHENON_REQUIRE_THROWS(sizeof(SpecReal) == sizeof(double),
                            "Need to fix comm data types manually.");
+  // The reduced array is small. Stage it on the host so the reduction
+  // works with MPI implementations that cannot access device memory.
+  auto spectra_h = spectra.GetHostMirrorAndCopy();
   if (parthenon::Globals::my_rank == 0) {
-    PARTHENON_MPI_CHECK(MPI_Reduce(MPI_IN_PLACE, spectra.data(), spectra.size(),
+    PARTHENON_MPI_CHECK(MPI_Reduce(MPI_IN_PLACE, spectra_h.data(), spectra_h.size(),
                                    MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD));
+    spectra.DeepCopy(spectra_h);
   } else {
-    PARTHENON_MPI_CHECK(MPI_Reduce(spectra.data(), spectra.data(), spectra.size(),
+    PARTHENON_MPI_CHECK(MPI_Reduce(spectra_h.data(), nullptr, spectra_h.size(),
                                    MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD));
   }
 #endif

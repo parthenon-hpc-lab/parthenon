@@ -43,6 +43,7 @@ struct MhdDiagnostics {
   double box_length = 0;
   double gamma = 0;
 
+  // Called on rank 0. Keep the datasets alive until the series flushes.
   void Write(openPMD::Iteration &iteration) const;
 };
 
