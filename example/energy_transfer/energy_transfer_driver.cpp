@@ -1,6 +1,7 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -10,6 +11,7 @@
 #include <openPMD/openPMD.hpp>
 
 #include "energy_transfer_driver.hpp"
+#include "mhd_diagnostics.hpp"
 #include <parthenon/driver.hpp>
 #include <utils/calc_spectrum.hpp>
 
@@ -75,6 +77,29 @@ Packages_t ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
 }
 
 void ProblemGenerator(MeshBlock *pmb, ParameterInput *pin) {}
+
+template <typename Scalar>
+static std::vector<Scalar> BuildShellEdges(const std::string &binning, int num_shells,
+                                           int cells) {
+  std::vector<Scalar> edges;
+  if (binning == "lin") {
+    edges.push_back(0.5);
+    for (int i = 1; i < num_shells; ++i)
+      edges.push_back(0.5 + i);
+    edges.push_back(Scalar(cells) / 2.0 * std::sqrt(3.0));
+  } else if (binning == "log") {
+    edges.push_back(0.0);
+    const Scalar exponent = std::log(Scalar(cells) / 8.0) / std::log(2.0) * 4.0 + 1.0;
+    for (int i = 0; i <= static_cast<int>(exponent) + 1; ++i) {
+      edges.push_back(4.0 * std::pow(2.0, (Scalar(i) - 1.0) / 4.0));
+    }
+  } else if (binning == "test") {
+    edges = {0.5, 1.5, 2.5, 16.0, 26.5, 28.5, 32.0};
+  } else {
+    PARTHENON_FAIL("Unknown binning type: " + binning);
+  }
+  return edges;
+}
 
 KOKKOS_INLINE_FUNCTION
 static int ComponentWavenumber(const std::array<int, 3> &kji_vec, const int dir) {
@@ -273,7 +298,6 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   // --- Configuration ---
   const auto binning = pinput->GetOrAddString("energy_transfer", "binning", "lin");
   const auto num_shells = pinput->GetOrAddInteger("energy_transfer", "num_shells", 20);
-  const auto compute_UU = pinput->GetOrAddBoolean("energy_transfer", "compute_UU", true);
   const auto compute_BB = pinput->GetOrAddBoolean("energy_transfer", "compute_BB", false);
   const auto compute_BUT =
       pinput->GetOrAddBoolean("energy_transfer", "compute_BUT", false);
@@ -285,6 +309,26 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       pinput->GetOrAddBoolean("energy_transfer", "compute_UBPbb", false);
   const auto compute_PU = pinput->GetOrAddBoolean("energy_transfer", "compute_PU", false);
   const auto compute_FU = pinput->GetOrAddBoolean("energy_transfer", "compute_FU", false);
+  const auto mhd_mode = pinput->GetOrAddString("energy_transfer", "mhd_mode", "none");
+  PARTHENON_REQUIRE_THROWS(
+      mhd_mode == "none" || mhd_mode == "compressible" || mhd_mode == "frozen" ||
+          mhd_mode == "incompressible",
+      "mhd_mode must be none, compressible, frozen, or incompressible");
+  const bool compute_mhd = mhd_mode != "none";
+  const auto low_pass_resolution =
+      pinput->GetOrAddInteger("energy_transfer", "low_pass_resolution", 0);
+  const bool low_pass_only =
+      pinput->GetOrAddBoolean("energy_transfer", "low_pass_only", false);
+  const bool legacy_defaults = !compute_mhd && !low_pass_only;
+  const auto compute_UU =
+      pinput->GetOrAddBoolean("energy_transfer", "compute_UU", legacy_defaults);
+  PARTHENON_REQUIRE_THROWS(low_pass_resolution >= 0 &&
+                               (!low_pass_only || low_pass_resolution > 0),
+                           "low_pass_only requires a positive low_pass_resolution");
+  const bool need_pressure = compute_PU || compute_mhd || low_pass_resolution > 0;
+  const bool need_acceleration =
+      compute_FU || ((compute_mhd || low_pass_resolution > 0) &&
+                     pinput->GetOrAddBoolean("energy_transfer", "mhd_forcing", false));
   const auto compute_flux_U =
       pinput->GetOrAddBoolean("energy_transfer", "compute_flux_U", false);
   const auto compute_flux_W =
@@ -295,7 +339,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
   // energy spectra config
   const auto compute_spec_U =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_spec_U", true);
+      pinput->GetOrAddBoolean("energy_transfer", "compute_spec_U", legacy_defaults);
   const auto compute_spec_rho =
       pinput->GetOrAddBoolean("energy_transfer", "compute_spec_rho", false);
   const auto compute_spec_W =
@@ -314,9 +358,12 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
                            "energy_transfer/input_quantity_type must be 'primitive' "
                            "or 'conserved'");
   const bool input_conserved = input_quantity_type == "conserved";
-  const Real gamma = input_conserved && compute_PU
-                         ? pinput->GetOrAddReal("energy_transfer", "gamma", 5.0 / 3.0)
-                         : 0.0;
+  const bool need_gamma =
+      (input_conserved && need_pressure) || compute_mhd || low_pass_resolution > 0;
+  const Real gamma =
+      need_gamma ? pinput->GetOrAddReal("energy_transfer", "gamma", 5.0 / 3.0) : 0.0;
+  PARTHENON_REQUIRE_THROWS(!need_gamma || (std::isfinite(gamma) && gamma > 1),
+                           "energy_transfer/gamma must be finite and greater than one");
   const auto output_file =
       pinput->GetOrAddString("energy_transfer", "output_file", "transfer");
   const auto output_number =
@@ -331,30 +378,28 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   const auto Nz = mesh_size.nx(parthenon::X3DIR);
   const Real Lx = pinput->GetReal("parthenon/mesh", "x1max") -
                   pinput->GetReal("parthenon/mesh", "x1min");
+  if (compute_mhd || low_pass_resolution > 0) {
+    const Real Ly = pinput->GetReal("parthenon/mesh", "x2max") -
+                    pinput->GetReal("parthenon/mesh", "x2min");
+    const Real Lz = pinput->GetReal("parthenon/mesh", "x3max") -
+                    pinput->GetReal("parthenon/mesh", "x3min");
+    const auto tolerance = 8 * std::numeric_limits<Real>::epsilon() * Lx;
+    PARTHENON_REQUIRE_THROWS(Nx == Ny && Nx == Nz && Lx > 0 &&
+                                 std::abs(Lx - Ly) <= tolerance &&
+                                 std::abs(Lx - Lz) <= tolerance,
+                             "MHD diagnostics require a cubic grid and domain");
+    for (const char *name :
+         {"ix1_bc", "ox1_bc", "ix2_bc", "ox2_bc", "ix3_bc", "ox3_bc"}) {
+      PARTHENON_REQUIRE_THROWS(pinput->GetString("parthenon/mesh", name) == "periodic",
+                               "MHD diagnostics require periodic boundaries");
+    }
+  }
   const Real two_pi_over_L = 2.0 * M_PI / Lx;
 
   // Build shell edges
   PARTHENON_REQUIRE_THROWS(num_shells > 0,
                            "energy_transfer/num_shells must be positive");
-  std::vector<Real> shell_edges;
-  if (binning == "lin") {
-    shell_edges.push_back(0.5);
-    for (int i = 1; i < num_shells; i++) {
-      shell_edges.push_back(0.5 + i);
-    }
-    shell_edges.push_back(Real(Nx) / 2.0 * std::sqrt(3.0));
-  } else if (binning == "log") {
-    shell_edges.push_back(0.0);
-    const Real resolution_exp = std::log(Real(Nx) / 8.0) / std::log(2.0) * 4.0 + 1.0;
-    const int n_log_bins = static_cast<int>(resolution_exp) + 1;
-    for (int i = 0; i <= n_log_bins; i++) {
-      shell_edges.push_back(4.0 * std::pow(2.0, (Real(i) - 1.0) / 4.0));
-    }
-  } else if (binning == "test") {
-    shell_edges = {0.5, 1.5, 2.5, 16.0, 26.5, 28.5, 32.0};
-  } else {
-    PARTHENON_FAIL("Unknown binning type: " + binning);
-  }
+  const auto shell_edges = BuildShellEdges<Real>(binning, num_shells, Nx);
   const int n_shells = static_cast<int>(shell_edges.size()) - 1;
   for (int s = 0; s < n_shells; ++s) {
     PARTHENON_REQUIRE_THROWS(shell_edges[s] < shell_edges[s + 1],
@@ -388,16 +433,20 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   const bool need_FT_W = compute_UU || compute_UBTb || compute_UBPbb || compute_BUT ||
                          compute_BUPbb || compute_PU || compute_FU || compute_flux_W;
   const bool need_scalar_scratch = compute_UBTb || compute_BUPbb;
-  const bool need_mag_loaded =
-      need_mag || compute_spec_B || (input_conserved && compute_PU);
+  const bool need_mag_loaded = need_mag || compute_spec_B || compute_mhd ||
+                               low_pass_resolution > 0 ||
+                               (input_conserved && need_pressure);
 
   parthenon::ParArray1D<Real> rho_flat("rho_flat", fft_size_inbox);
   parthenon::ParArray1D<Real> vel_flat("vel_flat", 3 * fft_size_inbox);
   parthenon::ParArray1D<Real> mag_flat("mag_flat",
                                        need_mag_loaded ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> W_flat("W_flat", 3 * fft_size_inbox);
-  parthenon::ParArray1D<Real> pres_flat("pres_flat", compute_PU ? fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> acc_flat("acc_flat", compute_FU ? 3 * fft_size_inbox : 0);
+  parthenon::ParArray1D<Real> W_flat(
+      "W_flat", !low_pass_only && (need_FT_W || compute_spec_W) ? 3 * fft_size_inbox : 0);
+  parthenon::ParArray1D<Real> pres_flat("pres_flat", need_pressure ? fft_size_inbox : 0);
+  parthenon::ParArray1D<Real> acc_flat("acc_flat",
+                                       need_acceleration ? 3 * fft_size_inbox : 0);
+  double input_time = std::numeric_limits<double>::quiet_NaN();
 
   // --- Load fields: either from ADIOS2/bp5 file or from existing meshblock data ---
   if (read_from_file) {
@@ -441,6 +490,15 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
     const auto input_variable_prefix =
         pinput->GetOrAddString("energy_transfer", "input_variable_prefix", "");
+    if (compute_mhd || low_pass_resolution > 0) {
+      auto time = io.InquireAttribute<double>("energy_transfer_time");
+      const auto meshes = input_variable_prefix.find("/meshes");
+      if (!time && meshes != std::string::npos) {
+        time = io.InquireAttribute<double>(input_variable_prefix.substr(0, meshes) +
+                                           "/time");
+      }
+      if (time && !time.Data().empty()) input_time = time.Data()[0];
+    }
     auto join_input_name = [&](const std::string &mesh,
                                const std::string &field) -> std::string {
       std::string name = input_variable_prefix;
@@ -465,9 +523,11 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     };
 
     auto validate_shape = [&](const std::string &name, const adios2::Dims &shape) {
+      PARTHENON_REQUIRE_THROWS(shape.size() == 3, "ADIOS2 variable '" + name +
+                                                      "' must be three-dimensional");
       PARTHENON_REQUIRE_THROWS(
-          shape.size() == 3 && static_cast<int>(shape[0]) == Nz &&
-              static_cast<int>(shape[1]) == Ny && static_cast<int>(shape[2]) == Nx,
+          static_cast<int>(shape[0]) == Nz && static_cast<int>(shape[1]) == Ny &&
+              static_cast<int>(shape[2]) == Nx,
           "ADIOS2 variable '" + name + "' dimensions [" + std::to_string(shape[0]) +
               ", " + std::to_string(shape[1]) + ", " + std::to_string(shape[2]) +
               "] do not match mesh dimensions [" + std::to_string(Nz) + ", " +
@@ -574,7 +634,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
           mag_flat, 2 * fft_size_inbox);
     }
 
-    if (compute_PU) {
+    if (need_pressure) {
       if (input_conserved) {
         read_field(input_name("input_total_energy_mesh", "input_total_energy_field",
                               "total_energy", "SCALAR"),
@@ -586,7 +646,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       }
     }
 
-    if (compute_FU) {
+    if (need_acceleration) {
       read_field(input_name("input_acceleration_mesh", "input_acceleration_x_field",
                             "acc_x", "x"),
                  acc_flat, 0);
@@ -609,7 +669,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
           });
       Kokkos::fence();
 
-      if (compute_PU) {
+      if (need_pressure) {
         const Real gm1 = gamma - 1.0;
         parthenon::par_for(
             "ConvertTotalEnergyToPressure", std::size_t(0), fft_size_inbox - 1,
@@ -626,7 +686,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
                   gm1 * (pres_flat(idx) - 0.5 * rho_flat(idx) * v2 - 0.5 * b2);
             });
         Kokkos::fence();
-        if (!need_mag && !compute_spec_B) {
+        if (!need_mag && !compute_spec_B && !compute_mhd && low_pass_resolution == 0) {
           mag_flat = parthenon::ParArray1D<Real>();
         }
       }
@@ -670,7 +730,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
           });
     }
 
-    if (compute_PU) {
+    if (need_pressure) {
       auto pres_var = md->PackVariables(std::vector<std::string>{"pres"});
       parthenon::par_for(
           "GatherPres", 0, num_blocks - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
@@ -680,7 +740,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
           });
     }
 
-    if (compute_FU) {
+    if (need_acceleration) {
       auto acc_var = md->PackVariables(std::vector<std::string>{"acc"});
       parthenon::par_for(
           "GatherAcc", 0, num_blocks - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
@@ -693,16 +753,42 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     }
   }
 
-  // Compute W = sqrt(rho) * U
-  parthenon::par_for(
-      "ComputeW", std::size_t(0), fft_size_inbox - 1,
-      KOKKOS_LAMBDA(const std::size_t idx) {
-        const Real sqrt_rho = Kokkos::sqrt(rho_flat(idx));
-        for (int n = 0; n < 3; n++) {
-          W_flat(n * fft_size_inbox + idx) =
-              sqrt_rho * vel_flat(n * fft_size_inbox + idx);
-        }
-      });
+  if (low_pass_resolution > 0) {
+    energy_transfer::WriteLowPass(
+        *FFTMgr, low_pass_resolution,
+        pinput->GetOrAddReal("energy_transfer", "low_pass_cutoff",
+                             0.5 * low_pass_resolution),
+        pinput->GetString("energy_transfer", "low_pass_output"),
+        read_from_file ? pinput->GetString("energy_transfer", "input_file")
+                       : "mesh fields",
+        rho_flat, vel_flat, mag_flat, pres_flat, acc_flat, Lx, gamma, input_time);
+  }
+  if (low_pass_only) {
+    Driver::PostExecute(DriverStatus::complete);
+    return DriverStatus::complete;
+  }
+
+  energy_transfer::MhdDiagnostics mhd;
+  if (compute_mhd) {
+    // Keep MHD shell membership independent of Real precision. In particular,
+    // an exactly on-edge lattice mode belongs to the lower shell.
+    const auto mhd_edges = BuildShellEdges<double>(binning, num_shells, Nx);
+    mhd = energy_transfer::AnalyzeMhd(*pinput, *FFTMgr, rho_flat, vel_flat, mag_flat,
+                                      pres_flat, acc_flat, mhd_edges, Lx, gamma);
+    if (std::isfinite(input_time)) mhd.statistics["input_time"] = input_time;
+  }
+
+  // Compute W only for the legacy terms and spectra that need it.
+  if (W_flat.extent(0) > 0)
+    parthenon::par_for(
+        "ComputeW", std::size_t(0), fft_size_inbox - 1,
+        KOKKOS_LAMBDA(const std::size_t idx) {
+          const Real sqrt_rho = Kokkos::sqrt(rho_flat(idx));
+          for (int n = 0; n < 3; n++) {
+            W_flat(n * fft_size_inbox + idx) =
+                sqrt_rho * vel_flat(n * fft_size_inbox + idx);
+          }
+        });
   Kokkos::fence();
 
   // --- Forward FFT fields that are needed ---
@@ -1395,6 +1481,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     it.setAttribute("shell_edges", shell_edges);
     it.setAttribute("n_shells", n_shells);
     it.setAttribute("binning", binning);
+    mhd.Write(it);
 
     auto write_matrix = [&](const std::string &name,
                             const parthenon::HostArray2D<TransferReal> &matrix) {

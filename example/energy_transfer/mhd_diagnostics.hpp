@@ -1,0 +1,63 @@
+#ifndef EXAMPLE_ENERGY_TRANSFER_MHD_DIAGNOSTICS_HPP_
+#define EXAMPLE_ENERGY_TRANSFER_MHD_DIAGNOSTICS_HPP_
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "defs.hpp"
+#include "parthenon_arrays.hpp"
+
+namespace openPMD {
+class Iteration;
+}
+
+namespace parthenon {
+class FFTManager;
+class ParameterInput;
+} // namespace parthenon
+
+namespace energy_transfer {
+
+using Field = parthenon::ParArray1D<parthenon::Real>;
+
+struct MhdDataset {
+  std::vector<std::uint64_t> shape;
+  std::vector<double> values;
+};
+
+struct MhdDiagnostics {
+  std::map<std::string, MhdDataset> datasets;
+  std::map<std::string, double> statistics;
+  std::vector<double> edges;
+  std::vector<int> mediators;
+  std::vector<int> mediator_donors;
+  std::string mode;
+  std::string input_file;
+  int resolution = 0;
+  bool magnetic_projection = false;
+  bool include_mean = false;
+  bool include_overflow = false;
+  bool pressure_donors = false;
+  double box_length = 0;
+  double gamma = 0;
+
+  void Write(openPMD::Iteration &iteration) const;
+};
+
+MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManager &fft,
+                          const Field &rho, const Field &velocity, const Field &magnetic,
+                          const Field &pressure, const Field &acceleration,
+                          const std::vector<double> &edges,
+                          parthenon::Real length, parthenon::Real gamma);
+
+void WriteLowPass(parthenon::FFTManager &fft, int resolution, parthenon::Real cutoff,
+                  const std::string &filename, const std::string &source,
+                  const Field &rho, const Field &velocity, const Field &magnetic,
+                  const Field &pressure, const Field &acceleration, double length,
+                  double gamma, double time);
+
+} // namespace energy_transfer
+
+#endif // EXAMPLE_ENERGY_TRANSFER_MHD_DIAGNOSTICS_HPP_
