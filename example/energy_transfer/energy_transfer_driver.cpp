@@ -1541,14 +1541,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       write_matrix("FU", FU_matrix);
     }
 
-    // Write the power spectra
     auto write_vector_from_matrix =
-        [&](const std::string &name, const parthenon::HostArray2D<TransferReal> &matrix,
-            const int idx,
-            const std::string &component = openPMD::MeshRecordComponent::SCALAR) {
-          auto mesh = it.meshes[name];
-          auto comp = mesh[component];
-
+        [](openPMD::MeshRecordComponent comp,
+           const parthenon::HostArray2D<TransferReal> &matrix, int idx) {
           const auto num_bins = matrix.extent(0);
           auto outdata = std::make_shared<TransferReal[]>(num_bins);
           for (std::size_t i = 0; i < num_bins; i++) {
@@ -1561,17 +1556,53 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
           comp.storeChunk(std::move(outdata), {0}, extent);
         };
 
-    auto write_spectrum = [&](const std::string &prefix,
-                              const parthenon::HostArray2D<TransferReal> &spectra) {
-      write_vector_from_matrix(prefix + "/pow_sum", spectra, 0);
-      write_vector_from_matrix(prefix + "/k_sum", spectra, 1);
-      write_vector_from_matrix(prefix + "/count_sum", spectra, 2);
-    };
+    if (compute_spec_U || compute_spec_rho || compute_spec_W || compute_spec_B) {
+      it.setAttribute("spec_binning",
+                      std::string("shell i covers i <= |k_mode| < i + 1"));
+      it.setAttribute("spec_normalization",
+                      std::string("power sum equals volume-averaged squared amplitude"));
 
-    if (compute_spec_U) write_spectrum("spec/u", spectra_u_h);
-    if (compute_spec_rho) write_spectrum("spec/rho", spectra_rho_h);
-    if (compute_spec_W) write_spectrum("spec/w", spectra_w_h);
-    if (compute_spec_B) write_spectrum("spec/b", spectra_b_h);
+      auto write_spectrum_column =
+          [&](const std::string &name,
+              const parthenon::HostArray2D<TransferReal> &spectra, int column) {
+            auto mesh = it.meshes[name];
+            mesh.setAxisLabels({"shell"});
+            mesh.setGridSpacing(std::vector<double>{1.0});
+            mesh.setGridGlobalOffset({0.0});
+            mesh.setAttribute("bin_set", std::string("spec_integer_mode_shells"));
+            auto comp = mesh[openPMD::MeshRecordComponent::SCALAR];
+            comp.setPosition(std::vector<double>{0.0});
+            write_vector_from_matrix(comp, spectra, column);
+            return mesh;
+          };
+
+      const parthenon::HostArray2D<TransferReal> *bins = nullptr;
+      using Dimension = openPMD::UnitDimension;
+      auto write_power = [&](const std::string &name,
+                             const parthenon::HostArray2D<TransferReal> &spectra,
+                             const openPMD::unit_representations::AsMap &dimension) {
+        auto mesh = write_spectrum_column(name, spectra, 0);
+        mesh.setUnitDimension(dimension);
+        mesh.setAttribute("units", std::string("code units"));
+        if (bins == nullptr) bins = &spectra;
+      };
+
+      if (compute_spec_U)
+        write_power("spec_u_pow_sum", spectra_u_h,
+                    {{Dimension::L, 2}, {Dimension::T, -2}});
+      if (compute_spec_rho)
+        write_power("spec_rho_pow_sum", spectra_rho_h,
+                    {{Dimension::L, -6}, {Dimension::M, 2}});
+      // W^2 and B^2 both have energy-density units in this analysis.
+      const openPMD::unit_representations::AsMap energy_density{
+          {Dimension::L, -1}, {Dimension::M, 1}, {Dimension::T, -2}};
+      if (compute_spec_W) write_power("spec_w_pow_sum", spectra_w_h, energy_density);
+      if (compute_spec_B) write_power("spec_b_pow_sum", spectra_b_h, energy_density);
+
+      // CalcSpectrum uses the same mode bins for every field on this grid.
+      write_spectrum_column("spec_k_sum", *bins, 1);
+      write_spectrum_column("spec_count_sum", *bins, 2);
+    }
 
     if (compute_flux_U || compute_flux_W) {
       it.setAttribute("flux_cutoffs", shell_edges);
@@ -1581,9 +1612,10 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
                       std::string("(shell_edges.front, shell_edges.back]"));
       auto write_flux = [&](const std::string &prefix,
                             const parthenon::HostArray2D<TransferReal> &flux) {
-        write_vector_from_matrix(prefix, flux, 0, "advection");
-        write_vector_from_matrix(prefix, flux, 1, "compression");
-        write_vector_from_matrix(prefix, flux, 2, "total");
+        auto mesh = it.meshes[prefix];
+        write_vector_from_matrix(mesh["advection"], flux, 0);
+        write_vector_from_matrix(mesh["compression"], flux, 1);
+        write_vector_from_matrix(mesh["total"], flux, 2);
       };
       if (compute_flux_U) write_flux("flux_u", flux_u_h);
       if (compute_flux_W) write_flux("flux_w", flux_w_h);

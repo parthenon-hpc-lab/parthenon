@@ -183,24 +183,26 @@ transfer analysis. These spectra use FFTManager's normalized forward transform,
 so the summed spectral power is comparable to the volume-averaged real-space
 power.
 
-Available spectra:
+Each enabled spectrum is a 1D scalar openPMD record.
 
-| Switch | Input field | Output prefix | Power column |
-|--------|-------------|---------------|--------------|
-| `compute_spec_U` | `U` | `spec/u` | squared velocity Fourier amplitude |
-| `compute_spec_rho` | `rho` | `spec/rho` | squared density Fourier amplitude |
-| `compute_spec_W` | `W = sqrt(rho) * U` | `spec/w` | squared density-weighted velocity Fourier amplitude |
-| `compute_spec_B` | `B` | `spec/b` | squared magnetic-field Fourier amplitude |
+| Switch | Input field | Output record | Quantity |
+|--------|-------------|---------------|----------|
+| `compute_spec_U` | `U` | `spec_u_pow_sum` | Shell-summed squared velocity Fourier amplitude |
+| `compute_spec_rho` | `rho` | `spec_rho_pow_sum` | Shell-summed squared density Fourier amplitude |
+| `compute_spec_W` | `W = sqrt(rho) * U` | `spec_w_pow_sum` | Shell-summed squared density-weighted velocity Fourier amplitude |
+| `compute_spec_B` | `B` | `spec_b_pow_sum` | Shell-summed squared magnetic-field Fourier amplitude |
 
-Each spectrum output prefix contains three 1D datasets:
+When any spectrum is enabled, the iteration also contains `spec_k_sum` and
+`spec_count_sum` with the shared sum of mode radii and weighted mode count.
+The radius uses the integer Fourier mode vector. All six possible records
+use the `shell` axis and share the `bin_set`
+attribute `spec_integer_mode_shells`. Bin `i` covers `i <= |k_mode| < i + 1`
+independently of the transfer-matrix binning. Power records describe their
+physical dimensions in `unitDimension` and retain their input code units.
 
-- `pow_sum`: shell-summed Fourier power
-- `k_sum`: shell-summed wavenumber magnitude
-- `count_sum`: weighted mode count
-
-`compute_spec_U` also performs a runtime sanity check comparing
-`sum_x |U|^2 / N` against the summed velocity spectrum and checking the mean
-mode. The other spectra do not perform sanity checks.
+`compute_spec_U` also reports the real-space and spectral sums for total
+velocity power and the mean mode. The `energy_transfer_spectra` CTest
+regression checks the output layout and values against NumPy.
 
 ## Implemented Transfer Terms
 
@@ -278,23 +280,35 @@ python enzo_to_bp5.py DD0024/data0024 --output enzo_data_64.bp --res 64 --gamma 
 
 ## Output Format
 
-ADIOS2/bp5 via openPMD. Reading in Python:
+The following Python example reads the transfer and spectrum records through
+openPMD.
 
 ```python
 import openpmd_api as io
 
-s = io.Series("transfer.bp", io.Access.read_only)
+s = io.Series("transfer.%05T.bp", io.Access.read_only)
 it = s.iterations[0]
 shell_edges = it.get_attribute("shell_edges")
 n_shells = it.get_attribute("n_shells")
-UU = it.meshes["UU"][io.Mesh_Record_Component.SCALAR].load_chunk()
-u_power = it.meshes["spec/u/pow_sum"][io.Mesh_Record_Component.SCALAR].load_chunk()
+scalar = io.Mesh_Record_Component.SCALAR
+if "UU" in it.meshes:
+    UU = it.meshes["UU"][scalar].load_chunk()
+power = {
+    field: it.meshes[f"spec_{field}_pow_sum"][scalar].load_chunk()
+    for field in ("u", "rho", "w", "b")
+    if f"spec_{field}_pow_sum" in it.meshes
+}
+k_sum = it.meshes["spec_k_sum"][scalar].load_chunk()
+mode_count = it.meshes["spec_count_sum"][scalar].load_chunk()
 s.flush()
+s.close()
 ```
 
-Power spectra are stored under `spec/<field>/` with `pow_sum`, `k_sum`, and
-`count_sum` components. The magnetic spectrum is raw squared magnetic-field
-Fourier amplitude, not magnetic energy, so no `1/2` factor is applied.
+Divide the power and wavenumber sums by the mode count on nonempty bins to
+obtain shell averages. The power values use code units without an inferred
+SI conversion. The magnetic spectrum contains the squared magnetic-field
+Fourier amplitude with a factor of one. Multiply by `1/2` for magnetic energy
+in the analysis convention.
 
 ## Dependencies
 
@@ -306,10 +320,6 @@ Fourier amplitude, not magnetic energy, so no `1/2` factor is applied.
 
 ## Known Limitations / TODO
 
-- The existing power-spectrum output uses slash-containing scalar mesh names,
-  which the openPMD 0.17.1 ADIOS2 backend rejects. Keep `compute_spec_* = false`
-  for flux-only runs with this backend. The new flux meshes use record components
-  and do not have this restriction.
 - Assumes isotropic (cubic) domain: spectral derivatives use `2*pi/Lx` for all directions
 - Missing terms: SS (internal energy), UBT, nuU, etaB (dissipation)
 - The legacy path assumes a cubic domain. The MHD diagnostics check the
@@ -506,8 +516,7 @@ additional identities in a separate MHD regression.
   `total_energy_density`. Reconstruct velocity and pressure before freezing
   density or projecting fields. Record magnetic projection sensitivity and
   use the projected fields for ideal solenoidal identities. Disable forcing
-  for this file. Keep the existing slash-named spectrum output disabled with
-  openPMD 0.17.1 until it uses legal record names.
+  for this file.
 - Use the GPU build for the `512³` native input, including the run that creates
   the periodic `64³` and `128³` low-pass inputs from reconstructed primitive
   fields. Retain the mean and record the cutoff and restriction procedure.

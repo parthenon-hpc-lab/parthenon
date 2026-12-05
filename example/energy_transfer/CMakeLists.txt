@@ -18,19 +18,18 @@ if(NOT PARTHENON_DISABLE_EXAMPLES)
 
   if(PARTHENON_ENABLE_TESTING AND PARTHENON_ENABLE_REGRESSION_TESTS)
     execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy, adios2, openpmd_api"
-                    RESULT_VARIABLE flux_python_status OUTPUT_QUIET ERROR_QUIET)
-    if(flux_python_status EQUAL 0)
-      set(flux_test_args ${CMAKE_CURRENT_SOURCE_DIR}/test_flux.py $<TARGET_FILE:energy-transfer>)
-      set(mhd_test_args ${CMAKE_CURRENT_SOURCE_DIR}/test_mhd.py $<TARGET_FILE:energy-transfer>)
-      if(PARTHENON_SINGLE_PRECISION)
-        list(APPEND flux_test_args --single)
-        list(APPEND mhd_test_args --single)
-      endif()
-      add_test(NAME energy_transfer_flux COMMAND ${Python3_EXECUTABLE} ${flux_test_args})
-      add_test(NAME energy_transfer_mhd COMMAND ${Python3_EXECUTABLE} ${mhd_test_args})
-      set_tests_properties(energy_transfer_flux energy_transfer_mhd PROPERTIES
-        LABELS "regression;energy_transfer"
-        ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+                    RESULT_VARIABLE test_python_status OUTPUT_QUIET ERROR_QUIET)
+    if(test_python_status EQUAL 0)
+      foreach(test IN ITEMS flux mhd spectra)
+        set(test_args ${CMAKE_CURRENT_SOURCE_DIR}/test_${test}.py $<TARGET_FILE:energy-transfer>)
+        if(PARTHENON_SINGLE_PRECISION)
+          list(APPEND test_args --single)
+        endif()
+        add_test(NAME energy_transfer_${test} COMMAND ${Python3_EXECUTABLE} ${test_args})
+        set_tests_properties(energy_transfer_${test} PROPERTIES
+          LABELS "regression;energy_transfer"
+          ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+      endforeach()
     else()
       message(STATUS "Skipping energy transfer tests: requires numpy, adios2, openpmd_api")
     endif()
