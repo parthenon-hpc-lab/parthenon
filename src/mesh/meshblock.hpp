@@ -211,7 +211,9 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
 
   bool IsPhysicalBoundary(BoundaryFace bf) const {
     // TODO(LFR): Should we only return true if this is set to user?
-    return boundary_flag[bf] != BoundaryFlag::block;
+    // A periodic face has a neighbor, so its ghosts come from the exchange
+    return boundary_flag[bf] != BoundaryFlag::block &&
+           boundary_flag[bf] != BoundaryFlag::periodic;
   }
 
   bool IsPhysicalBoundary() const {
