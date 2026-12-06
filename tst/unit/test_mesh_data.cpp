@@ -31,6 +31,8 @@
 #include "kokkos_abstraction.hpp"
 #include "mesh/domain.hpp"
 #include "mesh/meshblock.hpp"
+// The MeshBlock destructor needs the complete MeshRefinement type
+#include "mesh/mesh_refinement.hpp"
 
 using parthenon::BlockList_t;
 using parthenon::DevExecSpace;
@@ -186,4 +188,23 @@ TEST_CASE("MeshData works as expected for simple packs", "[MeshData]") {
       }
     }
   }
+}
+
+TEST_CASE("Only non-periodic mesh boundaries are physical", "[MeshBlock]") {
+  using parthenon::BoundaryFace;
+  using parthenon::BoundaryFlag;
+  MeshBlock mb;
+  for (int bf = 0; bf < 6; ++bf)
+    mb.boundary_flag[bf] = BoundaryFlag::block;
+  REQUIRE_FALSE(mb.IsPhysicalBoundary());
+
+  // A periodic face has a neighbor, so its ghosts come from the exchange
+  mb.boundary_flag[BoundaryFace::inner_x1] = BoundaryFlag::periodic;
+  mb.boundary_flag[BoundaryFace::outer_x1] = BoundaryFlag::periodic;
+  REQUIRE_FALSE(mb.IsPhysicalBoundary(BoundaryFace::inner_x1));
+  REQUIRE_FALSE(mb.IsPhysicalBoundary());
+
+  mb.boundary_flag[BoundaryFace::outer_x2] = BoundaryFlag::user;
+  REQUIRE(mb.IsPhysicalBoundary(BoundaryFace::outer_x2));
+  REQUIRE(mb.IsPhysicalBoundary());
 }
