@@ -411,7 +411,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
                          Mesh *pmesh) {
     using namespace utils;
 
-    const int level = partition->grid.logical_level();
+    const int level = partition->grid.multigrid_level();
     const auto [min_level, max_level] = GetMinMaxLevel(pmesh);
 
     auto timing_guard = TimingAccumulatorGuard(
