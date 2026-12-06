@@ -737,8 +737,9 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
         for (auto &var : pmb->vars_cc_) {
           restriction_cache.RegisterRegionHost(
               irestrict++,
-              ProResInfo::GetInteriorRestrict(pmb.get(), NeighborBlock(), var), var.get(),
-              resolved_packages.get());
+              ProResInfo::GetInteriorRestrict(pmb.get(), NeighborBlock(), var,
+                                              GridIdentifier::leaf()),
+              var.get(), resolved_packages.get());
         }
       }
     }
@@ -909,7 +910,8 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
           for (auto &var : pmb->vars_cc_) {
             prolongation_cache.RegisterRegionHost(
                 iprolong++,
-                ProResInfo::GetInteriorProlongate(pmb.get(), NeighborBlock(), var),
+                ProResInfo::GetInteriorProlongate(pmb.get(), NeighborBlock(), var,
+                                                  GridIdentifier::leaf()),
                 var.get(), resolved_packages.get());
           }
         }

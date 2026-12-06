@@ -37,8 +37,11 @@ using SBValFunc = std::function<void(std::shared_ptr<Swarm> &)>;
 using BValFuncArray_t = std::array<std::vector<BValFunc>, BOUNDARY_NFACES>;
 using SBValFuncArray_t = std::array<std::vector<SBValFunc>, BOUNDARY_NFACES>;
 
-TaskStatus ApplyBoundaryConditionsOnCoarseOrFine(std::shared_ptr<MeshBlockData<Real>> &rc,
-                                                 bool coarse);
+// The grid decides whether the coarse buffer needs boundary conditions, see
+// MeshBlock::HasCoarserNeighbors
+TaskStatus ApplyBoundaryConditionsOnCoarseOrFine(
+    std::shared_ptr<MeshBlockData<Real>> &rc, bool coarse,
+    const GridIdentifier &grid = GridIdentifier::leaf());
 
 inline TaskStatus ApplyBoundaryConditions(std::shared_ptr<MeshBlockData<Real>> &rc) {
   return ApplyBoundaryConditionsOnCoarseOrFine(rc, false);

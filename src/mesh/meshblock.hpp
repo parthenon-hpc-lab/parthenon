@@ -205,7 +205,14 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
     return gmg_self_neighbors;
   }
 
-  bool HasCoarserNeighbors() const { return has_coarser_neighbors_; }
+  // Whether the block has a neighbor on the given grid that is coarser, by level or by
+  // block coarsenings
+  bool HasCoarserNeighbors(const GridIdentifier &grid) const {
+    if (grid.type() != GridType::two_level_composite) return has_coarser_neighbors_;
+    return loc.level() == grid.logical_level()
+               ? has_coarser_gmg_same_neighbors_
+               : has_coarser_gmg_composite_finer_neighbors_;
+  }
 
   BoundaryFlag boundary_flag[6];
 
@@ -517,6 +524,8 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
   std::vector<NeighborBlock> gmg_self_neighbors;
 
   bool has_coarser_neighbors_ = false;
+  bool has_coarser_gmg_same_neighbors_ = false;
+  bool has_coarser_gmg_composite_finer_neighbors_ = false;
 };
 
 using BlockList_t = std::vector<std::shared_ptr<MeshBlock>>;
