@@ -220,6 +220,15 @@ class MGSolver : public SolverBase, MGSolverCounter {
   auto GetMinMaxLevel(Mesh *pmesh) const {
     int min_level = std::max(pmesh->GetGMGMaxLevel() - params_.max_coarsenings,
                              pmesh->GetGMGMinLevel());
+    // Leaf blocks coarser than a two-level composite grid are not on that grid and send
+    // their restricted data directly to a coarser grid, so the hierarchy has to reach the
+    // logical level of the coarsest leaf for every restriction to have a receiver
+    int coarsest_leaf = std::numeric_limits<int>::max();
+    for (const auto &loc : pmesh->GetLocList())
+      coarsest_leaf = std::min(coarsest_leaf, loc.level());
+    while (min_level > pmesh->GetGMGMinLevel() &&
+           pmesh->GetGMGGrid(min_level).logical_level() > coarsest_leaf)
+      --min_level;
     int max_level = pmesh->GetGMGMaxLevel();
     return std::make_pair(min_level, max_level);
   }
