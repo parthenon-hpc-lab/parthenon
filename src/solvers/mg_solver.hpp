@@ -273,20 +273,20 @@ class MGSolver : public SolverBase, MGSolverCounter {
     return std::make_pair(min_level, max_level);
   }
 
-  // FAS is only needed on grids that hold leaf blocks of the mesh, whose rhs is set on
-  // entry and which give the boundary values of the finer blocks on a composite grid.
-  // Coarser grids hold only internal nodes and coarsened blocks, all of whose rhs comes
-  // from restriction, so they use the cheaper correction scheme. The schemes exchange the
-  // same restricted residual and prolongated error, so they can be mixed across levels.
+  // FAS is only needed on grids that share blocks with the leaf grid, i.e. that hold leaf
+  // blocks whose rhs is set on entry or that give the boundary values of the finer blocks
+  // on a composite grid. Coarsened blocks get all of their rhs from restriction, so grids
+  // of them use the cheaper correction scheme, and so do composite grids coarser than
+  // every leaf. The schemes exchange the same restricted residual and prolongated error,
+  // so the levels without FAS solve for the error of the same linear problem.
   bool UseFAS(int level, Mesh *pmesh) const {
     const auto grid = pmesh->GetGMGGrid(level);
+    if (grid.block_coarsenings() > 0) return false;
     if (grid.type() != GridType::two_level_composite) return true;
     int coarsest_leaf = std::numeric_limits<int>::max();
     for (const auto &loc : pmesh->GetLocList())
       coarsest_leaf = std::min(coarsest_leaf, loc.level());
-    // The logical level of a grid is clamped at the root, below which the grids are
-    // coarsened blocks rather than leaves
-    return level + pmesh->GetBaseBlockCoarsenings() >= coarsest_leaf;
+    return grid.logical_level() >= coarsest_leaf;
   }
 
   TaskID AddLinearOperatorTasks(TaskList &tl, TaskID dependence,
@@ -752,11 +752,14 @@ class MGSolver : public SolverBase, MGSolverCounter {
       auto timer = solver_timings.GetOrAddAndRegister(
           GetTimeLabel("Restrict recv", partition), tl);
       timer->StartCollectingTasks();
-      auto recv_from_finer = tl.AddTask(
-          dependence, TF(ReceiveBoundBufs<BoundaryType::gmg_restrict_recv>), md_u);
-      set_from_finer = tl.AddTask(recv_from_finer,
-                                  TF(SetBounds<BoundaryType::gmg_restrict_recv>), md_u);
-      recv_from_finer =
+      // Without FAS u is zeroed, so only the residual is restricted to this level
+      if (do_FAS) {
+        auto recv_u = tl.AddTask(
+            dependence, TF(ReceiveBoundBufs<BoundaryType::gmg_restrict_recv>), md_u);
+        set_from_finer = tl.AddTask(recv_u,
+                                    TF(SetBounds<BoundaryType::gmg_restrict_recv>), md_u);
+      }
+      auto recv_from_finer =
           tl.AddTask(set_from_finer,
                      TF(ReceiveBoundBufs<BoundaryType::gmg_restrict_recv>), md_res_err);
       set_from_finer = tl.AddTask(
@@ -765,7 +768,10 @@ class MGSolver : public SolverBase, MGSolverCounter {
       // 1. Copy residual from dual purpose communication field to the rhs, should be
       // actual RHS for finest level
       if (!do_FAS) {
-        auto zero_u = tl.AddTask(set_from_finer, TF(SetToZero<FieldTL, true>), md_u);
+        // The boundary blocks of a composite grid hold the error of the coarser grid, on
+        // which they are fine blocks, so they are zero until it has been solved for. That
+        // grid also has no FAS, so it does not need their u.
+        auto zero_u = tl.AddTask(set_from_finer, TF(SetToZero<FieldTL, false>), md_u);
         auto copy_rhs =
             tl.AddTask(set_from_finer, TF(CopyData<FieldTL, true>), md_res_err, md_rhs);
         set_from_finer = zero_u | copy_rhs;
@@ -822,20 +828,24 @@ class MGSolver : public SolverBase, MGSolverCounter {
           GetTimeLabel("Restrict send", partition), tl);
       timer_res->StartCollectingTasks();
       auto communicate_to_coarse = residual;
+      const bool coarser_FAS = UseFAS(level - 1, pmesh);
       if constexpr (has_Restrict<decltype(restrictor_), FieldTL>::value) {
-        communicate_to_coarse =
-            restrictor_.template Restrict<FieldTL>(tl, communicate_to_coarse, md_u);
-        communicate_to_coarse = tl.AddTask(
-            communicate_to_coarse,
-            TF(SendBoundBufsNoRestrict<BoundaryType::gmg_restrict_send>), md_u);
+        if (coarser_FAS) {
+          communicate_to_coarse =
+              restrictor_.template Restrict<FieldTL>(tl, communicate_to_coarse, md_u);
+          communicate_to_coarse = tl.AddTask(
+              communicate_to_coarse,
+              TF(SendBoundBufsNoRestrict<BoundaryType::gmg_restrict_send>), md_u);
+        }
         communicate_to_coarse =
             restrictor_.template Restrict<FieldTL>(tl, communicate_to_coarse, md_res_err);
         communicate_to_coarse = tl.AddTask(
             communicate_to_coarse,
             TF(SendBoundBufsNoRestrict<BoundaryType::gmg_restrict_send>), md_res_err);
       } else {
-        communicate_to_coarse = tl.AddTask(
-            residual, TF(SendBoundBufs<BoundaryType::gmg_restrict_send>), md_u);
+        if (coarser_FAS)
+          communicate_to_coarse = tl.AddTask(
+              residual, TF(SendBoundBufs<BoundaryType::gmg_restrict_send>), md_u);
         communicate_to_coarse =
             tl.AddTask(communicate_to_coarse,
                        TF(SendBoundBufs<BoundaryType::gmg_restrict_send>), md_res_err);
