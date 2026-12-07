@@ -56,4 +56,3 @@ max_iterations = 40
 residual_tolerance = 1.e-10
 print_per_step = true
 smoother = SRJ2
-do_FAS = true

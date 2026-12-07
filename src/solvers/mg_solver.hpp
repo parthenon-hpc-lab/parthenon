@@ -45,7 +45,6 @@ namespace solvers {
 struct MGParams {
   int max_iters = 1000;
   Real residual_tolerance = 1.e-12;
-  bool do_FAS = true;
   std::string presmoother = "SRJ2";
   std::string postsmoother = "SRJ2";
   int max_coarsenings = std::numeric_limits<int>::max();
@@ -60,9 +59,6 @@ struct MGParams {
     max_iters = pin->GetOrAddInteger(input_block, "max_iterations", max_iters);
     residual_tolerance =
         pin->GetOrAddReal(input_block, "residual_tolerance", residual_tolerance);
-    do_FAS = pin->GetOrAddBoolean(
-        input_block, "do_FAS", do_FAS,
-        "Use the full approximation scheme in multigrid, required for amr.");
     const std::vector<std::string> smoothers{"SRJ1", "SRJ2", "SRJ3", "BlockGS"};
     std::string smoother =
         pin->GetOrAddString(input_block, "smoother", "SRJ2", smoothers,
@@ -283,7 +279,6 @@ class MGSolver : public SolverBase, MGSolverCounter {
   // from restriction, so they use the cheaper correction scheme. The schemes exchange the
   // same restricted residual and prolongated error, so they can be mixed across levels.
   bool UseFAS(int level, Mesh *pmesh) const {
-    if (!params_.do_FAS) return false;
     const auto grid = pmesh->GetGMGGrid(level);
     if (grid.type() != GridType::two_level_composite) return true;
     int coarsest_leaf = std::numeric_limits<int>::max();
