@@ -160,6 +160,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
 
   TaskID AddTasks(TaskList &tl, TaskID dependence, const int partition, Mesh *pmesh) {
     using namespace utils;
+    RequireAllGhostsExchanged(pmesh);
     TaskID none;
 
     auto partitions = pmesh->GetDefaultBlockPartitions();

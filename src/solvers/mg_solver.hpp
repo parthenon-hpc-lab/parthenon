@@ -48,7 +48,6 @@ struct MGParams {
   std::string presmoother = "SRJ2";
   std::string postsmoother = "SRJ2";
   int max_coarsenings = std::numeric_limits<int>::max();
-  std::string prolongation = "OldLinear";
   // Store the couplings of A found by probing Ax and smooth with them where they exist
   bool use_couplings = false;
   int block_sweeps = 3;
@@ -80,7 +79,6 @@ struct MGParams {
         input_block, "block_overlap", block_overlap,
         "Number of ghost layers shared with same-level neighbors that BlockGS also "
         "updates.");
-    prolongation = pin->GetOrAddString(input_block, "prolongation", prolongation);
     max_coarsenings = pin->GetOrAddInteger(
         input_block, "max_coarsenings", max_coarsenings,
         "Maximum number of levels to include in the multigrid hierarchy.");
@@ -204,6 +202,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     using namespace utils;
     TaskID none;
     auto partitions = pmesh->GetDefaultBlockPartitions();
+    RequireAllGhostsExchanged(pmesh);
     if (default_partition_idx >= partitions.size())
       PARTHENON_FAIL("Does not work with non-default partitioning.");
     auto partition = partitions[default_partition_idx];
@@ -532,17 +531,6 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto &md_u = pmesh->mesh_data.Add(container_u, partition, sol_fields);
     const int sweeps = params_.block_sweeps;
 
-    // BlockGS updates u in place, so the ghost layers beyond the first keep their values
-    // from one V-cycle to the next unless they are exchanged. With CommunicateOne they
-    // are not, and with base_block_coarsenings >= 1 that stalls multigrid on AMR grids
-    // (SRJ is unaffected because it copies all of temp, ghosts included, into u). The
-    // overlap also reads those layers.
-    if (md_u->NumBlocks() > 0) {
-      for (auto &v : md_u->GetBlockData(0)->GetVariableVector())
-        PARTHENON_REQUIRE(!v->IsSet(Metadata::CommunicateOne),
-                          "BlockGS needs all ghost layers of the solution fields to be "
-                          "exchanged, which CommunicateOne prevents.");
-    }
     auto guard = TimingAccumulatorGuard(
         solver_timings.GetOrAddAndRegister(GetTimeLabel("BlockGS", partition), tl));
     // A block reads its ghosts, so a zero input has to be zero there too

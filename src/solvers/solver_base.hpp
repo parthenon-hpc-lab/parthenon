@@ -22,6 +22,9 @@
 #include <vector>
 
 #include "interface/mesh_data.hpp"
+#include "interface/metadata.hpp"
+#include "interface/state_descriptor.hpp"
+#include "mesh/mesh.hpp"
 namespace parthenon {
 
 namespace solvers {
@@ -86,6 +89,18 @@ class SolverBase {
   static inline TimingAccumulatorDictionary solver_timings;
 
  protected:
+  // The smoothers read ghost layers beyond the first, and BlockGS updates u in place, so
+  // those layers keep stale values unless they are exchanged. With base_block_coarsenings
+  // >= 1 that stalls multigrid on AMR grids, so all ghost layers of the solution fields
+  // have to be exchanged.
+  void RequireAllGhostsExchanged(Mesh *pmesh) const {
+    for (const auto &name : sol_fields)
+      PARTHENON_REQUIRE(
+          !pmesh->resolved_packages->FieldMetadata(name).IsSet(Metadata::CommunicateOne),
+          "The solvers need all ghost layers of " + name +
+              " to be exchanged, which CommunicateOne prevents.");
+  }
+
   // Labels of all fields included in the vector
   std::vector<std::string> sol_fields;
   // Name of user defined container that should contain information required to

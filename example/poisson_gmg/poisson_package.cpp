@@ -131,12 +131,6 @@ std::shared_ptr<StateDescriptor> Initialize(ParameterInput *pin) {
   std::vector<MetadataFlag> flags{Metadata::Cell,        Metadata::Independent,
                                   Metadata::FillGhost,   Metadata::WithFluxes,
                                   Metadata::GMGRestrict, Metadata::GMGProlongate};
-  // BlockGS needs all ghost layers of u to be exchanged
-  const std::string sp = "poisson/solver_params";
-  const std::string smoother = pin->GetOrAddString(sp, "smoother", "SRJ2");
-  if (pin->GetOrAddString(sp, "presmoother", smoother) != "BlockGS" &&
-      pin->GetOrAddString(sp, "postsmoother", smoother) != "BlockGS")
-    flags.push_back(Metadata::CommunicateOne);
   auto mflux_comm = Metadata(flags);
   if (prolong == "Linear") {
     mflux_comm.RegisterRefinementOps<ProlongateSharedLinear, RestrictAverage>();
