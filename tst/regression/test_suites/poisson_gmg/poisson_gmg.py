@@ -258,7 +258,7 @@ class TestCase(utils.test_case.TestCaseAbs):
         bicg = ["poisson/solver=BiCGSTAB"]
         for name, args, max_iterations, max_final_error in [
             (
-                "GMG, coupling SRJ2, AMR, base block coarsening",
+                "GMG, coupling SRJ1 pre / SRJ2 post, AMR, base block coarsening",
                 bbc(1) + ["poisson/solver_params/use_couplings=true"],
                 25,
                 1.0e-12,
