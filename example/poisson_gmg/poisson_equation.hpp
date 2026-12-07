@@ -74,6 +74,12 @@ class PoissonEquation {
     return tl.AddTask(flux_res, FluxMultiplyMatrix, md_in, md_out);
   }
 
+  // Whether Ax couples the cells across fine-coarse boundaries through flux correction
+  bool AxCorrectsFluxes(std::shared_ptr<parthenon::MeshData<Real>> &md) const {
+    return do_flux_cor && md->GetMeshPointer()->multilevel &&
+           md->grid.type() != parthenon::GridType::two_level_composite;
+  }
+
   template <parthenon::CoordinateDirection dir, class coords_t>
   KOKKOS_INLINE_FUNCTION auto GetEffectiveInverseDx2(const coords_t &coords, const int k,
                                                      const int j, const int i) const {

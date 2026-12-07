@@ -29,6 +29,7 @@
 #include "interface/meshblock_data.hpp"
 #include "interface/state_descriptor.hpp"
 #include "kokkos_abstraction.hpp"
+#include "solvers/coupling_smoothers.hpp"
 #include "solvers/internal_prolongation.hpp"
 #include "solvers/solver_base.hpp"
 #include "solvers/solver_utils.hpp"
@@ -49,6 +50,10 @@ struct MGParams {
   std::string postsmoother = "SRJ2";
   int max_coarsenings = std::numeric_limits<int>::max();
   std::string prolongation = "OldLinear";
+  // Store the couplings of A found by probing Ax and smooth with them where they exist
+  bool use_couplings = false;
+  int block_sweeps = 3;
+  int block_overlap = 0;
 
   MGParams() = default;
   MGParams(ParameterInput *pin, const std::string &input_block) {
@@ -58,21 +63,42 @@ struct MGParams {
     do_FAS = pin->GetOrAddBoolean(
         input_block, "do_FAS", do_FAS,
         "Use the full approximation scheme in multigrid, required for amr.");
+    const std::vector<std::string> smoothers{"SRJ1", "SRJ2", "SRJ3", "BlockGS"};
     std::string smoother =
-        pin->GetOrAddString(input_block, "smoother", "SRJ2", {"SRJ1", "SRJ2", "SRJ3"},
+        pin->GetOrAddString(input_block, "smoother", "SRJ2", smoothers,
                             "Default value of the pre- and post-smoother in multigrid.");
-    presmoother =
-        pin->GetOrAddString(input_block, "presmoother", smoother,
-                            {"SRJ1", "SRJ2", "SRJ3"}, "Pre-smoother used in multigrid.");
-    postsmoother =
-        pin->GetOrAddString(input_block, "postsmoother", smoother,
-                            {"SRJ1", "SRJ2", "SRJ3"}, "Post-smoother used in multigrid.");
+    presmoother = pin->GetOrAddString(input_block, "presmoother", smoother, smoothers,
+                                      "Pre-smoother used in multigrid.");
+    postsmoother = pin->GetOrAddString(input_block, "postsmoother", smoother, smoothers,
+                                       "Post-smoother used in multigrid.");
+    const bool block_gs = presmoother == "BlockGS" || postsmoother == "BlockGS";
+    use_couplings = pin->GetOrAddBoolean(
+        input_block, "use_couplings", block_gs,
+        "Store the couplings of the matrix, found by probing Ax, for the smoothers. "
+        "Required by BlockGS.");
+    PARTHENON_REQUIRE(use_couplings || !block_gs, "BlockGS requires use_couplings.");
+    block_sweeps = pin->GetOrAddInteger(
+        input_block, "block_sweeps", block_sweeps,
+        "Number of red-black Gauss-Seidel sweeps of each block in BlockGS.");
+    block_overlap = pin->GetOrAddInteger(
+        input_block, "block_overlap", block_overlap,
+        "Number of ghost layers shared with same-level neighbors that BlockGS also "
+        "updates.");
     prolongation = pin->GetOrAddString(input_block, "prolongation", prolongation);
     max_coarsenings = pin->GetOrAddInteger(
         input_block, "max_coarsenings", max_coarsenings,
         "Maximum number of levels to include in the multigrid hierarchy.");
   }
 };
+
+// Used for checking if a given equations class says whether its Ax corrects fluxes
+template <typename T, typename = void>
+struct has_AxCorrectsFluxes : std::false_type {};
+
+template <typename T>
+struct has_AxCorrectsFluxes<T, std::void_t<decltype(std::declval<T>().AxCorrectsFluxes(
+                                   std::declval<std::shared_ptr<MeshData<Real>> &>()))>>
+    : std::true_type {};
 
 struct MGSolverCounter {
   static inline std::size_t id{0};
@@ -91,6 +117,17 @@ struct MGSolverCounter {
 //
 // That stores the (possibly approximate) diagonal of matrix A in the field
 // associated with the type diag_t. This is used for Jacobi iteration.
+//
+// With use_couplings, the solver instead stores the rows of A, found by applying Ax to
+// 2 ndim + 1 probe vectors (see coupling_smoothers.hpp). This requires A to be a
+// (2 ndim + 1)-point stencil that does not couple components, which is not the case on
+// a multilevel leaf grid where Ax corrects the fluxes at fine-coarse boundaries. The
+// smoothers fall back to Ax there. An equations class can say whether its Ax corrects
+// fluxes on the grid of md with a method
+//
+//  bool AxCorrectsFluxes(std::shared_ptr<MeshData<Real>> &md)
+//
+// which is otherwise assumed true on a multilevel leaf grid.
 template <class equations_t, class prolongator_t = ProlongationBlockInteriorDefault,
           class restrictor_t = RestrictionDefault>
 class MGSolver : public SolverBase, MGSolverCounter {
@@ -101,6 +138,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
   // Internal containers for solver which create deep copies of sol_fields
   std::string container_res_err, container_temp, container_u0, container_diag;
+  std::string container_inv_diag, container_off_diag;
   BValOnMDFunc_t BCFunc;
 
   bool initial_guess_is_zero;
@@ -126,6 +164,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
     container_temp = solver_id + "_temp";
     container_u0 = solver_id + "_u0";
     container_diag = solver_id + "_diag";
+    container_inv_diag = solver_id + "_inv_diag_";
+    container_off_diag = solver_id + "_off_diag";
     if constexpr (has_SetBoundary<equations_t>::value) {
       BCFunc = equations_t::SetBoundary;
     } else {
@@ -147,8 +187,12 @@ class MGSolver : public SolverBase, MGSolverCounter {
       return 0;
     };
 
-    pre_stages = get_stages(params_.presmoother);
-    post_stages = get_stages(params_.postsmoother);
+    pre_stages = params_.presmoother == "BlockGS" ? 0 : get_stages(params_.presmoother);
+    post_stages =
+        params_.postsmoother == "BlockGS" ? 0 : get_stages(params_.postsmoother);
+    PARTHENON_REQUIRE(params_.block_overlap >= 0 &&
+                          params_.block_overlap < Globals::nghost,
+                      "block_overlap must be smaller than the number of ghost cells.");
   }
 
   void SetConstantProlongation(bool const_pro) { constant_prolongation = const_pro; }
@@ -290,7 +334,15 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto mg_setup = dependence;
     for (int level = max_level; level >= min_level; --level) {
       auto partitions = pmesh->GetMultigridBlockPartitions(level);
-      if (default_partition_idx < partitions.size()) {
+      if (params_.use_couplings) {
+        // Probing uses the res_err and temp containers, and the blocks of a level are
+        // shared with the next coarser level, so set up one level at a time
+        if (default_partition_idx < partitions.size())
+          mg_setup = AddMultiGridSetupPartitionLevel(
+              tl, mg_setup, partitions[default_partition_idx], pmesh);
+        mg_setup = tl.AddTask(TaskQualifier::local_sync, mg_setup,
+                              []() { return TaskStatus::complete; });
+      } else if (default_partition_idx < partitions.size()) {
         mg_setup =
             mg_setup | AddMultiGridSetupPartitionLevel(
                            tl, dependence, partitions[default_partition_idx], pmesh);
@@ -371,6 +423,146 @@ class MGSolver : public SolverBase, MGSolverCounter {
         });
   }
 
+  // Containers holding 1 / A_nn and the off-diagonal couplings of A on the multigrid
+  // level of the partition. They are per level because a block is on up to two levels
+  // and its couplings at boundaries differ between them.
+  auto GetCouplingData(std::shared_ptr<BlockListPartition> partition, Mesh *pmesh) {
+    const std::string level = std::to_string(partition->grid.multigrid_level());
+    auto md_inv_diag =
+        pmesh->mesh_data.Add(container_inv_diag + level, partition, sol_fields);
+    std::vector<std::shared_ptr<MeshData<Real>>> md_off;
+    for (int e = 0; e < 2 * pmesh->ndim; ++e)
+      md_off.push_back(pmesh->mesh_data.Add(
+          container_off_diag + std::to_string(e) + "_" + level, partition, sol_fields));
+    return std::make_pair(md_inv_diag, md_off);
+  }
+
+  // Whether the couplings of A are stored on the grid of md
+  bool HasCouplings(std::shared_ptr<MeshData<Real>> &md, Mesh *pmesh) {
+    if (!params_.use_couplings) return false;
+    if constexpr (has_AxCorrectsFluxes<equations_t>::value) {
+      return !eqs_.AxCorrectsFluxes(md);
+    } else {
+      return !(pmesh->multilevel && md->grid.type() == GridType::leaf);
+    }
+  }
+
+  // Exchange same-level ghosts of md without setting physical boundaries
+  TaskID AddSameLevelExchange(TaskList &tl, TaskID dependence,
+                              std::shared_ptr<MeshData<Real>> &md, Mesh *pmesh) {
+    return AddBoundaryExchangeTasks<BoundaryType::gmg_same>(
+        dependence, tl, md, pmesh->multilevel,
+        [](TaskID id, TaskList *, std::shared_ptr<MeshData<Real>>, bool) { return id; });
+  }
+
+  TaskID AddCouplingSetup(TaskList &tl, TaskID dependence,
+                          std::shared_ptr<BlockListPartition> partition, Mesh *pmesh) {
+    using namespace utils;
+    auto &md = pmesh->mesh_data.Add(container_base, partition,
+                                    pmesh->mesh_data.GetCreationFields(container_base));
+    auto &md_probe = pmesh->mesh_data.Add(container_res_err, partition, sol_fields);
+    auto &md_ax = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
+    auto [md_inv_diag, md_off] = GetCouplingData(partition, pmesh);
+
+    auto guard = TimingAccumulatorGuard(solver_timings.GetOrAddAndRegister(
+        GetTimeLabel("Setup couplings", partition), tl));
+    // The physical boundary conditions fold the coupling to a ghost into the diagonal
+    auto task = dependence;
+    for (int colour = 0; colour < 2 * pmesh->ndim + 1; ++colour) {
+      task = tl.AddTask(task, TF(couplings::SetProbe<FieldTL>), md_probe, colour);
+      task = tl.AddTask(task, TF(BCFunc), md_probe, false);
+      task = eqs_.Ax(tl, task, md, md_probe, md_ax);
+      task = tl.AddTask(task, TF(couplings::ExtractCouplings<FieldTL>), md_ax, colour,
+                        md_inv_diag, md_off);
+    }
+    if (params_.block_overlap > 0) {
+      task = AddSameLevelExchange(tl, task, md_inv_diag, pmesh);
+      for (auto &md_e : md_off)
+        task = AddSameLevelExchange(tl, task, md_e, pmesh);
+      task = tl.AddTask(task, TF(couplings::FreezeOverlapGhosts<FieldTL>), md_inv_diag,
+                        params_.block_overlap);
+    }
+    return task;
+  }
+
+  TaskID AddCouplingJacobiIteration(TaskList &tl, TaskID depends_on, Real omega,
+                                    std::shared_ptr<BlockListPartition> partition,
+                                    Mesh *pmesh, bool input_is_zero) {
+    using namespace utils;
+    auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
+    auto &md_temp = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
+    auto &md_u = pmesh->mesh_data.Add(container_u, partition, sol_fields);
+    auto [md_inv_diag, md_off] = GetCouplingData(partition, pmesh);
+    auto comm = depends_on;
+    if (!input_is_zero) {
+      auto time_comm =
+          solver_timings.GetOrAddAndRegister(GetTimeLabel("Boundary", partition), tl);
+      time_comm->StartCollectingTasks();
+      comm = AddBoundaryExchangeTasks<BoundaryType::gmg_same>(depends_on, tl, md_u,
+                                                              pmesh->multilevel, BCFunc);
+      time_comm->StopCollectingTasks();
+    }
+    auto guard = TimingAccumulatorGuard(
+        solver_timings.GetOrAddAndRegister(GetTimeLabel("Jacobi", partition), tl));
+    auto jacobi = tl.AddTask(comm, TF(couplings::CouplingJacobi<FieldTL>), md_inv_diag,
+                             md_off, md_rhs, md_u, md_temp, omega, input_is_zero);
+    return tl.AddTask(jacobi, TF(CopyData<FieldTL, true>), md_temp, md_u);
+  }
+
+  TaskID AddBlockGS(TaskList &tl, TaskID depends_on,
+                    std::shared_ptr<BlockListPartition> partition, bool pre_smooth,
+                    Mesh *pmesh, bool input_is_zero) {
+    using namespace utils;
+    auto &md = pmesh->mesh_data.Add(container_base, partition,
+                                    pmesh->mesh_data.GetCreationFields(container_base));
+    auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
+    auto &md_u = pmesh->mesh_data.Add(container_u, partition, sol_fields);
+    const int sweeps = params_.block_sweeps;
+
+    // BlockGS updates u in place, so the ghost layers beyond the first keep their values
+    // from one V-cycle to the next unless they are exchanged. With CommunicateOne they
+    // are not, and with base_block_coarsenings >= 1 that stalls multigrid on AMR grids
+    // (SRJ is unaffected because it copies all of temp, ghosts included, into u). The
+    // overlap also reads those layers.
+    if (md_u->NumBlocks() > 0) {
+      for (auto &v : md_u->GetBlockData(0)->GetVariableVector())
+        PARTHENON_REQUIRE(!v->IsSet(Metadata::CommunicateOne),
+                          "BlockGS needs all ghost layers of the solution fields to be "
+                          "exchanged, which CommunicateOne prevents.");
+    }
+    auto guard = TimingAccumulatorGuard(
+        solver_timings.GetOrAddAndRegister(GetTimeLabel("BlockGS", partition), tl));
+    // A block reads its ghosts, so a zero input has to be zero there too
+    auto task = depends_on;
+    if (input_is_zero) {
+      task = tl.AddTask(task, TF(couplings::SetToZeroWithGhosts<FieldTL>), md_u);
+    } else {
+      task = AddBoundaryExchangeTasks<BoundaryType::gmg_same>(task, tl, md_u,
+                                                              pmesh->multilevel, BCFunc);
+    }
+
+    if (!HasCouplings(md, pmesh)) {
+      // Half sweeps through Ax, without overlap. The physical boundaries depend on u.
+      auto &md_diag = pmesh->mesh_data.Add(container_diag, partition, sol_fields);
+      auto &md_ax = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
+      for (int step = 0; step < 2 * sweeps; ++step) {
+        if (step > 0) task = tl.AddTask(task, TF(BCFunc), md_u, false);
+        task = eqs_.Ax(tl, task, md, md_u, md_ax);
+        task = tl.AddTask(task, TF(couplings::ColourJacobiFromAx<FieldTL>), md_rhs, md_ax,
+                          md_diag, md_u, step % 2);
+      }
+      return task;
+    }
+
+    auto [md_inv_diag, md_off] = GetCouplingData(partition, pmesh);
+    const int overlap = params_.block_overlap;
+    // The rhs of a level is fixed during a V-cycle, so the post-smoother reuses the
+    // exchange. It is done before that of u rather than concurrently with it.
+    if (overlap > 0 && pre_smooth) task = AddSameLevelExchange(tl, task, md_rhs, pmesh);
+    return tl.AddTask(task, TF(couplings::BlockRBGS<FieldTL>), md_inv_diag, md_off,
+                      md_rhs, md_u, sweeps, overlap);
+  }
+
   std::string GetTimeLabel(const std::string &name, int level) {
     return "MG: " + name + " [level = " + std::to_string(level) + "]";
   }
@@ -387,6 +579,9 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
     auto &md_base = pmesh->mesh_data.Add(
         container_base, partition, pmesh->mesh_data.GetCreationFields(container_base));
+    if (HasCouplings(md_base, pmesh))
+      return AddCouplingJacobiIteration(tl, depends_on, omega, partition, pmesh,
+                                        input_is_zero);
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
     auto &md_diag = pmesh->mesh_data.Add(container_diag, partition, sol_fields);
     auto &md_ax = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
@@ -430,6 +625,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
     const int ndim = pmesh->ndim;
     const bool in_is_zero = (level == max_level) && initial_guess_is_zero && pre_smooth;
+    if ((pre_smooth ? params_.presmoother : params_.postsmoother) == "BlockGS")
+      return AddBlockGS(tl, depends_on, partition, pre_smooth, pmesh, in_is_zero);
     if (stages == 0) {
       return depends_on;
     } else if (stages == 1) {
@@ -481,6 +678,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
     timer->StartCollectingTasks();
     task_out = tl.AddTask(task_out, TF(&equations_t::SetDiagonal), &eqs_, md, md_diag);
     timer->StopCollectingTasks();
+    if (HasCouplings(md, pmesh))
+      task_out = AddCouplingSetup(tl, task_out, partition, pmesh);
 
     // If we are finer than the coarsest level:
     if (level > min_level) {

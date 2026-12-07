@@ -243,6 +243,74 @@ class TestCase(utils.test_case.TestCaseAbs):
                 "min_final_error": 0.0,
             },
         ]
+        # Smoothers on the rows of A found by probing Ax. The flux corrected leaf grid
+        # can not be probed, so BlockGS sweeps through Ax there.
+        bgs = [
+            "poisson/solver_params/presmoother=BlockGS",
+            "poisson/solver_params/postsmoother=BlockGS",
+        ]
+        ol1 = ["poisson/solver_params/block_overlap=1"]
+
+        def bbc(n):
+            return [f"parthenon/mesh/base_block_coarsenings={n}"]
+
+        fc = ["poisson/flux_correct=true"]
+        bicg = ["poisson/solver=BiCGSTAB"]
+        for name, args, max_iterations, max_final_error in [
+            (
+                "GMG, coupling SRJ2, AMR, base block coarsening",
+                bbc(1) + ["poisson/solver_params/use_couplings=true"],
+                25,
+                1.0e-12,
+            ),
+            ("GMG, BlockGS, AMR, base block coarsening", bbc(1) + bgs, 20, 1.0e-12),
+            (
+                "GMG, BlockGS overlap 1, AMR, no base block coarsening",
+                bgs + ol1,
+                10,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS overlap 1, AMR, base block coarsening",
+                bbc(1) + bgs + ol1,
+                17,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS overlap 1, AMR, 2 base block coarsenings, coalesced comms",
+                bbc(2) + bgs + ol1 + ["parthenon/mesh/do_coalesced_comms=true"],
+                18,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS, Flux Correction, AMR, base block coarsening",
+                bbc(1) + fc + bgs,
+                22,
+                1.0e-12,
+            ),
+            (
+                "MG-BiCGSTAB, BlockGS, Flux Correction, AMR, base block coarsening",
+                bbc(1) + fc + bicg + bgs,
+                11,
+                1.0e-10,
+            ),
+            (
+                "MG-BiCGSTAB, BlockGS overlap 1, Flux Correction, AMR, base block coarsening",
+                bbc(1) + fc + bicg + bgs + ol1,
+                11,
+                1.0e-10,
+            ),
+        ]:
+            self.cases.append(
+                {
+                    "name": name,
+                    "input": "parthinput.poisson",
+                    "args": args,
+                    "max_iterations": max_iterations,
+                    "max_final_error": max_final_error,
+                    "min_final_error": 0.0,
+                }
+            )
         for element in ("face", "edge", "node"):
             self.cases += _element_cases(element)
 
