@@ -487,14 +487,15 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
   TaskID AddCouplingJacobiIteration(TaskList &tl, TaskID depends_on, Real omega,
                                     std::shared_ptr<BlockListPartition> partition,
-                                    Mesh *pmesh, bool input_is_zero) {
+                                    Mesh *pmesh, bool input_is_zero,
+                                    bool ghosts_current) {
     using namespace utils;
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
     auto &md_temp = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
     auto &md_u = pmesh->mesh_data.Add(container_u, partition, sol_fields);
     auto [md_inv_diag, md_off] = GetCouplingData(partition, pmesh);
     auto comm = depends_on;
-    if (!input_is_zero) {
+    if (!input_is_zero && !ghosts_current) {
       auto time_comm =
           solver_timings.GetOrAddAndRegister(GetTimeLabel("Boundary", partition), tl);
       time_comm->StartCollectingTasks();
@@ -511,7 +512,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
   TaskID AddBlockGS(TaskList &tl, TaskID depends_on,
                     std::shared_ptr<BlockListPartition> partition, bool pre_smooth,
-                    Mesh *pmesh, bool input_is_zero) {
+                    Mesh *pmesh, bool input_is_zero, bool ghosts_current) {
     using namespace utils;
     auto &md = pmesh->mesh_data.Add(container_base, partition,
                                     pmesh->mesh_data.GetCreationFields(container_base));
@@ -536,7 +537,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto task = depends_on;
     if (input_is_zero) {
       task = tl.AddTask(task, TF(couplings::SetToZeroWithGhosts<FieldTL>), md_u);
-    } else {
+    } else if (!ghosts_current) {
       task = AddBoundaryExchangeTasks<BoundaryType::gmg_same>(task, tl, md_u,
                                                               pmesh->multilevel, BCFunc);
     }
@@ -557,7 +558,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto [md_inv_diag, md_off] = GetCouplingData(partition, pmesh);
     const int overlap = params_.block_overlap;
     // The rhs of a level is fixed during a V-cycle, so the post-smoother reuses the
-    // exchange. It is done before that of u rather than concurrently with it.
+    // exchange. It is done after that of u rather than concurrently with it.
     if (overlap > 0 && pre_smooth) task = AddSameLevelExchange(tl, task, md_rhs, pmesh);
     return tl.AddTask(task, TF(couplings::BlockRBGS<FieldTL>), md_inv_diag, md_off,
                       md_rhs, md_u, sweeps, overlap);
@@ -574,14 +575,14 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
   TaskID AddJacobiIteration(TaskList &tl, TaskID depends_on, Real omega,
                             std::shared_ptr<BlockListPartition> partition, Mesh *pmesh,
-                            bool input_is_zero) {
+                            bool input_is_zero, bool ghosts_current = false) {
     using namespace utils;
 
     auto &md_base = pmesh->mesh_data.Add(
         container_base, partition, pmesh->mesh_data.GetCreationFields(container_base));
     if (HasCouplings(md_base, pmesh))
       return AddCouplingJacobiIteration(tl, depends_on, omega, partition, pmesh,
-                                        input_is_zero);
+                                        input_is_zero, ghosts_current);
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
     auto &md_diag = pmesh->mesh_data.Add(container_diag, partition, sol_fields);
     auto &md_ax = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
@@ -590,12 +591,15 @@ class MGSolver : public SolverBase, MGSolverCounter {
     if (input_is_zero) {
       mat_mult = tl.AddTask(depends_on, TF(SetToZero<FieldTL, true>), md_ax);
     } else {
-      auto time_comm =
-          solver_timings.GetOrAddAndRegister(GetTimeLabel("Boundary", partition), tl);
-      time_comm->StartCollectingTasks();
-      auto comm = AddBoundaryExchangeTasks<BoundaryType::gmg_same>(
-          depends_on, tl, md_u, pmesh->multilevel, BCFunc);
-      time_comm->StopCollectingTasks();
+      auto comm = depends_on;
+      if (!ghosts_current) {
+        auto time_comm =
+            solver_timings.GetOrAddAndRegister(GetTimeLabel("Boundary", partition), tl);
+        time_comm->StartCollectingTasks();
+        comm = AddBoundaryExchangeTasks<BoundaryType::gmg_same>(depends_on, tl, md_u,
+                                                                pmesh->multilevel, BCFunc);
+        time_comm->StopCollectingTasks();
+      }
 
       auto time_ax =
           solver_timings.GetOrAddAndRegister(GetTimeLabel("Jacobi Ax", partition), tl);
@@ -625,25 +629,30 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
     const int ndim = pmesh->ndim;
     const bool in_is_zero = (level == max_level) && initial_guess_is_zero && pre_smooth;
+    // With FAS, the ghosts of u on a coarser level are exchanged to form the rhs just
+    // before the pre-smoother, so its first step need not exchange them again
+    const bool ghosts_current = pre_smooth && level < max_level && params_.do_FAS;
     if ((pre_smooth ? params_.presmoother : params_.postsmoother) == "BlockGS")
-      return AddBlockGS(tl, depends_on, partition, pre_smooth, pmesh, in_is_zero);
+      return AddBlockGS(tl, depends_on, partition, pre_smooth, pmesh, in_is_zero,
+                        ghosts_current);
     if (stages == 0) {
       return depends_on;
     } else if (stages == 1) {
-      return AddJacobiIteration(tl, depends_on, 0.666, partition, pmesh, in_is_zero);
+      return AddJacobiIteration(tl, depends_on, 0.666, partition, pmesh, in_is_zero,
+                                ghosts_current);
     } else if (stages == 2) {
       // Damping factors from Yang & Mittal (2017)
       const std::array<std::array<Real, 2>, 3> omega{
           {{0.8723, 0.5395}, {1.3895, 0.5617}, {1.7319, 0.5695}}};
       auto jacobi1 = AddJacobiIteration(tl, depends_on, omega[ndim - 1][0], partition,
-                                        pmesh, in_is_zero);
+                                        pmesh, in_is_zero, ghosts_current);
       return AddJacobiIteration(tl, jacobi1, omega[ndim - 1][1], partition, pmesh, false);
     } else if (stages == 3) {
       // Damping factors from Yang & Mittal (2017)
       const std::array<std::array<Real, 3>, 3> omega{
           {{0.9372, 0.6667, 0.5173}, {1.6653, 0.8000, 0.5264}, {2.2473, 0.8571, 0.5296}}};
       auto jacobi1 = AddJacobiIteration(tl, depends_on, omega[ndim - 1][0], partition,
-                                        pmesh, in_is_zero);
+                                        pmesh, in_is_zero, ghosts_current);
       auto jacobi2 =
           AddJacobiIteration(tl, jacobi1, omega[ndim - 1][1], partition, pmesh, false);
       return AddJacobiIteration(tl, jacobi2, omega[ndim - 1][2], partition, pmesh, false);
