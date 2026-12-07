@@ -67,7 +67,9 @@ class PoissonEquation {
           tl.AddTask(flux_res, parthenon::LoadAndSendFluxCorrections, md_in);
       auto recv_flxcor =
           tl.AddTask(start_flxcor, parthenon::ReceiveFluxCorrections, md_in);
-      flux_res = tl.AddTask(recv_flxcor, parthenon::SetFluxCorrections, md_in);
+      // Waiting for the send keeps a following Ax from overwriting the fluxes it sends
+      flux_res =
+          tl.AddTask(recv_flxcor | send_flxcor, parthenon::SetFluxCorrections, md_in);
     }
     return tl.AddTask(flux_res, FluxMultiplyMatrix, md_in, md_out);
   }
