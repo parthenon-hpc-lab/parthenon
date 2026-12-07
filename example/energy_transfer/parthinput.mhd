@@ -1,0 +1,79 @@
+# ========================================================================================
+#  Parthenon performance portable AMR framework
+#  Copyright(C) 2026 The Parthenon collaboration
+#  Licensed under the 3-clause BSD License, see LICENSE file for details
+# ========================================================================================
+
+<parthenon/job>
+problem_id = energy_transfer
+
+<parthenon/mesh>
+refinement = none
+nghost = 2
+num_packs = 1
+
+nx1 = 512
+x1min = 0.0
+x1max = 1.0
+ix1_bc = periodic
+ox1_bc = periodic
+
+nx2 = 512
+x2min = 0.0
+x2max = 1.0
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3 = 512
+x3min = 0.0
+x3max = 1.0
+ix3_bc = periodic
+ox3_bc = periodic
+
+<parthenon/meshblock>
+nx1 = 256
+nx2 = 256
+nx3 = 256
+
+<energy_transfer>
+input_file = /scratch/B/pgrete/hpc-workspace/data_ref/mhd/parthenon.opmd.00020.bp
+input_variable_prefix = /data/20/meshes/cons_lvl0
+input_quantity_type = conserved
+input_rho_field = density
+input_momentum_x_field = momentum_density_1
+input_momentum_y_field = momentum_density_2
+input_momentum_z_field = momentum_density_3
+input_magnetic_x_field = magnetic_field_1
+input_magnetic_y_field = magnetic_field_2
+input_magnetic_z_field = magnetic_field_3
+input_total_energy_field = total_energy_density
+gamma = 1.6666666667
+
+# For half resolution, set input_stride=2, all mesh sizes to 256 and meshblock
+# sizes to 128. See plan.md for the command and retained cell-center coordinates.
+input_stride = 1
+
+# Use octave-wide transfer shells. Spectrum bins have integer mode spacing.
+binning = log
+log_shells_per_octave = 1
+compute_spec_U = true
+compute_spec_rho = true
+compute_spec_W = true
+compute_spec_B = true
+
+# Compute kinetic/magnetic and Elsässer transfers with variable density.
+mhd_mode = compressible
+mhd_project_magnetic = false  # Use the same magnetic field as the legacy deck.
+mhd_include_mean = true
+mhd_include_overflow = true
+mhd_legacy_split = true
+mhd_pressure_donors = true
+mhd_inverse_density = true
+mhd_forcing = false  # Acceleration is absent from the source snapshot.
+# Sample the mean and first nonzero mediator band for two donor bands.
+mhd_mediators = 0,1
+mhd_mediator_donors = 2,3
+compute_UU = false
+
+output_file = mhd
+output_number = 20

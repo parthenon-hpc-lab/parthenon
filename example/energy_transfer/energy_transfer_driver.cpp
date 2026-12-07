@@ -80,7 +80,7 @@ void ProblemGenerator(MeshBlock *pmb, ParameterInput *pin) {}
 
 template <typename Scalar>
 static std::vector<Scalar> BuildShellEdges(const std::string &binning, int num_shells,
-                                           int cells) {
+                                           int cells, int log_shells_per_octave) {
   std::vector<Scalar> edges;
   if (binning == "lin") {
     edges.push_back(0.5);
@@ -89,9 +89,10 @@ static std::vector<Scalar> BuildShellEdges(const std::string &binning, int num_s
     edges.push_back(Scalar(cells) / 2.0 * std::sqrt(3.0));
   } else if (binning == "log") {
     edges.push_back(0.0);
-    const Scalar exponent = std::log(Scalar(cells) / 8.0) / std::log(2.0) * 4.0 + 1.0;
+    const Scalar exponent =
+        std::log(Scalar(cells) / 8.0) / std::log(2.0) * log_shells_per_octave + 1.0;
     for (int i = 0; i <= static_cast<int>(exponent) + 1; ++i) {
-      edges.push_back(4.0 * std::pow(2.0, (Scalar(i) - 1.0) / 4.0));
+      edges.push_back(4.0 * std::pow(2.0, (Scalar(i) - 1.0) / log_shells_per_octave));
     }
   } else if (binning == "test") {
     edges = {0.5, 1.5, 2.5, 16.0, 26.5, 28.5, 32.0};
@@ -99,6 +100,40 @@ static std::vector<Scalar> BuildShellEdges(const std::string &binning, int num_s
     PARTHENON_FAIL("Unknown binning type: " + binning);
   }
   return edges;
+}
+
+template <typename InputReal>
+static void
+CopyInputField(std::vector<InputReal> &buffer, parthenon::ParArray1D<Real> dest,
+               std::size_t offset, std::size_t dest_size, std::size_t stride,
+               const adios2::Dims &count, std::size_t local_nx, std::size_t local_ny) {
+  auto host_view = Kokkos::View<InputReal *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+      buffer.data(), buffer.size());
+  if constexpr (std::is_same_v<InputReal, Real>) {
+    if (stride == 1) {
+      auto dest_sub =
+          Kokkos::subview(dest, Kokkos::make_pair(offset, offset + dest_size));
+      Kokkos::deep_copy(dest_sub, host_view);
+      return;
+    }
+  }
+  parthenon::ParArray1D<InputReal> staged("Input field staging", buffer.size());
+  Kokkos::deep_copy(staged, host_view);
+  const auto input_nx = count[2];
+  const auto input_ny = count[1];
+  parthenon::par_for(
+      "SampleInputField", std::size_t(0), dest_size - 1,
+      KOKKOS_LAMBDA(const std::size_t idx) {
+        std::size_t source = idx;
+        if (stride > 1) {
+          const auto i = idx % local_nx;
+          const auto j = (idx / local_nx) % local_ny;
+          const auto k = idx / (local_nx * local_ny);
+          source = stride * ((k * input_ny + j) * input_nx + i);
+        }
+        dest(offset + idx) = static_cast<Real>(staged(source));
+      });
+  Kokkos::fence();
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -349,6 +384,13 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
   // Input data config
   const bool read_from_file = pinput->DoesParameterExist("energy_transfer", "input_file");
+  const auto input_file =
+      read_from_file ? pinput->GetString("energy_transfer", "input_file") : std::string();
+  const auto stride = pinput->GetOrAddInteger("energy_transfer", "input_stride", 1);
+  PARTHENON_REQUIRE_THROWS(stride > 0, "energy_transfer/input_stride must be positive");
+  PARTHENON_REQUIRE_THROWS(stride == 1 || read_from_file,
+                           "energy_transfer/input_stride requires input_file");
+  const auto input_stride = static_cast<std::size_t>(stride);
   const auto input_quantity_type =
       read_from_file
           ? pinput->GetOrAddString("energy_transfer", "input_quantity_type", "primitive")
@@ -399,7 +441,14 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   // Build shell edges
   PARTHENON_REQUIRE_THROWS(num_shells > 0,
                            "energy_transfer/num_shells must be positive");
-  const auto shell_edges = BuildShellEdges<Real>(binning, num_shells, Nx);
+  const int log_shells_per_octave =
+      binning == "log"
+          ? pinput->GetOrAddInteger("energy_transfer", "log_shells_per_octave", 4)
+          : 4;
+  PARTHENON_REQUIRE_THROWS(log_shells_per_octave > 0,
+                           "energy_transfer/log_shells_per_octave must be positive");
+  const auto shell_edges =
+      BuildShellEdges<Real>(binning, num_shells, Nx, log_shells_per_octave);
   const int n_shells = static_cast<int>(shell_edges.size()) - 1;
   for (int s = 0; s < n_shells; ++s) {
     PARTHENON_REQUIRE_THROWS(shell_edges[s] < shell_edges[s + 1],
@@ -449,56 +498,43 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   double input_time = std::numeric_limits<double>::quiet_NaN();
 
   // --- Load fields: either from ADIOS2/bp5 file or from existing meshblock data ---
+  const adios2::Dims mesh_shape = {static_cast<std::size_t>(Nz),
+                                   static_cast<std::size_t>(Ny),
+                                   static_cast<std::size_t>(Nx)};
+  const adios2::Dims source_shape = {mesh_shape[0] * input_stride,
+                                     mesh_shape[1] * input_stride,
+                                     mesh_shape[2] * input_stride};
   if (read_from_file) {
-    const auto input_file = pinput->GetString("energy_transfer", "input_file");
     PARTHENON_REQUIRE_THROWS(
         input_file.size() >= 3 && input_file.substr(input_file.size() - 3) == ".bp",
         "input_file must be an ADIOS2/bp5 file (ending in .bp), got: " + input_file);
 
-    // Read directly from ADIOS2/bp5 file into flat arrays
+    // BP5 reads rectangular selections. Bound the selection by the first and
+    // last retained cells in this rank's box, in z, y, x order.
     const auto &local_box = UniformGridHelper->local_mesh_box;
-    const adios2::Dims start = {static_cast<std::size_t>(local_box.low[2]),
-                                static_cast<std::size_t>(local_box.low[1]),
-                                static_cast<std::size_t>(local_box.low[0])};
-    const adios2::Dims count = {static_cast<std::size_t>(local_box.size[2]),
-                                static_cast<std::size_t>(local_box.size[1]),
-                                static_cast<std::size_t>(local_box.size[0])};
+    adios2::Dims start(3), count(3);
+    for (int d = 0; d < 3; ++d) {
+      start[d] = input_stride * local_box.low[2 - d];
+      count[d] = input_stride * (local_box.size[2 - d] - 1) + 1;
+    }
+    const auto source_points = count[0] * count[1] * count[2];
+    const auto local_nx = static_cast<std::size_t>(local_box.size[0]);
+    const auto local_ny = static_cast<std::size_t>(local_box.size[1]);
 
     adios2::ADIOS adios(MPI_COMM_WORLD);
     adios2::IO io = adios.DeclareIO("InputReader");
     adios2::Engine reader = io.Open(input_file, adios2::Mode::Read);
     reader.BeginStep();
 
-    enum class InputRealType { Float, Double };
-
-    auto get_input_type_and_shape = [&](const std::string &name,
-                                        adios2::Dims &shape) -> InputRealType {
-      auto var_double = io.InquireVariable<double>(name);
-      if (var_double) {
-        shape = var_double.Shape();
-        return InputRealType::Double;
-      }
-      auto var_float = io.InquireVariable<float>(name);
-      if (var_float) {
-        shape = var_float.Shape();
-        return InputRealType::Float;
-      }
-      PARTHENON_FAIL("Variable '" + name + "' not found as float or double in " +
-                     input_file);
-      return InputRealType::Double;
-    };
-
     const auto input_variable_prefix =
         pinput->GetOrAddString("energy_transfer", "input_variable_prefix", "");
-    if (compute_mhd || low_pass_resolution > 0) {
-      auto time = io.InquireAttribute<double>("energy_transfer_time");
-      const auto meshes = input_variable_prefix.find("/meshes");
-      if (!time && meshes != std::string::npos) {
-        time = io.InquireAttribute<double>(input_variable_prefix.substr(0, meshes) +
-                                           "/time");
-      }
-      if (time && !time.Data().empty()) input_time = time.Data()[0];
+    auto time = io.InquireAttribute<double>("energy_transfer_time");
+    const auto meshes = input_variable_prefix.find("/meshes");
+    if (!time && meshes != std::string::npos) {
+      time =
+          io.InquireAttribute<double>(input_variable_prefix.substr(0, meshes) + "/time");
     }
+    if (time && !time.Data().empty()) input_time = time.Data()[0];
     auto join_input_name = [&](const std::string &mesh,
                                const std::string &field) -> std::string {
       std::string name = input_variable_prefix;
@@ -526,73 +562,33 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       PARTHENON_REQUIRE_THROWS(shape.size() == 3, "ADIOS2 variable '" + name +
                                                       "' must be three-dimensional");
       PARTHENON_REQUIRE_THROWS(
-          static_cast<int>(shape[0]) == Nz && static_cast<int>(shape[1]) == Ny &&
-              static_cast<int>(shape[2]) == Nx,
+          shape == source_shape,
           "ADIOS2 variable '" + name + "' dimensions [" + std::to_string(shape[0]) +
               ", " + std::to_string(shape[1]) + ", " + std::to_string(shape[2]) +
-              "] do not match mesh dimensions [" + std::to_string(Nz) + ", " +
-              std::to_string(Ny) + ", " + std::to_string(Nx) + "]");
+              "] do not match mesh dimensions times input_stride [" +
+              std::to_string(source_shape[0]) + ", " + std::to_string(source_shape[1]) +
+              ", " + std::to_string(source_shape[2]) + "]");
     };
 
-    auto read_field = [&](const std::string &name, parthenon::ParArray1D<Real> &dest,
+    auto read_field = [&](const std::string &name, parthenon::ParArray1D<Real> dest,
                           const std::size_t offset) {
-      adios2::Dims shape;
-      const auto type = get_input_type_and_shape(name, shape);
-      validate_shape(name, shape);
-      auto dest_sub =
-          Kokkos::subview(dest, Kokkos::make_pair(offset, offset + fft_size_inbox));
-      auto dest_view = dest;
-      const auto dest_offset = offset;
-      if (type == InputRealType::Double) {
-        auto var = io.InquireVariable<double>(name);
-        PARTHENON_REQUIRE_THROWS(var,
-                                 "Variable '" + name + "' not found in " + input_file);
-        std::vector<double> buffer(fft_size_inbox);
+      auto read = [&](auto var, auto zero) {
+        using InputReal = decltype(zero);
+        validate_shape(name, var.Shape());
+        std::vector<InputReal> buffer(source_points);
         var.SetSelection({start, count});
-        reader.Get(var, buffer.data(), adios2::Mode::Deferred);
-        reader.PerformGets();
-#if SINGLE_PRECISION_ENABLED
-        parthenon::ParArray1D<double> input_double("input_double", fft_size_inbox);
-        auto host_view =
-            Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
-                buffer.data(), fft_size_inbox);
-        Kokkos::deep_copy(input_double, host_view);
-        parthenon::par_for(
-            "ConvertInputDoubleToReal", std::size_t(0), fft_size_inbox - 1,
-            KOKKOS_LAMBDA(const std::size_t idx) {
-              dest_view(dest_offset + idx) = static_cast<Real>(input_double(idx));
-            });
-        Kokkos::fence();
-#else
-        auto host_view = Kokkos::View<Real *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
-            buffer.data(), fft_size_inbox);
-        Kokkos::deep_copy(dest_sub, host_view);
-#endif
+        reader.Get(var, buffer.data(), adios2::Mode::Sync);
+        CopyInputField(buffer, dest, offset, fft_size_inbox, input_stride, count,
+                       local_nx, local_ny);
+      };
+
+      if (auto var = io.InquireVariable<double>(name)) {
+        read(var, double{});
+      } else if (auto var = io.InquireVariable<float>(name)) {
+        read(var, float{});
       } else {
-        auto var = io.InquireVariable<float>(name);
-        PARTHENON_REQUIRE_THROWS(var,
-                                 "Variable '" + name + "' not found in " + input_file);
-        std::vector<float> buffer(fft_size_inbox);
-        var.SetSelection({start, count});
-        reader.Get(var, buffer.data(), adios2::Mode::Deferred);
-        reader.PerformGets();
-#if SINGLE_PRECISION_ENABLED
-        auto host_view = Kokkos::View<Real *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
-            buffer.data(), fft_size_inbox);
-        Kokkos::deep_copy(dest_sub, host_view);
-#else
-        parthenon::ParArray1D<float> input_float("input_float", fft_size_inbox);
-        auto host_view =
-            Kokkos::View<float *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
-                buffer.data(), fft_size_inbox);
-        Kokkos::deep_copy(input_float, host_view);
-        parthenon::par_for(
-            "ConvertInputFloatToReal", std::size_t(0), fft_size_inbox - 1,
-            KOKKOS_LAMBDA(const std::size_t idx) {
-              dest_view(dest_offset + idx) = static_cast<Real>(input_float(idx));
-            });
-        Kokkos::fence();
-#endif
+        PARTHENON_FAIL("Variable '" + name + "' not found as float or double in " +
+                       input_file);
       }
     };
 
@@ -772,7 +768,8 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   if (compute_mhd) {
     // Keep MHD shell membership independent of Real precision. In particular,
     // an exactly on-edge lattice mode belongs to the lower shell.
-    const auto mhd_edges = BuildShellEdges<double>(binning, num_shells, Nx);
+    const auto mhd_edges =
+        BuildShellEdges<double>(binning, num_shells, Nx, log_shells_per_octave);
     mhd = energy_transfer::AnalyzeMhd(*pinput, *FFTMgr, rho_flat, vel_flat, mag_flat,
                                       pres_flat, acc_flat, mhd_edges, Lx, gamma);
     if (std::isfinite(input_time)) mhd.statistics["input_time"] = input_time;
@@ -1480,6 +1477,14 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     it.setAttribute("shell_edges", shell_edges);
     it.setAttribute("n_shells", n_shells);
     it.setAttribute("binning", binning);
+    if (binning == "log") it.setAttribute("log_shells_per_octave", log_shells_per_octave);
+    if (read_from_file) {
+      it.setAttribute("input_file", input_file);
+      it.setAttribute("input_stride", stride);
+      it.setAttribute("input_shape", source_shape);
+      it.setAttribute("analysis_shape", mesh_shape);
+      if (std::isfinite(input_time)) it.setAttribute("input_time", input_time);
+    }
     mhd.Write(it);
 
     auto write_matrix = [&](const std::string &name,

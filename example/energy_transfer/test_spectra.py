@@ -18,7 +18,7 @@ SPECTRA = {
 }
 
 
-def check_spectra(path, fields, enabled, tolerance):
+def check_spectra(path, fields, enabled, tolerance, stride):
     rho, velocity, magnetic = fields
     n = rho.shape[0]
     wave = np.fft.fftfreq(n) * n
@@ -50,6 +50,9 @@ def check_spectra(path, fields, enabled, tolerance):
 
     series = opmd.Series(str(path), opmd.Access.read_only)
     iteration = series.iterations[0]
+    assert iteration.get_attribute("input_stride") == stride
+    assert iteration.get_attribute("input_shape") == [n * stride] * 3
+    assert iteration.get_attribute("analysis_shape") == [n] * 3
     assert set(iteration.meshes) == set(expected)
     actual = {}
     for name in expected:
@@ -86,14 +89,24 @@ def main():
         root = Path(directory)
         n = 16
         rho, velocity, magnetic, pressure, _ = manufactured(n)
+        # A distinct even/odd density contrast on each axis makes the DC power
+        # sensitive to the sampling origin.
+        z, y, x = np.indices(rho.shape)
+        rho += 0.05 * ((-1.0) ** x + 0.5 * (-1.0) ** y + 0.25 * (-1.0) ** z)
         source = root / "primitive.bp"
         write_input(source, rho, velocity, magnetic, pressure)
-        for label, enabled in (("all", set(SPECTRA)), ("magnetic_only", {"B"})):
+        for label, enabled, stride in (
+            ("all", set(SPECTRA), 1),
+            ("magnetic_only", {"B"}, 1),
+            ("first_cell_per_subblock", set(SPECTRA), 2),
+        ):
             case = root / label
+            resolution = n // stride
             settings = deck(
-                n,
-                (n, n // 2, n // 2),
+                resolution,
+                (resolution, resolution // 2, resolution // 2),
                 input_file=source,
+                input_stride=stride,
                 mhd_mode="none",
                 binning="log",
                 **{
@@ -102,8 +115,17 @@ def main():
                 },
             )
             run(args.executable, case, args.ranks, settings)
+            sample = (slice(None, None, stride),) * 3
             check_spectra(
-                case / "transfer.%05T.bp", (rho, velocity, magnetic), enabled, tolerance
+                case / "transfer.%05T.bp",
+                (
+                    rho[sample],
+                    velocity[(slice(None), *sample)],
+                    magnetic[(slice(None), *sample)],
+                ),
+                enabled,
+                tolerance,
+                stride,
             )
             print(
                 f"PASS {label}: spectra and shared bins ({args.ranks} rank(s))",

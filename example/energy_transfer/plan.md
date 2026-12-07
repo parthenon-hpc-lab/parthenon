@@ -566,6 +566,8 @@ legacy terms. `mhd_mode = none` retains the legacy defaults.
 | `mhd_pressure_donors`, `mhd_legacy_split`, `mhd_forcing` | Enable the magnetic-pressure donor-polarity split, the product-rule comparison, or loading acceleration. Only the product-rule comparison is on by default. |
 | `mhd_inverse_density` | Export the contribution of `1/sqrt(rho) - 1/sqrt(mean(rho))` in tension and pressure, keeping the other donor and receiver fields fixed. Off by default. |
 | `low_pass_resolution`, `low_pass_cutoff`, `low_pass_output`, `low_pass_only` | Write rank-local coarse primitive data to a new BP5 input. The output resolution must divide the source grid size. The cutoff defaults to half of the coarse resolution and is exclusive. Use `low_pass_only = true` to finish after restriction. |
+| `input_stride` | Sample BP5 cells starting at index zero on each axis. The source shape must equal the analysis mesh shape times the stride. The default of one reads every cell. |
+| `log_shells_per_octave` | Number of bins per octave with `binning = log`. The default is four. |
 
 MHD shell edges are defined in double precision for consistent mode membership
 across CPU and GPU precision. The new openPMD records have an `mhd_` prefix.
@@ -576,6 +578,39 @@ internal-energy work. `mhd_RR` is root-density redistribution.
 `mhd_z_plus_classical` and `mhd_z_minus_classical` are the advective-only
 incompressible cascades, alongside the matched discrete skew transfers.
 The [verification overview](verification/README.md) provides the exact workflow.
+
+### Reference snapshot input decks
+
+The legacy deck computes transfers, spectra, and direct fluxes. The MHD deck
+computes variable-density MHD and Elsässer transfers, including selected
+mediator and donor bands. [parthinput.legacy](parthinput.legacy) ·
+[parthinput.mhd](parthinput.mhd)
+
+Both decks analyze the original magnetic field, use one transfer shell per
+octave, and write iteration 20. The legacy shell calculation excludes the
+mean mode. The MHD deck exports the mean as a separate band.
+
+Run each deck from a separate output directory with a CUDA build. For the
+native grid, run `mpiexec -n 2 "$gpu" -i "$input"` with absolute paths for
+the executable and deck. For the half grid, run the same deck with the
+following overrides.
+
+```bash
+half=(energy_transfer/input_stride=2)
+for axis in 1 2 3; do
+  half+=("parthenon/mesh/nx$axis=256" "parthenon/meshblock/nx$axis=128"
+         "parthenon/mesh/x${axis}min=-0.0009765625"
+         "parthenon/mesh/x${axis}max=0.9990234375")
+done
+mpiexec -n 2 "$gpu" -i "$input" "${half[@]}"
+```
+
+The half grid uses source indices `0, 2, …, 510` on all three axes. The
+reader gathers the conserved values before primitive reconstruction,
+without averaging or a spectral cutoff. The shifted bounds align the
+coarse cell centers with those of the retained fine cells while keeping
+the box length at one. Both BP5 exports record the source and analysis
+shapes, stride, and available source time.
 
 ### 6. Document each verification and maintain an overview
 
