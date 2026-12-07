@@ -177,6 +177,7 @@ class Mesh {
 
   int GetGMGMaxLevel() const { return current_level; }
   int GetGMGMinLevel() const { return gmg_min_level_; }
+  int GetBaseBlockCoarsenings() const { return base_block_coarsenings; }
   GridIdentifier GetGMGGrid(int gmg_level) {
     if (gmg_grids_.count(gmg_level)) return gmg_grids_[gmg_level];
     return GridIdentifier::none();

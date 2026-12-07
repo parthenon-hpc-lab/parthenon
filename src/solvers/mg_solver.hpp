@@ -277,6 +277,23 @@ class MGSolver : public SolverBase, MGSolverCounter {
     return std::make_pair(min_level, max_level);
   }
 
+  // FAS is only needed on grids that hold leaf blocks of the mesh, whose rhs is set on
+  // entry and which give the boundary values of the finer blocks on a composite grid.
+  // Coarser grids hold only internal nodes and coarsened blocks, all of whose rhs comes
+  // from restriction, so they use the cheaper correction scheme. The schemes exchange the
+  // same restricted residual and prolongated error, so they can be mixed across levels.
+  bool UseFAS(int level, Mesh *pmesh) const {
+    if (!params_.do_FAS) return false;
+    const auto grid = pmesh->GetGMGGrid(level);
+    if (grid.type() != GridType::two_level_composite) return true;
+    int coarsest_leaf = std::numeric_limits<int>::max();
+    for (const auto &loc : pmesh->GetLocList())
+      coarsest_leaf = std::min(coarsest_leaf, loc.level());
+    // The logical level of a grid is clamped at the root, below which the grids are
+    // coarsened blocks rather than leaves
+    return level + pmesh->GetBaseBlockCoarsenings() >= coarsest_leaf;
+  }
+
   TaskID AddLinearOperatorTasks(TaskList &tl, TaskID dependence,
                                 int default_partition_idx, Mesh *pmesh) {
     using namespace utils;
@@ -628,10 +645,13 @@ class MGSolver : public SolverBase, MGSolverCounter {
     const int stages = pre_smooth ? pre_stages : post_stages;
 
     const int ndim = pmesh->ndim;
-    const bool in_is_zero = (level == max_level) && initial_guess_is_zero && pre_smooth;
+    // Without FAS, u on a coarser level is zeroed before the pre-smoother
+    const bool do_FAS = UseFAS(level, pmesh);
+    const bool in_is_zero =
+        pre_smooth && (level == max_level ? initial_guess_is_zero : !do_FAS);
     // With FAS, the ghosts of u on a coarser level are exchanged to form the rhs just
     // before the pre-smoother, so its first step need not exchange them again
-    const bool ghosts_current = pre_smooth && level < max_level && params_.do_FAS;
+    const bool ghosts_current = pre_smooth && level < max_level && do_FAS;
     if ((pre_smooth ? params_.presmoother : params_.postsmoother) == "BlockGS")
       return AddBlockGS(tl, depends_on, partition, pre_smooth, pmesh, in_is_zero,
                         ghosts_current);
@@ -710,7 +730,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     const int level = partition->grid.multigrid_level();
     const auto [min_level, max_level] = GetMinMaxLevel(pmesh);
 
-    bool do_FAS = params_.do_FAS;
+    const bool do_FAS = UseFAS(level, pmesh);
 
     auto &md = pmesh->mesh_data.Add(container_base, partition,
                                     pmesh->mesh_data.GetCreationFields(container_base));
