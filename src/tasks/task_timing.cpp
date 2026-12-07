@@ -29,8 +29,10 @@
 
 namespace parthenon {
 
-void TimingAccumulator::AddTiming(const timing_chunk_t &timing) {
+void TimingAccumulator::AddTiming(const timing_chunk_t &timing, Real gap) {
   total_time += GetDurationInSeconds(std::get<0>(timing), std::get<1>(timing));
+  gap_time += gap;
+  ncalls++;
   if (Task::enable_timing_chunks) timings.push_back(timing);
 }
 

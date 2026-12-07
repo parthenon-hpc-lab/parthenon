@@ -119,6 +119,13 @@ class Task {
 
   static inline bool enable_timing{false};
   static inline bool enable_timing_chunks{false};
+  // With timing enabled, every task is timed, and a collected task is also charged the
+  // time since the previous task ended, the overhead of scheduling it. The totals are
+  // over all tasks.
+  static inline TimingAccumulator::time_t last_end;
+  static inline double total_task_time{0.0};
+  static inline double total_gap_time{0.0};
+  static inline long total_calls{0};
 
   TaskStatus operator()();
   TaskID GetID() { return this; }
