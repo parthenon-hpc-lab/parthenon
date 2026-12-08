@@ -11,6 +11,8 @@
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
 
+// This file was made in part with generative AI.
+
 #ifndef EXAMPLE_POISSON_GMG_POISSON_DRIVER_HPP_
 #define EXAMPLE_POISSON_GMG_POISSON_DRIVER_HPP_
 
@@ -32,6 +34,8 @@ class PoissonDriver : public Driver {
   }
   // This next function essentially defines the driver.
   TaskCollection MakeTaskCollection(BlockList_t &blocks);
+  // Tasks for u on faces, edges or nodes
+  TaskCollection MakeElementTaskCollection();
 
   DriverStatus Execute() override;
 
@@ -39,7 +43,7 @@ class PoissonDriver : public Driver {
 
  private:
   // Necessary reductions for checking error from exact solution
-  AllReduce<Real> err;
+  AllReduce<Real> err, nelements;
 };
 
 void ProblemGenerator(Mesh *pm, parthenon::ParameterInput *pin, MeshData<Real> *md);

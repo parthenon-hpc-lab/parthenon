@@ -5,7 +5,7 @@
 ## Current develop
 
 ### Added (new features/APIs/variables/...)
-
+- [[PR 1507]](https://github.com/parthenon-hpc-lab/parthenon/pull/1507) Support face and edge fields in the linear solvers, add `RestrictionFullWeighting` and face, edge and node solves to the `poisson_gmg` example, and an all-direction `make_flux_pack_view(idx_range, pack)` indexed by topological element
 
 ### Changed (changing behavior/API/variables/...)
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
@@ -15,6 +15,7 @@
 
 ### Fixed (not changing behavior/API/variables/...)
 - [[PR 1488]](https://github.com/parthenon-hpc-lab/parthenon/pull/1488) Fix CPU compiler warnings
+- [[PR 1507]](https://github.com/parthenon-hpc-lab/parthenon/pull/1507) Set face, edge and node elements that lie on the boundary in `GenericBC` (the value for `FixedFace`, zero normal component for `Reflect`), and make the MG restriction send wait on a custom restrictor instead of the residual
 - [[PR 1502]](https://github.com/parthenon-hpc-lab/parthenon/pull/1502) Make Toth & Roe internal prolongation divergence free for non-cubic cells and curvilinear coordinates
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Support coalesced communication with multiple comm lanes (e.g. multigrid with `do_coalesced_comms=true`), fix coalesced communication for partitions that don't communicate with every neighboring rank and for partitions on different grids
 - [[PR 1445]](https://github.com/parthenon-hpc-lab/parthenon/pull/1445) Fix ownership for self-bordering blocks
