@@ -131,6 +131,50 @@ def _element_cases(element):
             dirichlet32,
         ),
     ]
+    # Block Gauss-Seidel with the couplings. The blocks sharing an element each update
+    # their copy, except where a finer block shares it.
+    bgs = [
+        "poisson/solver_params/presmoother=BlockGS",
+        "poisson/solver_params/postsmoother=BlockGS",
+    ]
+    ol1 = ["poisson/solver_params/block_overlap=1"]
+    bgs_its = {
+        "face": (23, 11, 23),
+        "edge": (14, 9, 18),
+        "node": (10, 8, 18),
+    }[element]
+    cases += [
+        case(
+            "MG, couplings, AMR, base block coarsening",
+            ["poisson/solver=MG", "poisson/solver_params/use_couplings=true"] + _AMR,
+            15,
+            _AMR_OWNED[element],
+        ),
+        case(
+            "MG, BlockGS, uniform 64^2",
+            ["poisson/solver=MG"] + bgs,
+            bgs_its[0],
+            per_cell * 64**2,
+        ),
+        case(
+            "MG, BlockGS, overlap 1, uniform 64^2",
+            ["poisson/solver=MG"] + bgs + ol1,
+            bgs_its[1],
+            per_cell * 64**2,
+        ),
+        case(
+            "MG, BlockGS, overlap 1, AMR, base block coarsening, Dirichlet",
+            ["poisson/solver=MG"] + _AMR + _DIRICHLET + bgs + ol1,
+            bgs_its[2],
+            _AMR_DIRICHLET_OWNED[element],
+        ),
+        case(
+            "MG-BiCGSTAB, BlockGS, overlap 1, uniform 32^3, Dirichlet",
+            ["poisson/solver=BiCGSTAB"] + _RES3D + _DIRICHLET3D + bgs + ol1,
+            9,
+            dirichlet32,
+        ),
+    ]
     if element == "face":
         # The iteration counts of the 64^2 and 128^2 cases should be the same
         cases += [

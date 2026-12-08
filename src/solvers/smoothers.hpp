@@ -103,10 +103,6 @@ inline Space MakeSpace(MeshData<Real> *md, const int nblocks, const IndexDomain 
                layout);
 }
 
-inline Space InteriorSpace(MeshData<Real> *md, const int nblocks, const int halo) {
-  return MakeSpace(md, nblocks, IndexDomain::interior, halo);
-}
-
 namespace impl {
 template <TopologicalElement te, class pack_t>
 void Jacobi(MeshData<Real> *md, const pack_t &prhs, const pack_t &pax,
@@ -178,56 +174,107 @@ struct ViewIndexer {
   Kokkos::Array<Delta, 3> d;
 };
 
-// The probing colour (i + 2 j + 3 k) mod (2 ndim + 1). The 2 ndim + 1 cells of a row of
-// A all have different colours, and the offset from a cell to the one neighbor of a
-// given colour is fixed by the difference of the colours.
+// Call f(el, nd) for each topological element el of the fields of type tt, with nd the
+// number of dimensions ndim, both as integral constants
+template <class F>
+void ForEachElementAndNDim(const TopologicalType tt, const int ndim, const F &f) {
+  utils::ForEachElement(
+      tt, [&](auto el) { DispatchNDim(ndim, [&](auto nd) { f(el, nd); }); });
+}
+
+// The probing colour (i + 2 j + 3 k) mod (2 ndim + 1). The 2 ndim + 1 elements of a row
+// of A all have different colours, and the offset from an element to the one neighbor
+// of a given colour is fixed by the difference of the colours.
 KOKKOS_FORCEINLINE_FUNCTION int ProbeColour(const int k, const int j, const int i,
                                             const int ndim) {
   return (i + 2 * j + 3 * k) % (2 * ndim + 1);
 }
 
-// Set the fields of md to one on the cells of the given probing colour and to zero
-// elsewhere, ghosts included
-template <class TL>
-TaskStatus SetProbe(std::shared_ptr<MeshData<Real>> &md, int colour) {
-  static auto desc = MakePackDescriptorFromTypeList<TL>(md.get());
-  auto pack = desc.GetPack(md.get());
+// -1, 0 or 1 for n below, in or above r
+KOKKOS_FORCEINLINE_FUNCTION int RegionOffset(const int n, const IndexRange &r) {
+  return n < r.s ? -1 : (n > r.e ? 1 : 0);
+}
+
+// The interior elements te of the blocks of md, and whether te is on the nodes in each
+// direction, in which case the first and last elements are on the faces of the block
+struct ElementBounds {
+  ElementBounds(MeshData<Real> *md, const TopologicalElement te) {
+    using TE = TopologicalElement;
+    ib = md->GetBoundsI(IndexDomain::interior, te);
+    jb = md->GetBoundsJ(IndexDomain::interior, te);
+    kb = md->GetBoundsK(IndexDomain::interior, te);
+    on_faces_i = ib.e > md->GetBoundsI(IndexDomain::interior, TE::CC).e;
+    on_faces_j = jb.e > md->GetBoundsJ(IndexDomain::interior, TE::CC).e;
+    on_faces_k = kb.e > md->GetBoundsK(IndexDomain::interior, TE::CC).e;
+  }
+  IndexRange ib, jb, kb;
+  bool on_faces_i, on_faces_j, on_faces_k;
+};
+
+// Whether block b shares the element at (k, j, i), in its interior or ghosts, with a
+// finer block. The finer block owns the element and the exchange takes its value, which
+// follows from its stencil and not from that of b, so b must not update its copy. An
+// in-place smoother that did would read the copy in the same sweep, and its fixed point
+// would not solve the equations.
+template <class pack_t>
+KOKKOS_FORCEINLINE_FUNCTION bool SharedWithFinerBlock(const pack_t &pack, const int b,
+                                                      const ElementBounds &eb,
+                                                      const int k, const int j,
+                                                      const int i) {
+  // The offsets of the blocks that hold the element in each direction
+  auto offsets = [](const int n, const IndexRange &r, const bool on_faces, int &lo,
+                    int &hi) {
+    lo = hi = RegionOffset(n, r);
+    if (on_faces && n == r.s) lo = -1;
+    if (on_faces && n == r.e) hi = 1;
+  };
+  int kl, kh, jl, jh, il, ih;
+  offsets(k, eb.kb, eb.on_faces_k, kl, kh);
+  offsets(j, eb.jb, eb.on_faces_j, jl, jh);
+  offsets(i, eb.ib, eb.on_faces_i, il, ih);
+  // Without a neighbor at an offset the level is that of b, and at a physical boundary
+  // it is negative
+  const int level = pack.GetLevel(b, 0, 0, 0);
+  for (int ok = kl; ok <= kh; ++ok)
+    for (int oj = jl; oj <= jh; ++oj)
+      for (int oi = il; oi <= ih; ++oi)
+        if (pack.GetLevel(b, ok, oj, oi) > level) return true;
+  return false;
+}
+
+namespace impl {
+// The kernels for the elements te of the fields, which the functions below call for
+// each element. Each component of a face or edge field is on its own staggered grid,
+// with the neighbors of an element at +-1 in each index, like a cell.
+template <TopologicalElement te, class pack_t>
+void SetProbe(MeshData<Real> *md, const pack_t &pack, const int colour) {
   const int ndim = md->GetMeshPointer()->ndim;
-  const auto space = MakeSpace(md.get(), pack.GetNBlocks(), IndexDomain::entire, 0);
+  const auto space = MakeSpace(md, pack.GetNBlocks(), IndexDomain::entire, 0, te);
   la::outer(
       space, KOKKOS_LAMBDA(const Range &r, const int b) {
         for (int c = pack.GetLowerBound(b); c <= pack.GetUpperBound(b); ++c) {
-          auto x = la::make_var_view(r, pack, c);
+          auto x = la::make_var_view(r, pack, te, c);
           la::inner(r, [&](const int k, const int j, const int i) {
             x(k, j, i) = ProbeColour(k, j, i, ndim) == colour ? 1.0 : 0.0;
           });
         }
       });
-  return TaskStatus::complete;
 }
 
-// Store the entries of A that md_ax = A p holds for the probe p of the given colour. At
-// a cell of that colour this is A_nn, of which md_inv_diag gets the inverse. At any
-// other cell it is the coupling to the one neighbor of that colour.
-template <class TL>
-TaskStatus ExtractCouplings(std::shared_ptr<MeshData<Real>> &md_ax, int colour,
-                            std::shared_ptr<MeshData<Real>> &md_inv_diag,
-                            std::vector<std::shared_ptr<MeshData<Real>>> &md_off) {
-  static auto desc = MakePackDescriptorFromTypeList<TL>(md_ax.get());
-  auto pax = desc.GetPack(md_ax.get());
-  auto pinv = desc.GetPack(md_inv_diag.get());
-  auto poff = GetOffDiagonalPacks(desc, md_off);
-  const int ndim = md_ax->GetMeshPointer()->ndim;
+template <TopologicalElement te, class pack_t>
+void ExtractCouplings(MeshData<Real> *md, const pack_t &pax, const int colour,
+                      const pack_t &pinv, const OffDiagonalPacks<pack_t> &poff) {
+  const int ndim = md->GetMeshPointer()->ndim;
   const int ncolours = 2 * ndim + 1;
-  const auto space = InteriorSpace(md_ax.get(), pax.GetNBlocks(), 0);
+  const auto space = MakeSpace(md, pax.GetNBlocks(), IndexDomain::interior, 0, te);
   la::outer(
       space, KOKKOS_LAMBDA(const Range &r, const int b) {
         for (int c = pax.GetLowerBound(b); c <= pax.GetUpperBound(b); ++c) {
-          auto ax = la::make_var_view(r, pax, c);
-          auto inv = la::make_var_view(r, pinv, c);
+          auto ax = la::make_var_view(r, pax, te, c);
+          auto inv = la::make_var_view(r, pinv, te, c);
           Kokkos::Array<decltype(ax), kMaxOffDiagonals> a;
           for (int e = 0; e < 2 * ndim; ++e)
-            a[e] = la::make_var_view(r, poff[e], c);
+            a[e] = la::make_var_view(r, poff[e], te, c);
           la::inner(r, [&](const int k, const int j, const int i) {
             // The neighbor of the probe colour is at offset +-delta in direction
             // (delta - 1), with the upper sign for delta <= ndim
@@ -241,40 +288,30 @@ TaskStatus ExtractCouplings(std::shared_ptr<MeshData<Real>> &md_ax, int colour,
           });
         }
       });
-  return TaskStatus::complete;
 }
 
-// -1, 0 or 1 for n below, in or above r
-KOKKOS_FORCEINLINE_FUNCTION int RegionOffset(const int n, const IndexRange &r) {
-  return n < r.s ? -1 : (n > r.e ? 1 : 0);
-}
-
-// Set the inverse diagonal in the overlap ghost layers of md_inv_diag to zero, unless
-// the cell belongs to a neighbor on the same level. A zero inverse diagonal marks the
-// cells that BlockRBGS does not update. The other ghosts hold values the block filled
-// itself, by prolongation from a coarser neighbor or from the physical boundary
-// conditions, which are not unknowns of the grid. The inverse diagonal must have been
-// exchanged.
-template <class TL>
-TaskStatus FreezeOverlapGhosts(std::shared_ptr<MeshData<Real>> &md_inv_diag,
-                               int overlap) {
+template <TopologicalElement te, class pack_t>
+void FreezeOverlapGhosts(MeshData<Real> *md, const pack_t &pack, const int overlap) {
   using TE = TopologicalElement;
-  static auto desc = MakePackDescriptorFromTypeList<TL>(md_inv_diag.get());
-  auto pack = desc.GetPack(md_inv_diag.get());
-  const IndexRange ib = md_inv_diag->GetBoundsI(IndexDomain::interior, TE::CC);
-  const IndexRange jb = md_inv_diag->GetBoundsJ(IndexDomain::interior, TE::CC);
-  const IndexRange kb = md_inv_diag->GetBoundsK(IndexDomain::interior, TE::CC);
+  // The interior of the elements te, which includes the elements shared with the
+  // neighbors. Every block updates its copy of these.
+  const IndexRange ib = md->GetBoundsI(IndexDomain::interior, te);
+  const IndexRange jb = md->GetBoundsJ(IndexDomain::interior, te);
+  const IndexRange kb = md->GetBoundsK(IndexDomain::interior, te);
   // A neighbor only holds the overlap ghosts in a direction if it is at least overlap + 1
   // cells wide there. This is not the case on the coarsest grids, where blocks can be
   // only one or two cells wide. All blocks of a grid have the same size.
-  const bool wide_i = ib.e - ib.s + 1 > overlap;
-  const bool wide_j = jb.e - jb.s + 1 > overlap;
-  const bool wide_k = kb.e - kb.s + 1 > overlap;
-  const auto space = InteriorSpace(md_inv_diag.get(), pack.GetNBlocks(), overlap);
+  const IndexRange cib = md->GetBoundsI(IndexDomain::interior, TE::CC);
+  const IndexRange cjb = md->GetBoundsJ(IndexDomain::interior, TE::CC);
+  const IndexRange ckb = md->GetBoundsK(IndexDomain::interior, TE::CC);
+  const bool wide_i = cib.e - cib.s + 1 > overlap;
+  const bool wide_j = cjb.e - cjb.s + 1 > overlap;
+  const bool wide_k = ckb.e - ckb.s + 1 > overlap;
+  const auto space = MakeSpace(md, pack.GetNBlocks(), IndexDomain::interior, overlap, te);
   la::outer(
       space, KOKKOS_LAMBDA(const Range &r, const int b) {
         for (int c = pack.GetLowerBound(b); c <= pack.GetUpperBound(b); ++c) {
-          auto inv = la::make_var_view(r, pack, c);
+          auto inv = la::make_var_view(r, pack, te, c);
           la::inner(r, [&](const int k, const int j, const int i) {
             const int ok = RegionOffset(k, kb);
             const int oj = RegionOffset(j, jb);
@@ -287,10 +324,8 @@ TaskStatus FreezeOverlapGhosts(std::shared_ptr<MeshData<Real>> &md_inv_diag,
           });
         }
       });
-  return TaskStatus::complete;
 }
 
-namespace impl {
 // rhs_n - sum_m A_nm x_m at the index n, with the neighbor offsets d
 template <int NDIM, class view_t, class idx_t>
 KOKKOS_FORCEINLINE_FUNCTION Real OffDiagonalResidual(
@@ -302,29 +337,23 @@ KOKKOS_FORCEINLINE_FUNCTION Real OffDiagonalResidual(
   return r;
 }
 
-template <int NDIM, class TL>
-void CouplingJacobi(MeshData<Real> *md_inv_diag,
-                    const std::vector<std::shared_ptr<MeshData<Real>>> &md_off,
-                    MeshData<Real> *md_rhs, MeshData<Real> *md_in, MeshData<Real> *md_out,
-                    const Real omega, const bool input_is_zero) {
-  static auto desc = MakePackDescriptorFromTypeList<TL>(md_in);
-  auto pinv = desc.GetPack(md_inv_diag);
-  auto poff = GetOffDiagonalPacks(desc, md_off);
-  auto prhs = desc.GetPack(md_rhs);
-  auto pin = desc.GetPack(md_in);
-  auto pout = desc.GetPack(md_out);
-  auto space = InteriorSpace(md_in, pin.GetNBlocks(), 0);
+template <TopologicalElement te, int NDIM, class pack_t>
+void CouplingJacobi(MeshData<Real> *md, const pack_t &pinv,
+                    const OffDiagonalPacks<pack_t> &poff, const pack_t &prhs,
+                    const pack_t &pin, const pack_t &pout, const Real omega,
+                    const bool input_is_zero) {
+  auto space = MakeSpace(md, pin.GetNBlocks(), IndexDomain::interior, 0, te);
   const auto d = GetDeltas(space);
   la::outer(
       space, KOKKOS_LAMBDA(const Range &r, const int b) {
         for (int c = pin.GetLowerBound(b); c <= pin.GetUpperBound(b); ++c) {
-          auto x = la::make_var_view(r, pin, c);
-          auto rhs = la::make_var_view(r, prhs, c);
-          auto out = la::make_var_view(r, pout, c);
-          auto inv = la::make_var_view(r, pinv, c);
+          auto x = la::make_var_view(r, pin, te, c);
+          auto rhs = la::make_var_view(r, prhs, te, c);
+          auto out = la::make_var_view(r, pout, te, c);
+          auto inv = la::make_var_view(r, pinv, te, c);
           Kokkos::Array<decltype(x), kMaxOffDiagonals> a;
           for (int e = 0; e < 2 * NDIM; ++e)
-            a[e] = la::make_var_view(r, poff[e], c);
+            a[e] = la::make_var_view(r, poff[e], te, c);
           if (input_is_zero) {
             la::inner(
                 r, [&](const Space::inner_idx_t n) { out(n) = omega * rhs(n) * inv(n); });
@@ -338,20 +367,15 @@ void CouplingJacobi(MeshData<Real> *md_inv_diag,
       });
 }
 
-template <int NDIM, class TL>
-void BlockRBGS(MeshData<Real> *md_inv_diag,
-               const std::vector<std::shared_ptr<MeshData<Real>>> &md_off,
-               MeshData<Real> *md_rhs, MeshData<Real> *md_x, const int sweeps,
-               const int overlap) {
-  static auto desc = MakePackDescriptorFromTypeList<TL>(md_x);
-  auto pinv = desc.GetPack(md_inv_diag);
-  auto poff = GetOffDiagonalPacks(desc, md_off);
-  auto prhs = desc.GetPack(md_rhs);
-  auto px = desc.GetPack(md_x);
-  auto space = InteriorSpace(md_x, px.GetNBlocks(), overlap);
+template <TopologicalElement te, int NDIM, class pack_t>
+void BlockRBGS(MeshData<Real> *md, const pack_t &pinv,
+               const OffDiagonalPacks<pack_t> &poff, const pack_t &prhs,
+               const pack_t &px, const int sweeps, const int overlap) {
+  auto space = MakeSpace(md, px.GetNBlocks(), IndexDomain::interior, overlap, te);
   const auto d = GetDeltas(space);
-  // A half sweep only reads cells of the other colour, so it can be in place. With one
-  // team per block all half sweeps run in one launch, separated by team barriers.
+  const ElementBounds eb(md, te);
+  // A half sweep only reads elements of the other colour, so it can be in place. With
+  // one team per block all half sweeps run in one launch, separated by team barriers.
   // Otherwise each half sweep is its own launch.
   constexpr bool one_launch = Space::loop_tag_v == la::loop_tag::bvoi;
   const int nsteps = 2 * sweeps;
@@ -361,20 +385,22 @@ void BlockRBGS(MeshData<Real> *md_inv_diag,
     la::outer(
         space, KOKKOS_LAMBDA(const Range &r, const int b) {
           for (int c = px.GetLowerBound(b); c <= px.GetUpperBound(b); ++c) {
-            auto x = la::make_var_view(r, px, c);
-            auto rhs = la::make_var_view(r, prhs, c);
-            auto inv = la::make_var_view(r, pinv, c);
+            auto x = la::make_var_view(r, px, te, c);
+            auto rhs = la::make_var_view(r, prhs, te, c);
+            auto inv = la::make_var_view(r, pinv, te, c);
             Kokkos::Array<decltype(x), kMaxOffDiagonals> a;
             for (int e = 0; e < 2 * NDIM; ++e)
-              a[e] = la::make_var_view(r, poff[e], c);
+              a[e] = la::make_var_view(r, poff[e], te, c);
             const ViewIndexer index(r, d);
             for (int step = first; step < last; ++step) {
               const int colour = step % 2;
-              // The branch skips the stencil of the cells that do not update, which is
-              // about three times faster on the CPU than computing it everywhere and
+              // The branch skips the stencil of the elements that do not update, which
+              // is about three times faster on the CPU than computing it everywhere and
               // selecting.
               la::inner(r, [&](const int k, const int j, const int i) {
                 if (((k + j + i) & 1) != colour) return;
+                if constexpr (te != TopologicalElement::CC)
+                  if (SharedWithFinerBlock(px, b, eb, k, j, i)) return;
                 const auto n = index(k, j, i);
                 if (inv(n) != 0.0)
                   x(n) = OffDiagonalResidual<NDIM>(x, rhs, a, index.d, n) * inv(n);
@@ -385,7 +411,93 @@ void BlockRBGS(MeshData<Real> *md_inv_diag,
         });
   }
 }
+
+template <TopologicalElement te, class pack_t>
+void ColourJacobiFromAx(MeshData<Real> *md, const pack_t &prhs, const pack_t &pax,
+                        const pack_t &pdiag, const pack_t &px, const int colour) {
+  auto space = MakeSpace(md, px.GetNBlocks(), IndexDomain::interior, 0, te);
+  const auto d = GetDeltas(space);
+  const ElementBounds eb(md, te);
+  la::outer(
+      space, KOKKOS_LAMBDA(const Range &r, const int b) {
+        for (int c = px.GetLowerBound(b); c <= px.GetUpperBound(b); ++c) {
+          auto x = la::make_var_view(r, px, te, c);
+          auto rhs = la::make_var_view(r, prhs, te, c);
+          auto ax = la::make_var_view(r, pax, te, c);
+          auto diag = la::make_var_view(r, pdiag, te, c);
+          const ViewIndexer index(r, d);
+          la::inner(r, [&](const int k, const int j, const int i) {
+            if (((k + j + i) & 1) != colour) return;
+            if constexpr (te != TopologicalElement::CC)
+              if (SharedWithFinerBlock(px, b, eb, k, j, i)) return;
+            const auto n = index(k, j, i);
+            x(n) += robust::ratio(rhs(n) - ax(n), diag(n));
+          });
+        }
+      });
+}
+
+template <TopologicalElement te, class pack_t>
+void SetToZeroWithGhosts(MeshData<Real> *md, const pack_t &pack) {
+  const auto space = MakeSpace(md, pack.GetNBlocks(), IndexDomain::entire, 0, te);
+  la::outer(
+      space, KOKKOS_LAMBDA(const Range &r, const int b) {
+        for (int c = pack.GetLowerBound(b); c <= pack.GetUpperBound(b); ++c) {
+          auto x = la::make_var_view(r, pack, te, c);
+          la::inner(r, [&](const Space::inner_idx_t n) { x(n) = 0.0; });
+        }
+      });
+}
 } // namespace impl
+
+// Set the fields of md to one on the elements of the given probing colour and to zero
+// elsewhere, ghosts included
+template <class TL>
+TaskStatus SetProbe(std::shared_ptr<MeshData<Real>> &md, int colour) {
+  static auto desc = MakePackDescriptorFromTypeList<TL>(md.get());
+  static const auto tt = utils::FieldsTopologicalType(md.get(), desc);
+  auto pack = desc.GetPack(md.get());
+  utils::ForEachElement(tt, [&](auto el) {
+    impl::SetProbe<decltype(el)::value>(md.get(), pack, colour);
+  });
+  return TaskStatus::complete;
+}
+
+// Store the entries of A that md_ax = A p holds for the probe p of the given colour. At
+// an element of that colour this is A_nn, of which md_inv_diag gets the inverse. At any
+// other element it is the coupling to the one neighbor of that colour.
+template <class TL>
+TaskStatus ExtractCouplings(std::shared_ptr<MeshData<Real>> &md_ax, int colour,
+                            std::shared_ptr<MeshData<Real>> &md_inv_diag,
+                            std::vector<std::shared_ptr<MeshData<Real>>> &md_off) {
+  static auto desc = MakePackDescriptorFromTypeList<TL>(md_ax.get());
+  static const auto tt = utils::FieldsTopologicalType(md_ax.get(), desc);
+  auto pax = desc.GetPack(md_ax.get());
+  auto pinv = desc.GetPack(md_inv_diag.get());
+  auto poff = GetOffDiagonalPacks(desc, md_off);
+  utils::ForEachElement(tt, [&](auto el) {
+    impl::ExtractCouplings<decltype(el)::value>(md_ax.get(), pax, colour, pinv, poff);
+  });
+  return TaskStatus::complete;
+}
+
+// Set the inverse diagonal in the overlap ghost layers of md_inv_diag to zero, unless
+// the element belongs to a neighbor on the same level. A zero inverse diagonal marks the
+// elements that BlockRBGS does not update. The other ghosts hold values the block filled
+// itself, by prolongation from a coarser neighbor or from the physical boundary
+// conditions, which are not unknowns of the grid. The inverse diagonal must have been
+// exchanged.
+template <class TL>
+TaskStatus FreezeOverlapGhosts(std::shared_ptr<MeshData<Real>> &md_inv_diag,
+                               int overlap) {
+  static auto desc = MakePackDescriptorFromTypeList<TL>(md_inv_diag.get());
+  static const auto tt = utils::FieldsTopologicalType(md_inv_diag.get(), desc);
+  auto pack = desc.GetPack(md_inv_diag.get());
+  utils::ForEachElement(tt, [&](auto el) {
+    impl::FreezeOverlapGhosts<decltype(el)::value>(md_inv_diag.get(), pack, overlap);
+  });
+  return TaskStatus::complete;
+}
 
 // One weighted Jacobi step on the interior,
 //
@@ -400,33 +512,46 @@ TaskStatus CouplingJacobi(std::shared_ptr<MeshData<Real>> &md_inv_diag,
                           std::shared_ptr<MeshData<Real>> &md_in,
                           std::shared_ptr<MeshData<Real>> &md_out, Real omega,
                           bool input_is_zero) {
-  DispatchNDim(md_in->GetMeshPointer()->ndim, [&](auto nd) {
-    impl::CouplingJacobi<decltype(nd)::value, TL>(md_inv_diag.get(), md_off, md_rhs.get(),
-                                                  md_in.get(), md_out.get(), omega,
-                                                  input_is_zero);
+  static auto desc = MakePackDescriptorFromTypeList<TL>(md_in.get());
+  static const auto tt = utils::FieldsTopologicalType(md_in.get(), desc);
+  auto pinv = desc.GetPack(md_inv_diag.get());
+  auto poff = GetOffDiagonalPacks(desc, md_off);
+  auto prhs = desc.GetPack(md_rhs.get());
+  auto pin = desc.GetPack(md_in.get());
+  auto pout = desc.GetPack(md_out.get());
+  ForEachElementAndNDim(tt, md_in->GetMeshPointer()->ndim, [&](auto el, auto nd) {
+    impl::CouplingJacobi<decltype(el)::value, decltype(nd)::value>(
+        md_in.get(), pinv, poff, prhs, pin, pout, omega, input_is_zero);
   });
   return TaskStatus::complete;
 }
 
 // sweeps red-black Gauss-Seidel sweeps on each block with its ghosts frozen. A sweep
-// updates the cells with (i + j + k) even, then the odd ones. With overlap > 0, it also
-// updates the first overlap ghost layers where the inverse diagonal is not zero (see
-// FreezeOverlapGhosts), which needs the couplings and the rhs there and x in the next
-// layer.
+// updates the elements with (i + j + k) even, then the odd ones. With overlap > 0, it
+// also updates the first overlap ghost layers where the inverse diagonal is not zero
+// (see FreezeOverlapGhosts), which needs the couplings and the rhs there and x in the
+// next layer. The blocks sharing an element each update their copy, and the exchange
+// that follows takes the owner's.
 template <class TL>
 TaskStatus BlockRBGS(std::shared_ptr<MeshData<Real>> &md_inv_diag,
                      std::vector<std::shared_ptr<MeshData<Real>>> &md_off,
                      std::shared_ptr<MeshData<Real>> &md_rhs,
                      std::shared_ptr<MeshData<Real>> &md_x, int sweeps, int overlap) {
-  DispatchNDim(md_x->GetMeshPointer()->ndim, [&](auto nd) {
-    impl::BlockRBGS<decltype(nd)::value, TL>(md_inv_diag.get(), md_off, md_rhs.get(),
-                                             md_x.get(), sweeps, overlap);
+  static auto desc = MakePackDescriptorFromTypeList<TL>(md_x.get());
+  static const auto tt = utils::FieldsTopologicalType(md_x.get(), desc);
+  auto pinv = desc.GetPack(md_inv_diag.get());
+  auto poff = GetOffDiagonalPacks(desc, md_off);
+  auto prhs = desc.GetPack(md_rhs.get());
+  auto px = desc.GetPack(md_x.get());
+  ForEachElementAndNDim(tt, md_x->GetMeshPointer()->ndim, [&](auto el, auto nd) {
+    impl::BlockRBGS<decltype(el)::value, decltype(nd)::value>(
+        md_x.get(), pinv, poff, prhs, px, sweeps, overlap);
   });
   return TaskStatus::complete;
 }
 
-// x += (rhs - Ax) / diag on the interior cells with (i + j + k) % 2 == colour. With the
-// physical boundary ghosts set from x before Ax, this is a half sweep of BlockRBGS
+// x += (rhs - Ax) / diag on the interior elements with (i + j + k) % 2 == colour. With
+// the physical boundary ghosts set from x before Ax, this is a half sweep of BlockRBGS
 // without overlap, for grids where Ax couples blocks through flux correction.
 template <class TL>
 TaskStatus ColourJacobiFromAx(std::shared_ptr<MeshData<Real>> &md_rhs,
@@ -434,27 +559,15 @@ TaskStatus ColourJacobiFromAx(std::shared_ptr<MeshData<Real>> &md_rhs,
                               std::shared_ptr<MeshData<Real>> &md_diag,
                               std::shared_ptr<MeshData<Real>> &md_x, int colour) {
   static auto desc = MakePackDescriptorFromTypeList<TL>(md_x.get());
+  static const auto tt = utils::FieldsTopologicalType(md_x.get(), desc);
   auto prhs = desc.GetPack(md_rhs.get());
   auto pax = desc.GetPack(md_ax.get());
   auto pdiag = desc.GetPack(md_diag.get());
   auto px = desc.GetPack(md_x.get());
-  auto space = InteriorSpace(md_x.get(), px.GetNBlocks(), 0);
-  const auto d = GetDeltas(space);
-  la::outer(
-      space, KOKKOS_LAMBDA(const Range &r, const int b) {
-        for (int c = px.GetLowerBound(b); c <= px.GetUpperBound(b); ++c) {
-          auto x = la::make_var_view(r, px, c);
-          auto rhs = la::make_var_view(r, prhs, c);
-          auto ax = la::make_var_view(r, pax, c);
-          auto diag = la::make_var_view(r, pdiag, c);
-          const ViewIndexer index(r, d);
-          la::inner(r, [&](const int k, const int j, const int i) {
-            if (((k + j + i) & 1) != colour) return;
-            const auto n = index(k, j, i);
-            x(n) += robust::ratio(rhs(n) - ax(n), diag(n));
-          });
-        }
-      });
+  utils::ForEachElement(tt, [&](auto el) {
+    impl::ColourJacobiFromAx<decltype(el)::value>(md_x.get(), prhs, pax, pdiag, px,
+                                                  colour);
+  });
   return TaskStatus::complete;
 }
 
@@ -462,15 +575,11 @@ TaskStatus ColourJacobiFromAx(std::shared_ptr<MeshData<Real>> &md_rhs,
 template <class TL>
 TaskStatus SetToZeroWithGhosts(std::shared_ptr<MeshData<Real>> &md) {
   static auto desc = MakePackDescriptorFromTypeList<TL>(md.get());
+  static const auto tt = utils::FieldsTopologicalType(md.get(), desc);
   auto pack = desc.GetPack(md.get());
-  const auto space = MakeSpace(md.get(), pack.GetNBlocks(), IndexDomain::entire, 0);
-  la::outer(
-      space, KOKKOS_LAMBDA(const Range &r, const int b) {
-        for (int c = pack.GetLowerBound(b); c <= pack.GetUpperBound(b); ++c) {
-          auto x = la::make_var_view(r, pack, c);
-          la::inner(r, [&](const Space::inner_idx_t n) { x(n) = 0.0; });
-        }
-      });
+  utils::ForEachElement(tt, [&](auto el) {
+    impl::SetToZeroWithGhosts<decltype(el)::value>(md.get(), pack);
+  });
   return TaskStatus::complete;
 }
 
