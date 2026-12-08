@@ -303,6 +303,7 @@ add_library(parthenon
   solvers/cg_solver.hpp
   solvers/internal_prolongation.hpp
   solvers/mg_solver.hpp
+  solvers/smoothers.hpp
   solvers/solver_base.hpp
   solvers/solver_utils.hpp
   solvers/tridiag_solver.hpp

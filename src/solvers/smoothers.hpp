@@ -13,8 +13,8 @@
 
 // This file was made in part with generative AI.
 
-#ifndef SOLVERS_COUPLING_SMOOTHERS_HPP_
-#define SOLVERS_COUPLING_SMOOTHERS_HPP_
+#ifndef SOLVERS_SMOOTHERS_HPP_
+#define SOLVERS_SMOOTHERS_HPP_
 
 #include <algorithm>
 #include <memory>
@@ -25,9 +25,12 @@
 #include "loop_abstraction/loop_abstraction.hpp"
 #include "mesh/meshblock.hpp"
 #include "pack/sparse_pack/make_pack_descriptor.hpp"
+#include "solvers/solver_utils.hpp"
 #include "utils/robust.hpp"
 
-// Smoothers for cell-centered operators with a (2 ndim + 1)-point stencil,
+// Kernels of the multigrid smoothers. Jacobi works with any operator, from Ax and the
+// (possibly approximate) diagonal of A. The others are for cell-centered operators with
+// a (2 ndim + 1)-point stencil,
 //
 //   (A x)_n = A_nn x_n + sum_m A_nm x_m,
 //
@@ -40,7 +43,83 @@
 
 namespace parthenon {
 namespace solvers {
-namespace couplings {
+namespace smoothers {
+
+// The damping factors of the Jacobi steps of scheduled relaxation Jacobi (SRJ) with the
+// given number of steps, from Yang & Mittal (2017) for more than one step
+inline std::vector<Real> SRJWeights(const int steps, const int ndim) {
+  if (steps == 0) return {};
+  if (steps == 1) return {0.666};
+  if (steps == 2) {
+    constexpr Real omega[3][2]{{0.8723, 0.5395}, {1.3895, 0.5617}, {1.7319, 0.5695}};
+    return {omega[ndim - 1][0], omega[ndim - 1][1]};
+  }
+  PARTHENON_REQUIRE(steps == 3, "More than three stages not implemented.");
+  constexpr Real omega[3][3]{
+      {0.9372, 0.6667, 0.5173}, {1.6653, 0.8000, 0.5264}, {2.2473, 0.8571, 0.5296}};
+  return {omega[ndim - 1][0], omega[ndim - 1][1], omega[ndim - 1][2]};
+}
+
+namespace impl {
+template <TopologicalElement te, class pack_t>
+void Jacobi(MeshData<Real> *md, const pack_t &pack_rhs, const pack_t &pack_Ax,
+            const pack_t &pack_diag, const pack_t &pack_xold, const pack_t &pack_xnew,
+            const Real weight) {
+  IndexRange ib = md->GetBoundsI(IndexDomain::interior, te);
+  IndexRange jb = md->GetBoundsJ(IndexDomain::interior, te);
+  IndexRange kb = md->GetBoundsK(IndexDomain::interior, te);
+
+  const int scratch_size = 0;
+  const int scratch_level = 0;
+  parthenon::par_for_outer(
+      DEFAULT_OUTER_LOOP_PATTERN, "Jacobi", DevExecSpace(), scratch_size, scratch_level,
+      0, pack_rhs.GetNBlocks() - 1, kb.s, kb.e,
+      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int k) {
+        const int nvars = pack_rhs.GetUpperBound(b) - pack_rhs.GetLowerBound(b) + 1;
+        for (int c = 0; c < nvars; ++c) {
+          Real *Ax = &pack_Ax(b, te, c, k, jb.s, ib.s);
+          Real *diag = &pack_diag(b, te, c, k, jb.s, ib.s);
+          Real *prhs = &pack_rhs(b, te, c, k, jb.s, ib.s);
+          Real *xo = &pack_xold(b, te, c, k, jb.s, ib.s);
+          Real *xn = &pack_xnew(b, te, c, k, jb.s, ib.s);
+          // Use ptr arithmetic to get the number of points we need to go over
+          // (including ghost zones) to get from (k, jb.s, ib.s) to (k, jb.e, ib.e)
+          const int npoints = &pack_Ax(b, te, c, k, jb.e, ib.e) - Ax + 1;
+          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints - 1,
+                                   [&](const int idx) {
+                                     const Real off_diag = Ax[idx] - diag[idx] * xo[idx];
+                                     const Real val = prhs[idx] - off_diag;
+                                     xn[idx] = weight * robust::ratio(val, diag[idx]) +
+                                               (1.0 - weight) * xo[idx];
+                                   });
+        }
+      });
+}
+} // namespace impl
+
+// One weighted Jacobi step from Ax = A xold and the diagonal of A,
+//
+//   xnew = (1 - weight) xold + weight (rhs - Ax + diag xold) / diag,
+//
+// on the interior. md_xnew may be md_xold.
+template <class TL>
+TaskStatus
+Jacobi(std::shared_ptr<MeshData<Real>> &md_rhs, std::shared_ptr<MeshData<Real>> &md_Ax,
+       std::shared_ptr<MeshData<Real>> &md_diag, std::shared_ptr<MeshData<Real>> &md_xold,
+       std::shared_ptr<MeshData<Real>> &md_xnew, Real weight) {
+  static auto desc = MakePackDescriptorFromTypeList<TL>(md_rhs.get());
+  static const auto tt = utils::FieldsTopologicalType(md_rhs.get(), desc);
+  auto pack_rhs = desc.GetPack(md_rhs.get());
+  auto pack_Ax = desc.GetPack(md_Ax.get());
+  auto pack_diag = desc.GetPack(md_diag.get());
+  auto pack_xold = desc.GetPack(md_xold.get());
+  auto pack_xnew = desc.GetPack(md_xnew.get());
+  utils::ForEachElement(tt, [&](auto el) {
+    impl::Jacobi<decltype(el)::value>(md_rhs.get(), pack_rhs, pack_Ax, pack_diag,
+                                      pack_xold, pack_xnew, weight);
+  });
+  return TaskStatus::complete;
+}
 
 namespace la = loop_abstraction;
 // One team per block on the host and one thread per cell with Kokkos, as in Riot
@@ -410,8 +489,8 @@ TaskStatus SetToZeroWithGhosts(std::shared_ptr<MeshData<Real>> &md) {
   return TaskStatus::complete;
 }
 
-} // namespace couplings
+} // namespace smoothers
 } // namespace solvers
 } // namespace parthenon
 
-#endif // SOLVERS_COUPLING_SMOOTHERS_HPP_
+#endif // SOLVERS_SMOOTHERS_HPP_

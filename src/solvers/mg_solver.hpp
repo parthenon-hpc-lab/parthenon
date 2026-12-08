@@ -29,8 +29,8 @@
 #include "interface/meshblock_data.hpp"
 #include "interface/state_descriptor.hpp"
 #include "kokkos_abstraction.hpp"
-#include "solvers/coupling_smoothers.hpp"
 #include "solvers/internal_prolongation.hpp"
+#include "solvers/smoothers.hpp"
 #include "solvers/solver_base.hpp"
 #include "solvers/solver_utils.hpp"
 #include "tasks/tasks.hpp"
@@ -113,7 +113,7 @@ struct MGSolverCounter {
 // associated with the type diag_t. This is used for Jacobi iteration.
 //
 // With use_couplings, the solver instead stores the rows of A, found by applying Ax to
-// 2 ndim + 1 probe vectors (see coupling_smoothers.hpp). This requires A to be a
+// 2 ndim + 1 probe vectors (see smoothers.hpp). This requires A to be a
 // (2 ndim + 1)-point stencil that does not couple components, which is not the case on
 // a multilevel leaf grid where Ax corrects the fluxes at fine-coarse boundaries. The
 // smoothers fall back to Ax there. An equations class can say whether its Ax corrects
@@ -376,64 +376,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
   restrictor_t restrictor_;
   std::string container_;
 
-  // These functions apparently have to be public to compile with cuda since
-  // they contain device side lambdas
  public:
-  TaskStatus Jacobi(std::shared_ptr<MeshData<Real>> &md_rhs,
-                    std::shared_ptr<MeshData<Real>> &md_Ax,
-                    std::shared_ptr<MeshData<Real>> &md_diag,
-                    std::shared_ptr<MeshData<Real>> &md_xold,
-                    std::shared_ptr<MeshData<Real>> &md_xnew, double weight) {
-    static auto desc = parthenon::MakePackDescriptorFromTypeList<FieldTL>(md_rhs.get());
-    static const auto tt = utils::FieldsTopologicalType(md_rhs.get(), desc);
-    auto pack_rhs = desc.GetPack(md_rhs.get());
-    auto pack_Ax = desc.GetPack(md_Ax.get());
-    auto pack_diag = desc.GetPack(md_diag.get());
-    auto pack_xold = desc.GetPack(md_xold.get());
-    auto pack_xnew = desc.GetPack(md_xnew.get());
-    utils::ForEachElement(tt, [&](auto el) {
-      JacobiElement<decltype(el)::value>(md_rhs, pack_rhs, pack_Ax, pack_diag, pack_xold,
-                                         pack_xnew, weight);
-    });
-    return TaskStatus::complete;
-  }
-
-  template <TopologicalElement te, class pack_t>
-  void JacobiElement(std::shared_ptr<MeshData<Real>> &md_rhs, const pack_t &pack_rhs,
-                     const pack_t &pack_Ax, const pack_t &pack_diag,
-                     const pack_t &pack_xold, const pack_t &pack_xnew, double weight) {
-    using namespace parthenon;
-    IndexRange ib = md_rhs->GetBoundsI(IndexDomain::interior, te);
-    IndexRange jb = md_rhs->GetBoundsJ(IndexDomain::interior, te);
-    IndexRange kb = md_rhs->GetBoundsK(IndexDomain::interior, te);
-
-    const int scratch_size = 0;
-    const int scratch_level = 0;
-    parthenon::par_for_outer(
-        DEFAULT_OUTER_LOOP_PATTERN, "Jacobi", DevExecSpace(), scratch_size, scratch_level,
-        0, pack_rhs.GetNBlocks() - 1, kb.s, kb.e,
-        KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int k) {
-          const int nvars = pack_rhs.GetUpperBound(b) - pack_rhs.GetLowerBound(b) + 1;
-          for (int c = 0; c < nvars; ++c) {
-            Real *Ax = &pack_Ax(b, te, c, k, jb.s, ib.s);
-            Real *diag = &pack_diag(b, te, c, k, jb.s, ib.s);
-            Real *prhs = &pack_rhs(b, te, c, k, jb.s, ib.s);
-            Real *xo = &pack_xold(b, te, c, k, jb.s, ib.s);
-            Real *xn = &pack_xnew(b, te, c, k, jb.s, ib.s);
-            // Use ptr arithmetic to get the number of points we need to go over
-            // (including ghost zones) to get from (k, jb.s, ib.s) to (k, jb.e, ib.e)
-            const int npoints = &pack_Ax(b, te, c, k, jb.e, ib.e) - Ax + 1;
-            parthenon::par_for_inner(
-                DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints - 1, [&](const int idx) {
-                  const Real off_diag = Ax[idx] - diag[idx] * xo[idx];
-                  const Real val = prhs[idx] - off_diag;
-                  xn[idx] =
-                      weight * robust::ratio(val, diag[idx]) + (1.0 - weight) * xo[idx];
-                });
-          }
-        });
-  }
-
   // Containers holding 1 / A_nn and the off-diagonal couplings of A on the multigrid
   // level of the partition. They are per level because a block is on up to two levels
   // and its couplings at boundaries differ between them.
@@ -480,17 +423,17 @@ class MGSolver : public SolverBase, MGSolverCounter {
     // The physical boundary conditions fold the coupling to a ghost into the diagonal
     auto task = dependence;
     for (int colour = 0; colour < 2 * pmesh->ndim + 1; ++colour) {
-      task = tl.AddTask(task, TF(couplings::SetProbe<FieldTL>), md_probe, colour);
+      task = tl.AddTask(task, TF(smoothers::SetProbe<FieldTL>), md_probe, colour);
       task = tl.AddTask(task, TF(BCFunc), md_probe, false);
       task = eqs_.Ax(tl, task, md, md_probe, md_ax);
-      task = tl.AddTask(task, TF(couplings::ExtractCouplings<FieldTL>), md_ax, colour,
+      task = tl.AddTask(task, TF(smoothers::ExtractCouplings<FieldTL>), md_ax, colour,
                         md_inv_diag, md_off);
     }
     if (params_.block_overlap > 0) {
       task = AddSameLevelExchange(tl, task, md_inv_diag, pmesh);
       for (auto &md_e : md_off)
         task = AddSameLevelExchange(tl, task, md_e, pmesh);
-      task = tl.AddTask(task, TF(couplings::FreezeOverlapGhosts<FieldTL>), md_inv_diag,
+      task = tl.AddTask(task, TF(smoothers::FreezeOverlapGhosts<FieldTL>), md_inv_diag,
                         params_.block_overlap);
     }
     return task;
@@ -516,7 +459,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     }
     auto guard = TimingAccumulatorGuard(
         solver_timings.GetOrAddAndRegister(GetTimeLabel("Jacobi", partition), tl));
-    auto jacobi = tl.AddTask(comm, TF(couplings::CouplingJacobi<FieldTL>), md_inv_diag,
+    auto jacobi = tl.AddTask(comm, TF(smoothers::CouplingJacobi<FieldTL>), md_inv_diag,
                              md_off, md_rhs, md_u, md_temp, omega, input_is_zero);
     return tl.AddTask(jacobi, TF(CopyData<FieldTL, true>), md_temp, md_u);
   }
@@ -536,7 +479,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     // A block reads its ghosts, so a zero input has to be zero there too
     auto task = depends_on;
     if (input_is_zero) {
-      task = tl.AddTask(task, TF(couplings::SetToZeroWithGhosts<FieldTL>), md_u);
+      task = tl.AddTask(task, TF(smoothers::SetToZeroWithGhosts<FieldTL>), md_u);
     } else if (!ghosts_current) {
       task = AddBoundaryExchangeTasks<BoundaryType::gmg_same>(task, tl, md_u,
                                                               pmesh->multilevel, BCFunc);
@@ -549,7 +492,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
       for (int step = 0; step < 2 * sweeps; ++step) {
         if (step > 0) task = tl.AddTask(task, TF(BCFunc), md_u, false);
         task = eqs_.Ax(tl, task, md, md_u, md_ax);
-        task = tl.AddTask(task, TF(couplings::ColourJacobiFromAx<FieldTL>), md_rhs, md_ax,
+        task = tl.AddTask(task, TF(smoothers::ColourJacobiFromAx<FieldTL>), md_rhs, md_ax,
                           md_diag, md_u, step % 2);
       }
       return task;
@@ -560,7 +503,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     // The rhs of a level is fixed during a V-cycle, so the post-smoother reuses the
     // exchange. It is done after that of u rather than concurrently with it.
     if (overlap > 0 && pre_smooth) task = AddSameLevelExchange(tl, task, md_rhs, pmesh);
-    return tl.AddTask(task, TF(couplings::BlockRBGS<FieldTL>), md_inv_diag, md_off,
+    return tl.AddTask(task, TF(smoothers::BlockRBGS<FieldTL>), md_inv_diag, md_off,
                       md_rhs, md_u, sweeps, overlap);
   }
 
@@ -596,8 +539,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
         auto time_comm =
             solver_timings.GetOrAddAndRegister(GetTimeLabel("Boundary", partition), tl);
         time_comm->StartCollectingTasks();
-        comm = AddBoundaryExchangeTasks<BoundaryType::gmg_same>(depends_on, tl, md_u,
-                                                                pmesh->multilevel, BCFunc);
+        comm = AddBoundaryExchangeTasks<BoundaryType::gmg_same>(
+            depends_on, tl, md_u, pmesh->multilevel, BCFunc);
         time_comm->StopCollectingTasks();
       }
 
@@ -610,8 +553,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
     auto guard = TimingAccumulatorGuard(
         solver_timings.GetOrAddAndRegister(GetTimeLabel("Jacobi", partition), tl));
-    return tl.AddTask(mat_mult, TF(&MGSolver::Jacobi), this, md_rhs, md_ax, md_diag, md_u,
-                      md_u, omega);
+    return tl.AddTask(mat_mult, TF(smoothers::Jacobi<FieldTL>), md_rhs, md_ax, md_diag,
+                      md_u, md_u, omega);
   }
 
   TaskID AddSRJIteration(TaskList &tl, TaskID depends_on,
@@ -638,31 +581,12 @@ class MGSolver : public SolverBase, MGSolverCounter {
     if ((pre_smooth ? params_.presmoother : params_.postsmoother) == "BlockGS")
       return AddBlockGS(tl, depends_on, partition, pre_smooth, pmesh, in_is_zero,
                         ghosts_current);
-    if (stages == 0) {
-      return depends_on;
-    } else if (stages == 1) {
-      return AddJacobiIteration(tl, depends_on, 0.666, partition, pmesh, in_is_zero,
-                                ghosts_current);
-    } else if (stages == 2) {
-      // Damping factors from Yang & Mittal (2017)
-      const std::array<std::array<Real, 2>, 3> omega{
-          {{0.8723, 0.5395}, {1.3895, 0.5617}, {1.7319, 0.5695}}};
-      auto jacobi1 = AddJacobiIteration(tl, depends_on, omega[ndim - 1][0], partition,
-                                        pmesh, in_is_zero, ghosts_current);
-      return AddJacobiIteration(tl, jacobi1, omega[ndim - 1][1], partition, pmesh, false);
-    } else if (stages == 3) {
-      // Damping factors from Yang & Mittal (2017)
-      const std::array<std::array<Real, 3>, 3> omega{
-          {{0.9372, 0.6667, 0.5173}, {1.6653, 0.8000, 0.5264}, {2.2473, 0.8571, 0.5296}}};
-      auto jacobi1 = AddJacobiIteration(tl, depends_on, omega[ndim - 1][0], partition,
-                                        pmesh, in_is_zero, ghosts_current);
-      auto jacobi2 =
-          AddJacobiIteration(tl, jacobi1, omega[ndim - 1][1], partition, pmesh, false);
-      return AddJacobiIteration(tl, jacobi2, omega[ndim - 1][2], partition, pmesh, false);
-    } else {
-      PARTHENON_FAIL("More than three stages not implemented.");
-      return depends_on;
-    }
+    auto task = depends_on;
+    const auto omega = smoothers::SRJWeights(stages, ndim);
+    for (int s = 0; s < omega.size(); ++s)
+      task = AddJacobiIteration(tl, task, omega[s], partition, pmesh,
+                                s == 0 && in_is_zero, s == 0 && ghosts_current);
+    return task;
   }
 
   TaskID AddMultiGridSetupPartitionLevel(TaskList &tl, TaskID dependence,
@@ -744,8 +668,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
       if (do_FAS) {
         auto recv_u = tl.AddTask(
             dependence, TF(ReceiveBoundBufs<BoundaryType::gmg_restrict_recv>), md_u);
-        set_from_finer = tl.AddTask(recv_u,
-                                    TF(SetBounds<BoundaryType::gmg_restrict_recv>), md_u);
+        set_from_finer =
+            tl.AddTask(recv_u, TF(SetBounds<BoundaryType::gmg_restrict_recv>), md_u);
       }
       auto recv_from_finer =
           tl.AddTask(set_from_finer,
