@@ -1361,6 +1361,9 @@ first-class way to touch variables inside a loop-abstraction kernel.
 \item \code{make_var_view(range, pack, var)} --- a single-variable view.
 \item \code{make_flux_pack_view(range, pack, dir)} / \code{make_flux_view(...)}
   --- the flux-array counterparts for one sweep direction.
+\item \code{make_flux_pack_view(range, pack)} --- a flux view over all three
+  directions, selected by topological element as in \code{SparsePack::flux(b, te,
+  ...)}: \code{fv(TE::F2, var(), idx)} is the \code{X2DIR} flux of a cell variable.
 \end{itemize}
 Each accepts the same index forms the body produces, so a kernel can be written
 once and reused across inner tags: \code{pv(var(), idx)},
