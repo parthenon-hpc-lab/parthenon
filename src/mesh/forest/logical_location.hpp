@@ -7,7 +7,7 @@
 // Copyright(C) 2020-2024 The Parthenon collaboration
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
-// (C) (or copyright) 2020-2024. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2020-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -18,6 +18,9 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
+
 #ifndef MESH_FOREST_LOGICAL_LOCATION_HPP_
 #define MESH_FOREST_LOGICAL_LOCATION_HPP_
 
@@ -35,6 +38,7 @@
 #include "basic_types.hpp"
 #include "defs.hpp"
 #include "utils/error_checking.hpp"
+#include "utils/hash.hpp"
 #include "utils/morton_number.hpp"
 
 namespace parthenon {
@@ -181,10 +185,11 @@ inline bool operator!=(const LogicalLocation &lhs, const LogicalLocation &rhs) {
 template <>
 struct std::hash<parthenon::LogicalLocation> {
   std::size_t operator()(const parthenon::LogicalLocation &key) const noexcept {
-    // TODO(LFR): Think more carefully about what the best choice for this key is,
-    // probably the least significant sizeof(size_t) * 8 bits of the morton number
-    // with 3 * (level - 21) trailing bits removed.
-    return key.morton().bits[0];
+    // Morton numbers are relative to a tree and a block shares its Morton number with
+    // its first daughter, so the tree and level have to be part of the hash
+    const auto &bits = key.morton().bits;
+    return parthenon::impl::hash_combine(key.tree(), key.level(), bits[0], bits[1],
+                                         bits[2]);
   }
 };
 

@@ -68,11 +68,30 @@ MeshBlock::Make(int igid, int ilid, LogicalLocation iloc, RegionSize input_block
                 BoundaryFlag *input_bcs, Mesh *pm, ParameterInput *pin,
                 ApplicationInput *app_in, Packages_t &packages,
                 std::shared_ptr<StateDescriptor> resolved_packages, int igflag,
-                double icost) {
+                double icost, bool defer_allocation) {
   auto pmb = std::make_shared<MeshBlock>();
   pmb->Initialize(igid, ilid, iloc, input_block, input_bcs, pm, pin, app_in, packages,
-                  resolved_packages, igflag, icost);
+                  resolved_packages, igflag, icost, defer_allocation);
   return pmb;
+}
+
+void MeshBlock::AllocateDeferred(ParameterInput *pin) {
+  if (!allocation_deferred_) return;
+  allocation_deferred_ = false;
+  // Dense variables, sparse variables that are always allocated on new blocks, and the
+  // application data
+  auto &real_container = meshblock_data.Get();
+  for (auto &v : real_container->GetVariableVector()) {
+    if (!Globals::sparse_config.enabled || !v->IsSparse())
+      v->Allocate(shared_from_this());
+  }
+  Metadata::FlagCollection flags({Metadata::Sparse, Metadata::ForceAllocOnNewBlocks});
+  for (auto &v : real_container->GetVariablesByFlag(flags).vars()) {
+    real_container->AllocateSparse(v->label());
+  }
+  if (InitApplicationMeshBlockData != nullptr) {
+    app = InitApplicationMeshBlockData(this, pin);
+  }
 }
 
 void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
@@ -80,8 +99,11 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
                            ParameterInput *pin, ApplicationInput *app_in,
                            Packages_t &packages,
                            std::shared_ptr<StateDescriptor> resolved_packages, int igflag,
-                           double icost) {
+                           double icost, bool defer_allocation) {
   exec_space = DevExecSpace();
+  // Variables are created without data and allocated by AllocateDeferred, either at the
+  // end of Initialize or later by the caller, so both cases allocate the same way
+  allocation_deferred_ = true;
   pmy_mesh = pm;
   loc = iloc;
   block_size = input_block;
@@ -170,19 +192,13 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
   // potentially used in the load balancing calculation, but not all
   // variables that we may want to communicate are necessarily relevant
   // to the cost per meshblock.
+  for (const auto &v : real_container->GetVariableVector())
+    if (IsRemeshedVariable(v)) vars_cc_.push_back(v);
+
+  // No RemeshComm
   using FC_t = Metadata::FlagCollection;
   // union of Independent and FillGhost
   FC_t flags({Metadata::Independent, Metadata::FillGhost}, true);
-  // Toss in RemeshComm for this one
-  const auto vars =
-      real_container
-          ->GetVariablesByFlag(flags + FC_t({Metadata::ForceRemeshComm}, true), {},
-                               FluxRequest::Any)
-          .vars();
-  for (const auto &v : vars)
-    vars_cc_.push_back(v);
-
-  // No RemeshComm
   if (pm->multilevel) {
     const auto refine_vars = real_container->GetVariablesByFlag(flags).vars();
     pmr = std::make_unique<MeshRefinement>(shared_from_this(), pin);
@@ -193,11 +209,8 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
     }
   }
 
-  // Create user mesh data
-  // InitMeshBlockUserData(pin);
-  if (InitApplicationMeshBlockData != nullptr) {
-    app = InitApplicationMeshBlockData(this, pin);
-  }
+  // Allocate variable and user mesh data
+  if (!defer_allocation) AllocateDeferred(pin);
 }
 
 //----------------------------------------------------------------------------------------

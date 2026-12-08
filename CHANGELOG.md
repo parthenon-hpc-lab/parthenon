@@ -5,15 +5,17 @@
 ## Current develop
 
 ### Added (new features/APIs/variables/...)
-
+- [[PR 1509]](https://github.com/parthenon-hpc-lab/parthenon/pull/1509) Add opt-in MPI progress thread (`PARTHENON_MPI_PROGRESS_US`, `PARTHENON_MPI_PROGRESS_CPU`) and `parthenon/mesh/coalesced_wait_for_sends` option to keep polling coalesced sends in receive tasks, and `parthenon/mesh/do_coalesced_remesh_comms` to coalesce remesh communication separately from ghost exchange
 
 ### Changed (changing behavior/API/variables/...)
+- [[PR 1509]](https://github.com/parthenon-hpc-lab/parthenon/pull/1509) Transfer remesh data with `remesh_send`/`remesh_recv` boundary communication in a task list that also creates new blocks, and carry the remesh counters in the remesh buffers; size boundary buffers exactly; send only the packed part of non-coalesced buffers; speed up boundary pack/unpack kernels
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
 - [[PR 1481]](https://github.com/parthenon-hpc-lab/parthenon/pull/1481) Show warning for non standard compliant characters field labels and support internal replacement on output
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Rename boundary buffer ids/comm channels to comm lanes (`MeshData::SetBoundBufferId` -> `MeshData::SetCommLane`, `Mesh::SetNumberOfCommChannels` -> `Mesh::SetNumberOfCommLanes`, old names are removed) and make `MeshData::partition` a pointer to the `BlockListPartition` the `MeshData` was built from
 - [[PR 1446]](https://github.com/parthenon-hpc-lab/parthenon/pull/1446) Die on repeatedly receiving SIGINT
 
 ### Fixed (not changing behavior/API/variables/...)
+- [[PR 1509]](https://github.com/parthenon-hpc-lab/parthenon/pull/1509) Fix an intermittent hang with `do_coalesced_comms=true`: the coalesced info message tag collided with a data message tag, so an early data receive could consume the next info message
 - [[PR 1502]](https://github.com/parthenon-hpc-lab/parthenon/pull/1502) Make Toth & Roe internal prolongation divergence free for non-cubic cells and curvilinear coordinates
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Support coalesced communication with multiple comm lanes (e.g. multigrid with `do_coalesced_comms=true`), fix coalesced communication for partitions that don't communicate with every neighboring rank and for partitions on different grids
 - [[PR 1445]](https://github.com/parthenon-hpc-lab/parthenon/pull/1445) Fix ownership for self-bordering blocks

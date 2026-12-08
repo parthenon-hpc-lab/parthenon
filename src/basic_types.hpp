@@ -1,5 +1,5 @@
 //========================================================================================
-// (C) (or copyright) 2021-2024. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2021-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -10,6 +10,9 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
+
 #ifndef BASIC_TYPES_HPP_
 #define BASIC_TYPES_HPP_
 
@@ -68,7 +71,7 @@ enum class RefinementOp_t { Prolongation, Restriction, None };
 enum class CellLevel : int { coarse = -1, same = 0, fine = 1 };
 // JMM: Not clear this is the best place for this but it minimizes
 // circular dependency nonsense.
-constexpr int NUM_BNDRY_TYPES = 10;
+constexpr int NUM_BNDRY_TYPES = 12;
 enum class BoundaryType : int {
   local,
   nonlocal,
@@ -79,13 +82,39 @@ enum class BoundaryType : int {
   gmg_restrict_send,
   gmg_restrict_recv,
   gmg_prolongate_send,
-  gmg_prolongate_recv
+  gmg_prolongate_recv,
+  // Remesh channels connect blocks of the pre-remesh mesh (senders) to blocks of the
+  // post-remesh mesh (receivers) that overlap them in space
+  remesh_send,
+  remesh_recv
 };
+
+inline constexpr bool IsRemeshTransfer(BoundaryType btype) {
+  return btype == BoundaryType::remesh_send || btype == BoundaryType::remesh_recv;
+}
+
+// Number of values at the front of each communication buffer of btype that are sent
+// even by a null send. Remesh transfers carry the derefinement count of the block and the
+// sparse deallocation count of the variable.
+inline constexpr int BufferMetadataSize(BoundaryType btype) {
+  return IsRemeshTransfer(btype) ? 2 : 0;
+}
+
+// Largest BufferMetadataSize over all boundary types
+inline constexpr int MaxBufferMetadataSize() {
+  int max_size = 0;
+  for (int b = 0; b < NUM_BNDRY_TYPES; ++b) {
+    const int size = BufferMetadataSize(static_cast<BoundaryType>(b));
+    if (size > max_size) max_size = size;
+  }
+  return max_size;
+}
 
 inline constexpr bool IsSender(BoundaryType btype) {
   if (btype == BoundaryType::flxcor_recv) return false;
   if (btype == BoundaryType::gmg_restrict_recv) return false;
   if (btype == BoundaryType::gmg_prolongate_recv) return false;
+  if (btype == BoundaryType::remesh_recv) return false;
   return true;
 }
 
@@ -93,6 +122,7 @@ inline constexpr bool IsReceiver(BoundaryType btype) {
   if (btype == BoundaryType::flxcor_send) return false;
   if (btype == BoundaryType::gmg_restrict_send) return false;
   if (btype == BoundaryType::gmg_prolongate_send) return false;
+  if (btype == BoundaryType::remesh_send) return false;
   return true;
 }
 
@@ -101,6 +131,7 @@ inline constexpr BoundaryType GetAssociatedReceiver(BoundaryType btype) {
   if (btype == BoundaryType::gmg_restrict_send) return BoundaryType::gmg_restrict_recv;
   if (btype == BoundaryType::gmg_prolongate_send)
     return BoundaryType::gmg_prolongate_recv;
+  if (btype == BoundaryType::remesh_send) return BoundaryType::remesh_recv;
   return btype;
 }
 
@@ -109,6 +140,7 @@ inline constexpr BoundaryType GetAssociatedSender(BoundaryType btype) {
   if (btype == BoundaryType::gmg_restrict_recv) return BoundaryType::gmg_restrict_send;
   if (btype == BoundaryType::gmg_prolongate_recv)
     return BoundaryType::gmg_prolongate_send;
+  if (btype == BoundaryType::remesh_recv) return BoundaryType::remesh_send;
   return btype;
 }
 

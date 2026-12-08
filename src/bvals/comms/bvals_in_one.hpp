@@ -3,7 +3,7 @@
 // Copyright(C) 2020 The Parthenon collaboration
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
-// (C) (or copyright) 2020-2024. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2020-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -14,6 +14,8 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
 
 #ifndef BVALS_COMMS_BVALS_IN_ONE_HPP_
 #define BVALS_COMMS_BVALS_IN_ONE_HPP_
@@ -52,6 +54,10 @@ template <BoundaryType bound_type>
 inline TaskStatus SendBoundBufsNoRestrict(std::shared_ptr<MeshData<Real>> &md) {
   return SendBoundBufsWithRestrictOption<bound_type>(md, false);
 }
+
+// Complete once all of the sends of bound_type from md have finished
+template <BoundaryType bound_type>
+TaskStatus SendBoundBufsComplete(std::shared_ptr<MeshData<Real>> &md);
 
 template <BoundaryType bound_type>
 TaskStatus StartReceiveBoundBufs(std::shared_ptr<MeshData<Real>> &md);
@@ -142,12 +148,12 @@ TaskID AddBoundaryExchangeTasks(
 }
 
 // These tasks should not be called in down stream code
-TaskStatus BuildBoundaryBuffers(std::shared_ptr<MeshData<Real>> &md);
-TaskStatus BuildGMGBoundaryBuffers(std::shared_ptr<MeshData<Real>> &md);
-// And this one should only be called AFTER the ones above
-TaskStatus RegisterCoalescedComms(std::shared_ptr<MeshData<Real>> &md);
-TaskStatus RegisterCoalescedCommsGMG(std::shared_ptr<MeshData<Real>> &md);
-TaskStatus RegisterCoalescedComms(Mesh *pmesh);
+// Build the communication buffers of the given boundary types on md, and register them
+// for coalesced comms if enabled
+template <BoundaryType... BTYPES>
+TaskStatus BuildBuffers(std::shared_ptr<MeshData<Real>> &md);
+// Build the halo and flux correction buffers of all of the leaf blocks on this rank
+TaskStatus BuildBoundaryBuffers(Mesh *pmesh);
 } // namespace parthenon
 
 #endif // BVALS_COMMS_BVALS_IN_ONE_HPP_

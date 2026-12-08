@@ -610,7 +610,54 @@ To use coalesced communication, your input must include:
    
    parthenon/mesh/do_coalesced_comms = true
 
-curently by default this is set to ``false``.
+currently by default this is set to ``false``. The communication that moves field data
+from the old to the new blocks during a remesh is coalesced separately, with
+
+.. code::
+
+   parthenon/mesh/do_coalesced_remesh_comms = true
+
+which is also ``false`` by default. Each remesh sets up its communication channels once and
+uses them once, so the cost of setting up the coalesced buffers is not amortized over many
+exchanges as it is for ghost exchange.
+
+Progressing Large Messages
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Large messages (and so most coalesced messages) are usually sent with a rendezvous
+protocol, and some MPI implementations only move them forward while the *sending* rank is
+inside an MPI call. If the sender finishes its part of an exchange and goes on to compute,
+the receiver can wait for the data until the sender next calls MPI. This shows up as long,
+uneven receive times when running across many nodes. Two experimental options target it.
+Both are off by default, and both are only worth trying if receive times are long and the
+MPI implementation has no asynchronous progress of its own.
+
+.. code::
+
+   parthenon/mesh/coalesced_wait_for_sends = true
+
+makes a coalesced receive task (other than for remesh communication) wait, after its
+messages have arrived, until this rank's coalesced sends of the same exchange have
+completed as well. The rank therefore stays in MPI until its own sends are done. A send
+can only complete once the receiving rank posts the matching receive, so this relies on
+all ranks posting the receives of different exchanges in the same order, as Parthenon's
+task lists do.
+
+Alternatively, Parthenon can start a background thread per rank that calls ``MPI_Iprobe``
+in a loop, which gives MPI a chance to progress requests while the main thread computes.
+MPI has to be initialized with ``MPI_THREAD_MULTIPLE`` for this, and that happens before
+the input file is read (reading the input uses MPI-IO), so the thread is configured with
+environment variables rather than input parameters:
+
+- ``PARTHENON_MPI_PROGRESS_US``: if set, start the thread. It sleeps for this many
+  microseconds between calls to ``MPI_Iprobe``. Zero means it yields instead of sleeping.
+- ``PARTHENON_MPI_PROGRESS_CPU``: ``auto`` (the default) pins the thread to the highest
+  CPU in the process affinity mask and removes that CPU from the main thread's mask, so
+  that Kokkos host threads don't share it. ``none`` doesn't pin the thread, and a number
+  pins it to that CPU.
+
+If MPI does not provide ``MPI_THREAD_MULTIPLE``, a warning is printed and no thread is
+started.
 
 Implementation Details
 ~~~~~~~~~~~~~~~~~~~~~~

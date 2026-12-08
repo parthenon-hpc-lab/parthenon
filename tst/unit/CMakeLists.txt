@@ -41,6 +41,7 @@ list(APPEND unit_tests_SOURCES
     test_metadata.cpp
     test_meshblock_data_iterator.cpp
     test_mesh_data.cpp
+    test_mesh_layout.cpp
     test_output_utils.cpp
     test_pararrays.cpp
     test_prolongation.cpp

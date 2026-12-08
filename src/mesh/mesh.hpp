@@ -49,6 +49,7 @@
 #include "kokkos_abstraction.hpp"
 #include "mesh/forest/forest.hpp"
 #include "mesh/forest/forest_topology.hpp"
+#include "mesh/mesh_layout.hpp"
 #include "mesh/meshblock_pack.hpp"
 #include "outputs/io_wrapper.hpp"
 #include "pack/sparse_pack/pack_descriptor.hpp"
@@ -168,6 +169,15 @@ class Mesh {
   int task_collection_timeout_in_seconds;
 
   const bool do_coalesced_comms;
+  const bool do_coalesced_remesh_comms;
+  // Whether communication of boundary type btype uses coalesced messages. Remesh
+  // transfers are configured separately from the other communication.
+  bool UseCoalescedComms(BoundaryType btype) const {
+    return IsRemeshTransfer(btype) ? do_coalesced_remesh_comms : do_coalesced_comms;
+  }
+  // Don't complete a coalesced receive task until this rank's coalesced sends for the
+  // same partition and boundary type have completed
+  const bool coalesced_wait_for_sends;
 
   BlockList_t block_list;
   Packages_t packages;
@@ -492,6 +502,10 @@ class Mesh {
   bool GatherCostListAndCheckBalance();
   void RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput *app_in,
                                        int ntot);
+  std::vector<std::vector<NeighborBlock>>
+  SetRemeshNeighbors_(const BlockList_t &old_blocks, int onbs, int nbs, int nbe,
+                      const MeshLayout &old_layout, const MeshLayout &new_layout,
+                      const MeshLayoutOverlap &overlap);
   void BuildGMGBlockLists(ParameterInput *pin, ApplicationInput *app_in);
   void SetGMGNeighbors();
 

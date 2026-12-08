@@ -102,6 +102,13 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
       do_coalesced_comms{pin->GetOrAddBoolean(
           "parthenon/mesh", "do_coalesced_comms", false,
           "Use coalesced MPI messages for inter-block communication")},
+      do_coalesced_remesh_comms{pin->GetOrAddBoolean(
+          "parthenon/mesh", "do_coalesced_remesh_comms", false,
+          "Use coalesced MPI messages for communication during remeshing")},
+      coalesced_wait_for_sends{pin->GetOrAddBoolean(
+          "parthenon/mesh", "coalesced_wait_for_sends", false,
+          "Keep polling MPI in coalesced receive tasks until this rank's coalesced "
+          "sends have completed")},
       nbuf_add_{pin->GetOrAddInteger(
           "parthenon/mesh", "comm_buffer_chunk_size", -1,
           "Number of comm buffers to allocate when more are required. Default is a "
@@ -1325,26 +1332,18 @@ void Mesh::BuildAndRegisterCommBuffers_() {
   boundary_comm_map.clear();
   pcoalesced_comms->clear();
 
-  // JMM: Estimates about chunk size, pre-allocation, etc., are tuned to
-  // all blocks on a rank, so we use the base partition.
-
-  // TODO(JMM): I don't like that we need to add base with the base
-  // partition here. We shouldn't have to, but I don't know how to fix
-  // it without a refactor.
-  BuildBoundaryBuffers(mesh_data.Add("base", GetBasePartition()));
-  if (do_coalesced_comms) RegisterCoalescedComms(this);
+  BuildBoundaryBuffers(this);
 
   if (multigrid) { // But... multigrid is sufficiently hairy that I'm
                    // going to let LFR figure this one out later.
     for (int gmg_level = GetGMGMinLevel(); gmg_level <= GetGMGMaxLevel(); ++gmg_level) {
       for (auto &partition : GetMultigridBlockPartitions(gmg_level)) {
         auto &mdg = mesh_data.Add("base", partition);
-        BuildBoundaryBuffers(mdg);
-        BuildGMGBoundaryBuffers(mdg);
-        if (do_coalesced_comms) {
-          RegisterCoalescedComms(mdg);
-          RegisterCoalescedCommsGMG(mdg);
-        }
+        BuildBuffers<BoundaryType::any, BoundaryType::flxcor_send,
+                     BoundaryType::flxcor_recv, BoundaryType::gmg_same,
+                     BoundaryType::gmg_prolongate_send, BoundaryType::gmg_prolongate_recv,
+                     BoundaryType::gmg_restrict_send, BoundaryType::gmg_restrict_recv>(
+            mdg);
       }
     }
   }

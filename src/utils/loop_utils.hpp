@@ -28,6 +28,7 @@
 #include "interface/metadata.hpp"
 #include "mesh/domain.hpp" // TODO(JMM): Remove me when possible
 #include "mesh/mesh.hpp"
+#include "mesh/meshblock.hpp"
 
 namespace parthenon {
 
@@ -133,6 +134,12 @@ inline void ForEachBoundary(std::shared_ptr<MD> &md, F func) {
       } else if constexpr (bound == BoundaryType::gmg_prolongate_recv) {
         if (v->IsSet(Metadata::GMGProlongate)) {
           for (auto &nb : GetNeighborsOnCoarserGMGGrid(pmb, md->grid)) {
+            if (func_caller(func, pmb, rc, nb, v) == LoopControl::break_out) return;
+          }
+        }
+      } else if constexpr (IsRemeshTransfer(bound)) {
+        if (IsRemeshedVariable(v)) {
+          for (auto &nb : pmb->GetRemeshNeighbors()) {
             if (func_caller(func, pmb, rc, nb, v) == LoopControl::break_out) return;
           }
         }
