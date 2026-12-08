@@ -128,7 +128,7 @@ void PutSlice(MhdDiagnostics &out, const std::string &name, std::size_t slices,
 template <class Compute>
 Values Work(AnalysisCheckpoint &checkpoint, const std::string &key,
             const std::string &phase, Compute compute) {
-  if (const auto *saved = checkpoint.Find(key)) return *saved;
+  if (const auto *saved = checkpoint.FindRestored(key)) return *saved;
   checkpoint.Report(phase, true);
   auto values = compute();
   checkpoint.Save(key, values);
@@ -1284,9 +1284,11 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
     out.descriptions["mhd_theory_local_frame_axes"] =
         "window,absolute parallel mode,perpendicular mode,moment";
     out.descriptions["mhd_theory_local_radial_axes"] = "window,radial mode,moment";
+    out.descriptions["mhd_theory_local_mean_power_axes"] = "window,moment";
     out.descriptions["mhd_theory_local_window"] =
         "periodic cell-centered separable sine taper, 50% overlap, mean B weighted by "
-        "squared taper; Nyquist planes stored separately; DC retained";
+        "squared taper; subtract squared-taper means before tapering U, B and W; "
+        "Nyquist planes and removed mean power stored separately";
     out.descriptions["mhd_theory_local_normalization"] =
         "per-bin contribution to box-volume mean, squared tapers sum to unity";
     out.labels["mhd_theory_local_spectrum_moments"] = {
@@ -1321,6 +1323,7 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
                data.at("local_unassigned_spectra"));
       PutSlice(out, "local_nyquist_spectra", count, i, {bins, moments},
                data.at("local_nyquist_spectra"));
+      PutSlice(out, "local_mean_power", count, i, {moments}, data.at("local_mean_power"));
       PutSlice(out, "local_window_moments", count, i, {statistics},
                data.at("local_window_moments"));
     }
@@ -1350,10 +1353,11 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
   const auto nm = static_cast<std::size_t>(options.bins + 4), ns = nm - 2;
   std::unique_ptr<Geometry> geometry;
   if (options.geometry) {
-    const auto *saved = checkpoint.Find("theory/geometry");
+    const auto *saved = checkpoint.FindRestored("theory/geometry");
     bool need_geometry = !saved;
     for (std::size_t i = 0; i < no; ++i)
-      need_geometry |= checkpoint.Find("theory/octave/" + std::to_string(i)) == nullptr;
+      need_geometry |=
+          checkpoint.FindRestored("theory/octave/" + std::to_string(i)) == nullptr;
     Values data;
     if (saved) data = *saved;
     if (need_geometry) {

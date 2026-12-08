@@ -197,6 +197,28 @@ struct Taper {
   }
 };
 
+struct Power {
+  double uu = 0, ww = 0, bb = 0, plus = 0, minus = 0, cross = 0;
+
+  KOKKOS_INLINE_FUNCTION
+  void Add(Kokkos::complex<double> u, Kokkos::complex<double> b,
+           Kokkos::complex<double> w, double inverse_ref_rho) {
+    const auto alfven = b * inverse_ref_rho;
+    uu += Kokkos::norm(u);
+    ww += Kokkos::norm(w);
+    bb += Kokkos::norm(b);
+    plus += Kokkos::norm(u + alfven);
+    minus += Kokkos::norm(u - alfven);
+    cross += u.real() * alfven.real() + u.imag() * alfven.imag();
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  Kokkos::Array<double, spectrum_moments> Moments(double rho0) const {
+    return {uu,   0.5 * ww, 0.5 * bb, 0.25 * plus, 0.25 * minus, 0.5 * (uu - bb / rho0),
+            cross};
+  }
+};
+
 KOKKOS_INLINE_FUNCTION
 int Bin(double mode, double width, int count) {
   // Avoid placing exactly axial modes on the wrong side of an integer bin
@@ -227,6 +249,7 @@ AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
   Histogram histogram("windowed local spectra", directional_rows + 2 * bins, shards,
                       spectrum_moments);
   Kokkos::View<double *> coverage("local spectrum window statistics", window_moments);
+  Kokkos::View<double *> mean_power("local spectrum window mean power", spectrum_moments);
   if (windows > 0) {
     const Box3D in{
         {0, 0, 0}, {window - 1, window - 1, window - 1}, {window, window, window}};
@@ -242,6 +265,8 @@ AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
     Field input("local spectrum tapered batch", batch * components * points);
     FourierField spectral("local spectrum Fourier batch", batch * components * modes);
     Kokkos::View<Guide *> guides("local spectrum window axes", batch);
+    Kokkos::View<double *[components]> means("local spectrum weighted window means",
+                                             batch);
     const auto bricks = halo.bricks;
     const auto ghosts = halo.values;
     const Taper taper{window};
@@ -257,7 +282,7 @@ AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
         checkpoint.Report("Local spectrum on rank 0: processed " + std::to_string(first) +
                           "/" + std::to_string(windows) + " windows");
       Kokkos::parallel_for(
-          "Gather and taper local FFT windows", Policy(0, count * points),
+          "Gather local FFT windows", Policy(0, count * points),
           KOKKOS_LAMBDA(std::size_t j) {
             const auto tile = j / points;
             const auto i = j % points;
@@ -268,12 +293,11 @@ AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
               cell[d] = start[d] * hop + inner[d];
               wrapped[d] = cell[d] < side ? cell[d] : cell[d] - side;
             }
-            const auto weight = taper(inner);
             const auto dst = tile * components * points + i;
             if (Contains(local, wrapped)) {
               const auto src = Flat(local, wrapped);
               for (int c = 0; c < components; ++c)
-                input(dst + c * points) = weight * real_fields[c / 3](src + (c % 3) * nr);
+                input(dst + c * points) = real_fields[c / 3](src + (c % 3) * nr);
             } else {
               for (std::size_t b = 0; b < bricks.extent(0); ++b) {
                 if (!Contains(bricks(b).box, cell)) continue;
@@ -281,7 +305,7 @@ AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
                 const auto offset = brick.offset + Flat(brick.box, cell);
                 const auto n = Volume(brick.box);
                 for (int c = 0; c < components; ++c)
-                  input(dst + c * points) = weight * ghosts(offset + c * n);
+                  input(dst + c * points) = ghosts(offset + c * n);
                 return;
               }
               Kokkos::abort("Missing local spectrum window halo cell");
@@ -289,42 +313,78 @@ AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
           });
 
       Kokkos::parallel_for(
-          "Measure local FFT window guides", Teams(count, Kokkos::AUTO),
+          "Measure local FFT window means", Teams(count * components, Kokkos::AUTO),
           KOKKOS_LAMBDA(const Teams::member_type &team) {
-            const auto tile = team.league_rank();
-            const auto start = (std::size_t(tile) * components + 3) * points;
-            double x = 0, y = 0, z = 0, power = 0;
+            const auto component = team.league_rank();
+            const auto start = std::size_t(component) * points;
+            double sum = 0;
             Kokkos::parallel_reduce(
                 Kokkos::TeamThreadRange(team, points),
-                [&](const std::size_t i, double &x, double &y, double &z, double &power) {
+                [&](const std::size_t i, double &sum) {
+                  const auto w = taper(Cell(in, i));
+                  sum += w * w * input(start + i);
+                },
+                sum);
+            Kokkos::single(Kokkos::PerTeam(team), [&] {
+              means(component / components, component % components) = mean_weight * sum;
+            });
+          });
+
+      Kokkos::parallel_for(
+          "Measure local FFT window guide coherence and removed power",
+          Teams(count, Kokkos::AUTO), KOKKOS_LAMBDA(const Teams::member_type &team) {
+            const auto tile = team.league_rank();
+            const auto start = (std::size_t(tile) * components + 3) * points;
+            double power = 0;
+            Kokkos::parallel_reduce(
+                Kokkos::TeamThreadRange(team, points),
+                [&](const std::size_t i, double &power) {
                   const auto w = taper(Cell(in, i));
                   const double bx = input(start + i), by = input(start + points + i);
                   const double bz = input(start + 2 * points + i);
-                  x += w * bx;
-                  y += w * by;
-                  z += w * bz;
-                  power += bx * bx + by * by + bz * bz;
+                  power += w * w * (bx * bx + by * by + bz * bz);
                 },
-                x, y, z, power);
+                power);
             Kokkos::single(Kokkos::PerTeam(team), [&] {
-              const auto mean2 = (x * x + y * y + z * z) * mean_weight * mean_weight;
+              const auto x = means(tile, 3), y = means(tile, 4), z = means(tile, 5);
+              const auto mean2 = x * x + y * y + z * z;
               const auto guide = Kokkos::sqrt(mean2);
-              const auto mean_power = power * mean_weight;
-              const auto coherence = mean_power > 0 ? mean2 / mean_power : 0.;
+              const auto magnetic_power = power * mean_weight;
+              const auto coherence = magnetic_power > 0 ? mean2 / magnetic_power : 0.;
               const bool strong = guide > field_floor;
               const bool usable = strong && coherence >= min_coherence;
               guides(tile) = Guide{};
               if (usable) {
-                const auto inverse_norm = mean_weight / guide;
+                const auto inverse_norm = 1. / guide;
                 guides(tile) = {{x * inverse_norm, y * inverse_norm, z * inverse_norm},
                                 true};
               }
               const double result[]{
                   1.,    double(usable), double(!strong), double(strong && !usable),
-                  guide, mean_power,     coherence};
+                  guide, magnetic_power, coherence};
               for (int c = 0; c < window_moments; ++c)
                 Kokkos::atomic_add(&coverage(c), result[c]);
+
+              Power mean;
+              for (int c = 0; c < 3; ++c)
+                mean.Add(means(tile, c), means(tile, c + 3), means(tile, c + 6),
+                         inverse_ref_rho);
+              const auto moments = mean.Moments(rho0);
+              for (int c = 0; c < spectrum_moments; ++c)
+                Kokkos::atomic_add(&mean_power(c), (volume_fraction / 8.) * moments[c]);
             });
+          });
+      Kokkos::parallel_for(
+          "Subtract weighted window means and taper", Policy(0, count * points),
+          KOKKOS_LAMBDA(std::size_t j) {
+            const auto tile = j / points;
+            const auto i = j % points;
+            const auto weight = taper(Cell(in, i));
+            const auto start = tile * components * points + i;
+            for (int c = 0; c < components; ++c) {
+              auto &value = input(start + c * points);
+              value = weight * (static_cast<double>(value) - means(tile, c));
+            }
           });
       Kokkos::fence();
       fft.ForwardBatch(count * components, input.data(), spectral.data());
@@ -355,27 +415,17 @@ AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
             }
 
             const auto start = tile * components * modes + i;
-            double uu = 0, ww = 0, bb = 0, plus = 0, minus = 0, cross = 0;
+            Power power;
             for (int c = 0; c < 3; ++c) {
               const auto u = spectral(start + c * modes);
               const auto b = spectral(start + (c + 3) * modes);
               const auto w = spectral(start + (c + 6) * modes);
-              const double ur = u.real(), ui = u.imag();
-              const double br = b.real(), bi = b.imag();
-              const double wr = w.real(), wi = w.imag();
-              const double ar = br * inverse_ref_rho, ai = bi * inverse_ref_rho;
-              uu += ur * ur + ui * ui;
-              ww += wr * wr + wi * wi;
-              bb += br * br + bi * bi;
-              plus += (ur + ar) * (ur + ar) + (ui + ai) * (ui + ai);
-              minus += (ur - ar) * (ur - ar) + (ui - ai) * (ui - ai);
-              cross += ur * ar + ui * ai;
+              power.Add({u.real(), u.imag()}, {b.real(), b.imag()}, {w.real(), w.imag()},
+                        inverse_ref_rho);
             }
             const auto weight =
                 volume_fraction * (p[0] == 0 || p[0] * 2 == window ? 1. : 2.);
-            const double values[]{uu,          0.5 * ww,     0.5 * bb,
-                                  0.25 * plus, 0.25 * minus, 0.5 * (uu - bb / rho0),
-                                  cross};
+            const auto values = power.Moments(rho0);
             for (int c = 0; c < spectrum_moments; ++c)
               Kokkos::atomic_add(&histogram(bin, (j / 32) % shards, c),
                                  weight * values[c]);
@@ -393,14 +443,19 @@ AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
         results[row * spectrum_moments + c] += host(row, shard, c);
   std::vector<double> statistics(host_coverage.data(),
                                  host_coverage.data() + window_moments);
+  const auto host_mean =
+      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, mean_power);
+  std::vector<double> means(host_mean.data(), host_mean.data() + spectrum_moments);
   Sum(results.data(), results.size());
   Sum(statistics.data(), statistics.size());
+  Sum(means.data(), means.size());
   const auto unassigned = results.begin() + directional_rows * spectrum_moments;
   const auto nyquist = unassigned + bins * spectrum_moments;
   AnalysisCheckpoint::Values values;
   values.emplace("local_frame_spectra", std::vector<double>(results.begin(), unassigned));
   values.emplace("local_unassigned_spectra", std::vector<double>(unassigned, nyquist));
   values.emplace("local_nyquist_spectra", std::vector<double>(nyquist, results.end()));
+  values.emplace("local_mean_power", std::move(means));
   values.emplace("local_window_moments", std::move(statistics));
   return values;
 }

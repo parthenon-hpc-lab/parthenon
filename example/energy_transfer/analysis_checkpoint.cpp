@@ -1,5 +1,7 @@
 #include "analysis_checkpoint.hpp"
 
+#include <adios2.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -31,8 +33,7 @@
 namespace energy_transfer {
 namespace {
 namespace fs = std::filesystem;
-constexpr std::uint64_t checkpoint_version = 0x455452414e530001;
-constexpr auto signature_attribute = "energy_transfer_checkpoint_signature";
+constexpr std::uint64_t checkpoint_version = 0x455452414e530002;
 
 bool IsRoot() { return parthenon::Globals::my_rank == 0; }
 
@@ -61,13 +62,20 @@ void OnRoot(const std::function<void()> &operation) {
     }
   }
   Broadcast(error);
-  if (!error.empty()) throw std::runtime_error(error);
+  if (!error.empty()) throw CheckpointError(error);
 }
 
-std::string Signature(parthenon::ParameterInput &input, const std::string &source) {
+std::string Signature(parthenon::ParameterInput &input, const std::string &source,
+                      bool low_pass) {
   std::ostringstream result;
   result << checkpoint_version << ' ' << sizeof(parthenon::Real) << ' '
-         << provenance::PARTHENON_GIT_HASH << '\n';
+         << provenance::PARTHENON_GIT_HASH << ' ' << ENERGY_TRANSFER_SOURCE_HASH << '\n';
+  if (low_pass) {
+    const bool forcing = input.GetBoolean("energy_transfer", "compute_FU") ||
+                         (input.DoesParameterExist("energy_transfer", "mhd_forcing") &&
+                          input.GetBoolean("energy_transfer", "mhd_forcing"));
+    result << "low-pass " << forcing << '\n';
+  }
   std::map<std::string, std::string> parameters;
   for (const auto &block : input.GetBlockNames()) {
     if (!source.empty() && block != "energy_transfer" && block != "parthenon/mesh")
@@ -76,6 +84,9 @@ std::string Signature(parthenon::ParameterInput &input, const std::string &sourc
       if (block == "energy_transfer" &&
           (name == "output_file" || name == "output_number" || name == "resume" ||
            name == "checkpoint_interval" || name == "progress_interval"))
+        continue;
+      if (low_pass && block == "energy_transfer" && !name.starts_with("input_") &&
+          name != "low_pass_resolution" && name != "low_pass_cutoff" && name != "gamma")
         continue;
       if (block == "parthenon/mesh" && name == "num_packs") continue;
       parameters.emplace(block + "/" + name, input.GetAsUnresolvedString(block, name));
@@ -99,6 +110,19 @@ std::string Signature(parthenon::ParameterInput &input, const std::string &sourc
              << fs::last_write_time(file).time_since_epoch().count() << '\n';
   }
   return result.str();
+}
+
+bool MatchesLowPass(const fs::path &path, const std::string &signature) {
+  adios2::ADIOS adios;
+  auto io = adios.DeclareIO("CheckLowPassOutput");
+  io.SetEngine("BP5");
+  auto reader = io.Open(path.string(), adios2::Mode::ReadRandomAccess);
+  const auto saved =
+      io.InquireAttribute<std::string>(AnalysisCheckpoint::signature_attribute);
+  const bool matches =
+      reader.Steps() == 1 && saved && saved.Data() == std::vector<std::string>{signature};
+  reader.Close();
+  return matches;
 }
 
 void WriteSize(std::ostream &out, std::uint64_t size) {
@@ -139,7 +163,7 @@ class CheckpointReader {
   }
   bool Empty() const { return input_.empty(); }
   [[noreturn]] static void Invalid() {
-    throw std::runtime_error("Invalid or truncated energy-transfer checkpoint");
+    throw CheckpointError("Invalid or truncated energy-transfer checkpoint");
   }
 
  private:
@@ -192,6 +216,8 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
   std::string saved, completed;
   try {
     OnRoot([&] {
+      if (low_pass_only_ && output_.extension() != ".bp")
+        throw std::runtime_error("low_pass_output must end with .bp");
       if (output_.has_parent_path()) fs::create_directories(output_.parent_path());
       const auto lockfile = output_.string() + ".lock";
       lock_ = open(lockfile.c_str(), O_CREAT | O_RDWR, 0666);
@@ -199,7 +225,27 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
         throw std::system_error(errno, std::generic_category(), "Locking " + lockfile);
       if (!source.empty() && fs::exists(output_) && fs::equivalent(source, output_))
         throw std::runtime_error("Energy-transfer output must differ from its input BP5");
-      signature_ = Signature(input, source);
+      signature_ = Signature(input, source, low_pass_only_);
+      if (low_pass_only_) {
+        if (resume_ && fs::exists(output_)) {
+          bool matches = false;
+          try {
+            matches = MatchesLowPass(output_, signature_);
+          } catch (const std::exception &exception) {
+            throw std::runtime_error(
+                "Cannot read low-pass output " + output_.string() +
+                ". Set energy_transfer/resume=false to replace it. " + exception.what());
+          }
+          if (!matches)
+            throw std::runtime_error(
+                "Existing low-pass output " + output_.string() +
+                " does not match this restriction. Choose another "
+                "low_pass_output or set energy_transfer/resume=false "
+                "to replace it.");
+          completed = "yes";
+        }
+        return;
+      }
       if (resume_ && fs::exists(checkpoint_)) {
         std::ifstream in(checkpoint_, std::ios::binary);
         in.exceptions(std::ios::badbit);
@@ -217,7 +263,7 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
         fs::remove(checkpoint_);
       }
 
-      if (resume_ && !low_pass_only_ && fs::exists(output_) && !replace_output_) {
+      if (resume_ && fs::exists(output_) && !replace_output_) {
         openPMD::Series series(output_.string(), openPMD::Access::READ_ONLY);
         auto it = series.iterations[iteration];
         if (!it.containsAttribute(signature_attribute) ||
@@ -235,7 +281,10 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
     });
     Broadcast(completed);
     complete_ = !completed.empty();
-    Broadcast(saved);
+    if (low_pass_only_)
+      Broadcast(signature_);
+    else
+      Broadcast(saved);
     if (!saved.empty()) {
       CheckpointReader reader(saved);
       reader.Size();
@@ -243,7 +292,7 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
       reader.Size();
       const auto count = reader.Size();
       for (std::uint64_t i = 0; i < count; ++i) {
-        auto &values = units_[reader.String()];
+        auto &values = restored_[reader.String()];
         const auto fields = reader.Size();
         for (std::uint64_t f = 0; f < fields; ++f) {
           auto name = reader.String();
@@ -251,8 +300,8 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
         }
       }
       if (!reader.Empty()) CheckpointReader::Invalid();
-      Report("Restored " + std::to_string(units_.size()) + " completed work units from " +
-                 checkpoint_.string(),
+      Report("Restored " + std::to_string(restored_.size()) +
+                 " completed work units from " + checkpoint_.string(),
              true);
     }
     if (complete_) Report("Analysis already complete in " + output_.string(), true);
@@ -267,22 +316,25 @@ AnalysisCheckpoint::~AnalysisCheckpoint() {
 }
 
 const AnalysisCheckpoint::Values *
-AnalysisCheckpoint::Find(const std::string &unit) const {
-  const auto it = units_.find(unit);
-  return it == units_.end() ? nullptr : &it->second;
+AnalysisCheckpoint::FindRestored(const std::string &unit) const {
+  const auto it = restored_.find(unit);
+  return it == restored_.end() ? nullptr : &it->second;
 }
 
 void AnalysisCheckpoint::Save(const std::string &unit, Values values) {
-  if (!root_ || checkpoint_interval_ == 0) return;
-  units_.insert_or_assign(unit, std::move(values));
-  dirty_ = true;
-  if (std::chrono::duration<double>(Clock::now() - last_checkpoint_).count() >=
-      checkpoint_interval_)
-    Flush();
+  if (checkpoint_interval_ == 0) return;
+  OnRoot([&] {
+    if (restored_.contains(unit) || !pending_.try_emplace(unit, std::move(values)).second)
+      throw std::runtime_error("Duplicate energy-transfer work unit " + unit);
+    dirty_ = true;
+    if (std::chrono::duration<double>(Clock::now() - last_checkpoint_).count() >=
+        checkpoint_interval_)
+      FlushOnRoot();
+  });
 }
 
-void AnalysisCheckpoint::Flush() {
-  if (!root_ || !dirty_) return;
+void AnalysisCheckpoint::FlushOnRoot() try {
+  if (!dirty_) return;
   const auto next = checkpoint_.string() + ".tmp";
   std::ofstream out;
   out.exceptions(std::ios::failbit | std::ios::badbit);
@@ -290,15 +342,18 @@ void AnalysisCheckpoint::Flush() {
   WriteSize(out, checkpoint_version);
   WriteString(out, signature_);
   WriteSize(out, replace_output_);
-  WriteSize(out, units_.size());
-  for (const auto &[key, values] : units_) {
-    WriteString(out, key);
-    WriteSize(out, values.size());
-    for (const auto &[name, array] : values) {
-      WriteString(out, name);
-      WriteSize(out, array.size());
-      out.write(reinterpret_cast<const char *>(array.data()),
-                array.size() * sizeof(double));
+  const auto count = restored_.size() + pending_.size();
+  WriteSize(out, count);
+  for (const auto *units : {&restored_, &pending_}) {
+    for (const auto &[key, values] : *units) {
+      WriteString(out, key);
+      WriteSize(out, values.size());
+      for (const auto &[name, array] : values) {
+        WriteString(out, name);
+        WriteSize(out, array.size());
+        out.write(reinterpret_cast<const char *>(array.data()),
+                  array.size() * sizeof(double));
+      }
     }
   }
   out.close();
@@ -306,9 +361,12 @@ void AnalysisCheckpoint::Flush() {
   fs::rename(next, checkpoint_);
   dirty_ = false;
   last_checkpoint_ = Clock::now();
-  Report("Checkpoint saved " + std::to_string(units_.size()) + " work units to " +
+  Report("Checkpoint saved " + std::to_string(count) + " work units to " +
              checkpoint_.string(),
          true);
+} catch (const std::exception &exception) {
+  throw std::runtime_error("Cannot write energy-transfer checkpoint " +
+                           checkpoint_.string() + ": " + exception.what());
 }
 
 void AnalysisCheckpoint::Report(const std::string &message, bool phase) {
@@ -327,11 +385,31 @@ void AnalysisCheckpoint::Report(const std::string &message, bool phase) {
 void AnalysisCheckpoint::Publish(
     const std::function<void(const std::string &, const std::string &)> &write) {
   OnRoot([&] {
-    Flush();
+    FlushOnRoot();
     Report("Writing BP5 output " + output_.string(), true);
     fs::remove_all(staging_);
     fs::create_directory(staging_);
     write((staging_ / pattern_.filename()).string(), signature_);
+    if (replace_output_) fs::remove_all(output_);
+    fs::rename(staging_ / output_.filename(), output_);
+    fs::remove(staging_);
+    fs::remove(checkpoint_);
+    Report("Completed " + output_.string(), true);
+  });
+}
+
+void AnalysisCheckpoint::PublishLowPass(
+    const std::function<void(const std::string &, const std::string &)> &write) {
+  OnRoot([&] {
+    Report("Writing low-pass input " + output_.string(), true);
+    fs::remove_all(staging_);
+    fs::create_directory(staging_);
+  });
+  write((staging_ / output_.filename()).string(), signature_);
+#ifdef MPI_PARALLEL
+  PARTHENON_MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
+#endif
+  OnRoot([&] {
     if (replace_output_) fs::remove_all(output_);
     fs::rename(staging_ / output_.filename(), output_);
     fs::remove(staging_);

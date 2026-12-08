@@ -72,7 +72,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, parthenon::Real cu
                   const Field &rho, const Field &velocity, const Field &magnetic,
                   const Field &pressure, const Field &acceleration, double length,
                   double gamma, double time, const SnapshotIdentity &identity,
-                  AnalysisCheckpoint *checkpoint = nullptr);
+                  const std::string &signature, AnalysisCheckpoint &checkpoint);
 
 } // namespace energy_transfer
 

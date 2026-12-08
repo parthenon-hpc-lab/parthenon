@@ -91,6 +91,9 @@ def local_spectrum_summary(attrs, data, spectrum, tolerance):
     labels = attrs[P + "local_spectrum_moments"]
     expected = np.array([spectrum[name].sum() for name in labels])
     actual = directional + unassigned + nyquist
+    mean_power = data.get(D + "local_mean_power")
+    if mean_power is not None:
+        actual += mean_power
     scale = np.maximum(1.0, np.abs(expected))
     error = np.abs(actual - expected) / scale
     if np.max(error) >= tolerance:
@@ -106,7 +109,7 @@ def local_spectrum_summary(attrs, data, spectrum, tolerance):
         + windows["low_coherence_count"],
         windows["count"],
     )
-    return {
+    summary = {
         "window_cells": side,
         "mode_edges": attrs[P + "local_mode_edges"],
         "native_mode_spacing": np.atleast_1d(attrs[P + "local_native_mode_spacing"]),
@@ -118,6 +121,9 @@ def local_spectrum_summary(attrs, data, spectrum, tolerance):
         "nyquist_power_fraction": divide(nyquist, actual),
         "max_scaled_parseval_residual": error.max(axis=1),
     }
+    if mean_power is not None:
+        summary["mean_power_fraction"] = divide(mean_power, actual)
+    return summary
 
 
 def summarize(attrs, data, upper_mode):
@@ -439,7 +445,8 @@ def plot_local_spectra(attrs, data, path):
                     shading="flat",
                 )
         if positive.size:
-            fig.colorbar(image, ax=grid[:, col], label="Energy per cell per bin")
+            kind = "Fluctuation energy" if D + "local_mean_power" in data else "Energy"
+            fig.colorbar(image, ax=grid[:, col], label=f"{kind} per cell per bin")
     fig.savefig(path, dpi=180)
     plt.close(fig)
 

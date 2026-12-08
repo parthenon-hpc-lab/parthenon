@@ -1,9 +1,9 @@
 #include <array>
 #include <cmath>
-#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -44,13 +44,17 @@ int main(int argc, char *argv[]) {
   }
 
   pman.ParthenonInitPackagesAndMesh();
-  {
+  int result = 0;
+  try {
     EnergyTransferDriver driver(pman.pinput.get(), pman.app_input.get(),
                                 pman.pmesh.get());
     driver.Execute();
+  } catch (const energy_transfer::CheckpointError &exception) {
+    if (parthenon::Globals::my_rank == 0) std::cerr << exception.what() << '\n';
+    result = 1;
   }
   pman.ParthenonFinalize();
-  return 0;
+  return result;
 }
 
 Packages_t ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
@@ -290,7 +294,7 @@ static void CrossScaleFlux(parthenon::FFTManager *fft_mgr,
   // At the first/last edge one side is empty, so both endpoint fluxes are zero.
   for (std::size_t s = 1; s + 1 < edges.size(); ++s) {
     const auto key = name + "/" + std::to_string(s);
-    if (checkpoint.Find(key)) continue;
+    if (checkpoint.FindRestored(key)) continue;
     checkpoint.Report(name + " cutoff " + std::to_string(s) + "/" +
                       std::to_string(edges.size() - 2));
     ShellFilter(fft_mgr, 3, FT_field, FT_scratch, low, edges.front(), edges[s]);
@@ -321,8 +325,8 @@ static void CrossScaleFlux(parthenon::FFTManager *fft_mgr,
         },
         sums[0], sums[1]);
 #ifdef MPI_PARALLEL
-    PARTHENON_MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, sums.data(), 2, MPI_DOUBLE, MPI_SUM,
-                                    MPI_COMM_WORLD));
+    PARTHENON_MPI_CHECK(
+        MPI_Allreduce(MPI_IN_PLACE, sums.data(), 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD));
 #endif
     flux(s, 0) = sums[0];
     flux(s, 1) = sums[1];
@@ -428,11 +432,17 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   const auto low_pass_output =
       low_pass_resolution > 0 ? pinput->GetString("energy_transfer", "low_pass_output")
                               : std::string();
+  const auto low_pass_cutoff =
+      low_pass_resolution > 0 ? pinput->GetOrAddReal("energy_transfer", "low_pass_cutoff",
+                                                     0.5 * low_pass_resolution)
+                              : Real(0);
   AnalysisCheckpoint checkpoint(*pinput, input_file,
                                 low_pass_only ? low_pass_output : output_file,
                                 output_number, low_pass_only);
-  if (checkpoint.Complete() || (low_pass_only && checkpoint.Find("low-pass") &&
-                                std::filesystem::exists(low_pass_output))) {
+  std::optional<AnalysisCheckpoint> restriction;
+  if (!low_pass_only && low_pass_resolution > 0)
+    restriction.emplace(*pinput, input_file, low_pass_output, output_number, true);
+  if (checkpoint.Complete() && (!restriction || restriction->Complete())) {
     Driver::PostExecute(DriverStatus::complete);
     return DriverStatus::complete;
   }
@@ -463,8 +473,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   const Real two_pi_over_L = 2.0 * M_PI / Lx;
 
   // Build shell edges
-  PARTHENON_REQUIRE_THROWS(num_shells > 0,
-                           "energy_transfer/num_shells must be positive");
+  PARTHENON_REQUIRE_THROWS(num_shells > 0, "energy_transfer/num_shells must be positive");
   const int log_shells_per_octave =
       binning == "log"
           ? pinput->GetOrAddInteger("energy_transfer", "log_shells_per_octave", 4)
@@ -822,19 +831,20 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     }
   }
 
-  if (low_pass_resolution > 0 &&
-      (!checkpoint.Find("low-pass") || !std::filesystem::exists(low_pass_output))) {
-    checkpoint.Report("Writing low-pass input " + low_pass_output, true);
-    energy_transfer::WriteLowPass(
-        *FFTMgr, low_pass_resolution,
-        pinput->GetOrAddReal("energy_transfer", "low_pass_cutoff",
-                             0.5 * low_pass_resolution),
-        low_pass_output, read_from_file ? input_file : "mesh fields", rho_flat, vel_flat,
-        mag_flat, pres_flat, acc_flat, Lx, gamma, input_time, identity, &checkpoint);
-    checkpoint.Save("low-pass", {});
-    checkpoint.Flush();
+  if (low_pass_resolution > 0) {
+    auto &low_pass = low_pass_only ? checkpoint : *restriction;
+    if (!low_pass.Complete()) {
+      low_pass.PublishLowPass([&](const std::string &filename,
+                                  const std::string &signature) {
+        energy_transfer::WriteLowPass(
+            *FFTMgr, low_pass_resolution, low_pass_cutoff, filename,
+            read_from_file ? input_file : "mesh fields", rho_flat, vel_flat, mag_flat,
+            pres_flat, acc_flat, Lx, gamma, input_time, identity, signature, low_pass);
+      });
+    }
+    restriction.reset();
   }
-  if (low_pass_only) {
+  if (low_pass_only || checkpoint.Complete()) {
     Driver::PostExecute(DriverStatus::complete);
     return DriverStatus::complete;
   }
@@ -874,7 +884,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       UBTbA_matrix, UBTbC_matrix, BUPbb_matrix, UBPbb_matrix, PU_matrix,  FU_matrix};
   bool shell_work = false;
   for (int q = 0; compute_shell_transfers && q < n_shells; ++q) {
-    const auto *saved = checkpoint.Find("legacy/" + std::to_string(q));
+    const auto *saved = checkpoint.FindRestored("legacy/" + std::to_string(q));
     shell_work |= saved == nullptr;
     if (!saved) continue;
     for (const auto &matrix : matrices) {
@@ -892,7 +902,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     Kokkos::deep_copy(flux, 0.0);
     bool missing = false;
     for (std::size_t s = 1; s + 1 < shell_edges.size(); ++s) {
-      const auto *saved = checkpoint.Find(name + "/" + std::to_string(s));
+      const auto *saved = checkpoint.FindRestored(name + "/" + std::to_string(s));
       missing |= saved == nullptr;
       if (!saved) continue;
       for (int t = 0; t < 3; ++t)
@@ -906,7 +916,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
   const bool fft_W = (shell_work && need_FT_W) || flux_w_work;
   // Compute W only for unfinished transfers, fluxes, or spectra.
-  if (fft_W || (compute_spec_W && !checkpoint.Find("spectrum/W")))
+  if (fft_W || (compute_spec_W && !checkpoint.FindRestored("spectrum/W")))
     parthenon::par_for(
         "ComputeW", std::size_t(0), fft_size_inbox - 1,
         KOKKOS_LAMBDA(const std::size_t idx) {
@@ -1050,7 +1060,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   if (shell_work) checkpoint.Report("Computing legacy donor columns", true);
   for (int q = 0; shell_work && q < n_shells; q++) {
     const auto key = "legacy/" + std::to_string(q);
-    if (checkpoint.Find(key)) continue;
+    if (checkpoint.FindRestored(key)) continue;
     const Real Q_low = shell_edges[q];
     const Real Q_high = shell_edges[q + 1];
 
@@ -1482,16 +1492,16 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       }
 
     } // end K loop
+    AnalysisCheckpoint::Values column;
     if (write_output) {
-      AnalysisCheckpoint::Values column;
       for (const auto &matrix : matrices) {
         if (matrix.extent(0) == 0) continue;
         auto &values = column[matrix.KokkosView().label()];
         for (int k = 0; k < n_shells; ++k)
           values.push_back(matrix(k, q));
       }
-      checkpoint.Save(key, std::move(column));
     }
+    checkpoint.Save(key, std::move(column));
   } // end Q loop
 
   // Calculate and retain each globally reduced spectrum independently.
@@ -1499,7 +1509,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   auto spectrum = [&](const std::string &field, const energy_transfer::Field &data,
                       int components, HostSpectrum &host) {
     const auto key = "spectrum/" + field;
-    if (const auto *saved = checkpoint.Find(key)) {
+    if (const auto *saved = checkpoint.FindRestored(key)) {
       if (write_output) {
         const auto &values = saved->at("bins");
         host = HostSpectrum(field, values.size() / 3, 3);
@@ -1511,6 +1521,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     }
     checkpoint.Report("Computing " + field + " spectrum", true);
     auto reduced = parthenon::utils::fft::CalcSpectrum(pmesh, data, components);
+    AnalysisCheckpoint::Values unit;
     if (write_output) {
       host = reduced.GetHostMirrorAndCopy();
       std::vector<double> values;
@@ -1518,10 +1529,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       for (std::size_t i = 0; i < host.extent(0); ++i)
         for (int c = 0; c < 3; ++c)
           values.push_back(host(i, c));
-      AnalysisCheckpoint::Values unit;
       unit.emplace("bins", std::move(values));
-      checkpoint.Save(key, std::move(unit));
     }
+    checkpoint.Save(key, std::move(unit));
     return true;
   };
   HostSpectrum spectra_u_h, spectra_rho_h, spectra_w_h, spectra_b_h;
@@ -1577,7 +1587,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
     auto it = series.iterations[static_cast<uint64_t>(output_number)];
     it.open();
-    it.setAttribute("energy_transfer_checkpoint_signature", signature);
+    it.setAttribute(AnalysisCheckpoint::signature_attribute, signature);
     it.setAttribute("shell_edges", shell_edges);
     it.setAttribute("n_shells", n_shells);
     it.setAttribute("binning", binning);
@@ -1683,20 +1693,20 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       write_matrix("FU", FU_matrix);
     }
 
-    auto write_vector_from_matrix =
-        [](openPMD::MeshRecordComponent comp,
-           const parthenon::HostArray2D<TransferReal> &matrix, int idx) {
-          const auto num_bins = matrix.extent(0);
-          auto outdata = std::make_shared<TransferReal[]>(num_bins);
-          for (std::size_t i = 0; i < num_bins; i++) {
-            outdata[i] = matrix(i, idx);
-          }
+    auto write_vector_from_matrix = [](openPMD::MeshRecordComponent comp,
+                                       const parthenon::HostArray2D<TransferReal> &matrix,
+                                       int idx) {
+      const auto num_bins = matrix.extent(0);
+      auto outdata = std::make_shared<TransferReal[]>(num_bins);
+      for (std::size_t i = 0; i < num_bins; i++) {
+        outdata[i] = matrix(i, idx);
+      }
 
-          openPMD::Extent extent = {static_cast<uint64_t>(num_bins)};
-          comp.resetDataset(
-              openPMD::Dataset(openPMD::determineDatatype<TransferReal>(), extent));
-          comp.storeChunk(std::move(outdata), {0}, extent);
-        };
+      openPMD::Extent extent = {static_cast<uint64_t>(num_bins)};
+      comp.resetDataset(
+          openPMD::Dataset(openPMD::determineDatatype<TransferReal>(), extent));
+      comp.storeChunk(std::move(outdata), {0}, extent);
+    };
 
     if (compute_spec_U || compute_spec_rho || compute_spec_W || compute_spec_B) {
       it.setAttribute("spec_binning",

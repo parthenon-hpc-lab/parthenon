@@ -624,21 +624,31 @@ following controls belong to `<energy_transfer>` and times are in seconds.
 | `resume` | true | Restore an existing checkpoint or exit successfully when the requested BP5 output is already complete. Use false to start a fresh calculation and replace that output. |
 
 During analysis, the restart file is named after the output iteration,
-for example `transfer.00000.bp.checkpoint`. Rank 0 writes a temporary file
-and renames it over the previous checkpoint. A checkpoint includes
-completed donor columns, direct flux cutoffs, spectra, MHD setup diagnostics,
-and individual mediator–donor combinations. A job interrupted inside a work
-unit starts that unit again. The low-pass export is a separate work unit
-whose progress is reported per field.
+for example `transfer.00000.bp.checkpoint`. All ranks decide which work to
+skip from the same set of restored results. Rank 0 retains new reduced
+results, writes a temporary file, and renames it over the previous checkpoint.
+A write error is reported to all ranks at the work-unit boundary. Checkpoints
+include donor columns, direct flux cutoffs, spectra, MHD setup diagnostics,
+mediator–donor combinations, and completed theory products such as individual
+local FFT window widths. An interruption inside a work unit restarts that unit.
 
 Restart with the same analysis settings and output path. The file-based
 reader checks the source BP5 path, file sizes and modification times, and
-the recorded settings, code revision, and precision. MPI rank counts and
+the recorded settings, code revision, analysis and FFT source fingerprint,
+and precision. MPI rank counts and
 MeshBlock sizes may change for the same file-backed grid. The analysis
 rebuilds the FFT inputs needed by the missing work. Once results are
 complete, it stages and publishes the usual openPMD BP5 and removes the
-restart file. Outputs made by earlier versions lack the restart signature.
-Use a new output name or explicitly set `resume = false` for those files.
+restart file. Checkpoints and completed analysis outputs from earlier versions
+require a new output name or `resume = false`.
+
+For `low_pass_output`, rank 0 reads the BP5 restriction signature and shares
+the reuse decision. This works with `checkpoint_interval = 0`. An absent
+restricted snapshot is regenerated, including when a combined job's transfer
+output is already complete. All ranks write their subdomains into a staging
+directory. Rank 0 publishes the closed BP5 output after all writers finish.
+Use a new path or `resume = false` when the existing file lacks the matching
+restriction signature. Progress is reported per field during restriction.
 
 ### MHD theory diagnostics
 

@@ -8,7 +8,28 @@ import tempfile
 
 import numpy as np
 
+from test_checkpoint import interrupt
 from test_mhd import deck, read_output, run, write_input
+
+
+def moment_power(u, b, w, rho0):
+    b0 = b / np.sqrt(rho0)
+    u2, B2, w2, b02, zplus2, zminus2 = [
+        (np.abs(f) ** 2).sum(axis=0) for f in (u, b, w, b0, u + b0, u - b0)
+    ]
+    cross = (u.conj() * b0).real.sum(axis=0)
+    return np.stack(
+        [
+            u2,
+            0.5 * w2,
+            0.5 * B2,
+            0.25 * zplus2,
+            0.25 * zminus2,
+            0.5 * (u2 - b02),
+            cross,
+        ],
+        axis=-1,
+    )
 
 
 def oracle(rho, velocity, magnetic, side, edges, minimum, floor):
@@ -18,9 +39,12 @@ def oracle(rho, velocity, magnetic, side, edges, minimum, floor):
     result = np.zeros((bins, bins, 7))
     unassigned, nyquist = np.zeros((2, bins, 7))
     counts = np.zeros(7)
+    mean_power = np.zeros(7)
 
     taper_1d = np.sin(np.pi * (np.arange(side) + 0.5) / side)
     taper = taper_1d[:, None, None] * taper_1d[None, :, None] * taper_1d[None, None, :]
+    weight = taper**2
+    rho0 = rho.mean()
     kz, ky, kx = np.meshgrid(*(np.fft.fftfreq(side) * n,) * 3, indexing="ij")
     wave = np.stack((kx, ky, kz))
     radius2 = (wave**2).sum(axis=0)
@@ -37,9 +61,12 @@ def oracle(rho, velocity, magnetic, side, edges, minimum, floor):
     for start in product(range(0, n, side // 2), repeat=3):
         indices = [(i + np.arange(side)) % n for i in start]
         patch = (slice(None), *np.ix_(*indices))
-        b = magnetic[patch]
-        mean = (b * taper**2).sum(axis=(1, 2, 3)) / (taper**2).sum()
-        b2 = (b**2 * taper**2).sum() / (taper**2).sum()
+        u, b, weighted = velocity[patch], magnetic[patch], w[patch]
+        means = [
+            (f * weight).sum(axis=(1, 2, 3)) / weight.sum() for f in (u, b, weighted)
+        ]
+        mean = means[1]
+        b2 = (b**2 * weight).sum() / weight.sum()
         strength = np.linalg.norm(mean)
         coherence = strength**2 / b2 if b2 > 0 else 0
         strong = strength > floor
@@ -54,28 +81,13 @@ def oracle(rho, velocity, magnetic, side, edges, minimum, floor):
             coherence,
         ]
 
-        u_fft, b_fft, w_fft = (
-            np.fft.fftn(field * taper, axes=(-3, -2, -1)) / side**3
-            for field in (velocity[patch], b, w[patch])
-        )
-        b0 = b_fft / np.sqrt(rho.mean())
-        u2, B2, w2, b02, zplus2, zminus2 = [
-            (np.abs(f) ** 2).sum(axis=0)
-            for f in (u_fft, b_fft, w_fft, b0, u_fft + b0, u_fft - b0)
+        transformed = [
+            np.fft.fftn((field - avg[:, None, None, None]) * taper, axes=(-3, -2, -1))
+            / side**3
+            for field, avg in zip((u, b, weighted), means)
         ]
-        cross = (u_fft.conj() * b0).real.sum(axis=0)
-        values = (side / n) ** 3 * np.stack(
-            [
-                u2,
-                0.5 * w2,
-                0.5 * B2,
-                0.25 * zplus2,
-                0.25 * zminus2,
-                0.5 * (u2 - b02),
-                cross,
-            ],
-            axis=-1,
-        )
+        values = (side / n) ** 3 * moment_power(*transformed, rho0)
+        mean_power += weight.sum() / n**3 * moment_power(*means, rho0)
         np.add.at(nyquist, radius[aliased], values[aliased])
         if usable:
             par = np.abs(np.einsum("i,ijkl->jkl", mean / strength, wave))
@@ -92,6 +104,7 @@ def oracle(rho, velocity, magnetic, side, edges, minimum, floor):
         "local_frame_spectra": result,
         "local_unassigned_spectra": unassigned,
         "local_nyquist_spectra": nyquist,
+        "local_mean_power": mean_power,
         "local_window_moments": counts,
     }
 
@@ -132,7 +145,7 @@ def main():
             check = root / label
             settings = deck(
                 n,
-                (n, n // 2, n // 2),
+                (n // 2, n, n // 2),
                 input_file=source,
                 mhd_theory="true",
                 mhd_theory_only="true",
@@ -161,7 +174,10 @@ def main():
                 nyquist = data["theory_local_nyquist_spectra"][i].sum(axis=0)
                 spectrum = data["theory_spectra"].sum(axis=0)[2:9]
                 np.testing.assert_allclose(
-                    frame + unassigned + nyquist, spectrum, rtol=tol, atol=tol
+                    frame + unassigned + nyquist + data["theory_local_mean_power"][i],
+                    spectrum,
+                    rtol=tol,
+                    atol=tol,
                 )
                 if label == "rotating_fold":
                     assert frame[0] > 0
@@ -178,6 +194,49 @@ def main():
             print(
                 f"PASS {label}: Parseval, window FFT binning and MPI halos ({args.ranks} rank(s))"
             )
+            if label == "rotating_fold":
+                resumed = root / "resumed_local"
+                restart_settings = settings + "checkpoint_interval = 1e-9\n"
+                interrupt(args.executable, resumed, args.ranks, restart_settings, 4)
+                run(args.executable, resumed, args.ranks, restart_settings)
+                restart_log = (resumed / "run.log").read_text()
+                assert "Restored " in restart_log
+                assert "Computing local spectra with 8-cell windows" not in restart_log
+                _, restored = read_output(resumed / "transfer.%05T.bp")
+                for key in data:
+                    if key.startswith("theory_local_"):
+                        np.testing.assert_allclose(
+                            restored[key], data[key], rtol=tol, atol=tol
+                        )
+
+        # A constant oblique guide and flow contain no fluctuations. All seven
+        # moments, including signed cross helicity, belong to the removed mean.
+        u0, b0, density = np.array([0.75, -0.5, 0.25]), np.array([1.0, 2.0, -1.0]), 1.25
+        constant = root / "uniform.bp"
+        write_input(
+            constant,
+            np.full_like(rho, density),
+            u0[:, None, None, None] + zeros,
+            b0[:, None, None, None] + zeros,
+            pressure,
+        )
+        check = root / "uniform"
+        run(
+            args.executable,
+            check,
+            args.ranks,
+            settings.replace(str(source), str(constant)),
+        )
+        _, uniform = read_output(check / "transfer.%05T.bp")
+        for key in ("frame_spectra", "unassigned_spectra", "nyquist_spectra"):
+            np.testing.assert_allclose(
+                uniform["theory_local_" + key], 0, atol=tol**2, rtol=0
+            )
+        expected = moment_power(u0, b0, np.sqrt(density) * u0, density)
+        for row in uniform["theory_local_mean_power"]:
+            np.testing.assert_allclose(row, expected, rtol=tol, atol=tol)
+        assert np.all(uniform["theory_local_window_moments"][:, 1] > 0)
+        print("PASS uniform oblique fields: no taper leakage and analytic mean power")
 
 
 if __name__ == "__main__":

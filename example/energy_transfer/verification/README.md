@@ -72,17 +72,22 @@ The largest required normalized residual on the native cases was
 | Density, velocity divergence, and magnetic projection sensitivity | Raw, projected, and frozen-density snapshots | [Density and projection](density-and-projection.md) |
 | Fourier restriction, Nyquist convention, aliasing, and resolution | Manufactured restriction, (64³), (128³), and native (512³) | [Resolution and numerics](resolution-and-numerics.md) |
 | First-cell sampling and paired legacy/MHD exports | Manufactured CPU/CUDA, CUDA at 512³ and 256³ | [Stride sampling](stride-sampling.md) |
-| Interrupted analysis and reuse of completed output | Manufactured CPU/CUDA, CUDA at 256³ | [Checkpoint and restart](checkpoint-restart.md) |
+| Interrupted analysis, checkpoint failures, rank-count changes, and low-pass BP5 reuse | Manufactured CPU/CUDA and earlier CUDA restart at 256³ | [Checkpoint and restart](checkpoint-restart.md) |
 | Snapshot state, spectra, reference-density Elsässer power, and forcing | Manufactured CPU/CUDA and common-cutoff CUDA at 64³ and 128³ | [Theory state and forcing](theory-state.md) |
 | Mach-conditioned work and decomposition across mediators | Manufactured CPU/CUDA, including restart, and common-cutoff CUDA at 64³ and 128³ | [Theory work and mediator closure](theory-work.md) |
 | Local guide estimators, alignment, polarity, and magnetic geometry | Manufactured CPU/CUDA and common-cutoff CUDA at 64³ and 128³ | [Theory guide-field checks](theory-guide.md) |
-| Windowed local parallel/perpendicular spectra and conservation of power | Manufactured rotating folds and zero field, MPI halo and FFT checks | [Local spectrum](local-spectrum.md) |
+| Windowed local parallel/perpendicular fluctuation spectra, mean-power closure, and restart | Manufactured rotating folds, zero field and uniform oblique field, plus the 128³ low-pass reference on CUDA | [Local spectrum](local-spectrum.md) |
 | CPU/GPU agreement and native resource use | CPU/CUDA on restricted grids, CUDA on the native grid | [CPU/GPU agreement](cpu-gpu.md) |
 | Recovery of pair transfers from mediator sums | Manufactured and restricted inputs with complete mediator coverage | [Mediator sums](mediators.md) |
 | Isolated inverse-density contributions in tension and pressure | Manufactured and projected restricted inputs | [Inverse-density coefficient](inverse-density.md) |
 
 ## Findings to carry forward
 
+- The local spectra separate window-mean energy from fluctuations. In the
+  128³ pilot, the means contain about 80% of the kinetic and 26% of the
+  magnetic energy for 16-cell windows. The fraction in the means decreases
+  with window size. Compare local spectra using the same window convention.
+  [Local spectrum verification](local-spectrum.md)
 - The reference snapshot has RMS Mach number 0.422 and RMS density contrast
   9.40%. About 0.229% of cells are locally supersonic, with a maximum Mach
   number of 1.48. The longitudinal velocity fraction is about 1.05% after

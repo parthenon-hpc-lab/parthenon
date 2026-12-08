@@ -84,6 +84,70 @@ def read(path):
     return arrays
 
 
+def expect_failure(executable, directory, ranks, settings, message):
+    directory.mkdir(exist_ok=True)
+    (directory / "input").write_text(settings)
+    command = [str(executable), "-i", "input"]
+    if ranks > 1:
+        command = ["mpiexec", "-n", str(ranks), *command]
+    result = subprocess.run(
+        command,
+        cwd=directory,
+        env=dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=45,
+    )
+    assert result.returncode != 0 and message in result.stdout, result.stdout
+
+
+def check_low_pass(executable, root, ranks, source, n):
+    directory = root / "restrict"
+    output = directory / "coarse.bp"
+    settings = deck(
+        n,
+        (n, n // 2, n // 2),
+        input_file=source,
+        low_pass_only="true",
+        low_pass_resolution=n // 2,
+        low_pass_cutoff=6,
+        low_pass_output=output,
+        checkpoint_interval=0,
+    )
+    run(executable, directory, ranks, settings)
+    times = {path: path.stat().st_mtime_ns for path in output.iterdir()}
+    run(executable, directory, ranks, settings)
+    assert "Analysis already complete" in (directory / "run.log").read_text()
+    assert times == {path: path.stat().st_mtime_ns for path in output.iterdir()}
+    assert not output.with_suffix(".bp.checkpoint").exists()
+
+    changed = settings.replace("low_pass_cutoff = 6", "low_pass_cutoff = 7")
+    expect_failure(
+        executable, directory, ranks, changed, "does not match this restriction"
+    )
+    assert times == {path: path.stat().st_mtime_ns for path in output.iterdir()}
+    run(executable, directory, ranks, changed + "resume = false\n")
+    run(executable, directory, ranks, changed)
+    assert "Analysis already complete" in (directory / "run.log").read_text()
+
+    # A combined job can reuse the same restricted snapshot. If it disappears
+    # later, regenerate it while preserving the completed transfer result.
+    combined = changed.replace("low_pass_only = true", "low_pass_only = false")
+    run(executable, directory, ranks, combined)
+    log = (directory / "run.log").read_text()
+    assert f"Analysis already complete in {output}" in log
+    assert "Writing low-pass input" not in log
+    final = directory / "transfer.00000.bp"
+    final_times = {path: path.stat().st_mtime_ns for path in final.iterdir()}
+    output.rename(directory / "coarse-original.bp")
+    run(executable, directory, ranks, combined)
+    assert output.exists()
+    assert "Writing low-pass input" in (directory / "run.log").read_text()
+    assert final_times == {path: path.stat().st_mtime_ns for path in final.iterdir()}
+    print("PASS signed low-pass reuse with checkpoints disabled, and mismatch handling")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=lambda p: Path(p).resolve())
@@ -118,12 +182,43 @@ def main():
         reference = root / "reference"
         run(args.executable, reference, args.ranks, settings)
         resumed = root / "resumed"
+        checkpoint = resumed / "transfer.00000.bp.checkpoint"
         # Interrupt within MHD donor work, mediator work, legacy donor work,
         # and after the first spectrum of the last phase.
         for minimum_units in (3, 7, 18, 21):
-            log = interrupt(
-                args.executable, resumed, args.ranks, settings, minimum_units
-            )
+            ranks = 1 if minimum_units == 3 else args.ranks
+            log = interrupt(args.executable, resumed, ranks, settings, minimum_units)
+            if minimum_units == 3:
+                saved = checkpoint.read_bytes()
+                expect_failure(
+                    args.executable,
+                    resumed,
+                    args.ranks,
+                    settings.replace("num_shells = 4", "num_shells = 5"),
+                    "does not match this analysis",
+                )
+                checkpoint.write_bytes(saved[:-1])
+                expect_failure(
+                    args.executable,
+                    resumed,
+                    args.ranks,
+                    settings,
+                    "Invalid or truncated energy-transfer checkpoint",
+                )
+                checkpoint.write_bytes(saved)
+                # Block the temporary write on rank 0 while preserving the previous file.
+                blocked = checkpoint.with_suffix(".checkpoint.tmp")
+                blocked.unlink(missing_ok=True)
+                blocked.mkdir()
+                expect_failure(
+                    args.executable,
+                    resumed,
+                    args.ranks,
+                    settings,
+                    "Cannot write energy-transfer checkpoint",
+                )
+                assert checkpoint.read_bytes() == saved
+                blocked.rmdir()
             if minimum_units != 3:
                 assert "Restored " in log, log
             if minimum_units >= 7:
@@ -156,6 +251,7 @@ def main():
         assert "Analysis already complete" in (resumed / "run.log").read_text()
         assert times == {path: path.stat().st_mtime_ns for path in output.iterdir()}
         print("PASS completed result is reused and untouched")
+        check_low_pass(args.executable, root, args.ranks, source, n)
 
 
 if __name__ == "__main__":

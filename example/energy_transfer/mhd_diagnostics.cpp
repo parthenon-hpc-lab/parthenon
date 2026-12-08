@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <filesystem>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -235,7 +234,6 @@ void ExportMatrices(MhdDiagnostics &out, Columns &matrices, int n) {
     out.datasets.emplace("mhd_flux_" + name, MhdDataset{{size + 1}, std::move(flux)});
   }
 }
-
 
 void ValidateInput(const SpectralOperators &ops, const Field &rho,
                    const Field &pressure) {
@@ -650,7 +648,7 @@ class TransferAnalysis {
       bool filtered = false;
       for (std::size_t q = 0; q < q_indices.size(); ++q) {
         const auto key = TriadKey(p_indices[p], q_indices[q]);
-        if (checkpoint.Find(key)) continue;
+        if (checkpoint.FindRestored(key)) continue;
         checkpoint.Report("MHD mediator " + std::to_string(p + 1) + "/" +
                           std::to_string(p_indices.size()) + ", donor " +
                           std::to_string(q + 1) + "/" + std::to_string(q_indices.size()));
@@ -889,7 +887,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
     out.mediators.clear();
     out.mediator_donors.clear();
   }
-  const auto *setup = checkpoint.Find("mhd/setup");
+  const auto *setup = checkpoint.FindRestored("mhd/setup");
   if (setup) {
     for (const auto &[name, values] : *setup) {
       if (name.starts_with("stat/"))
@@ -902,7 +900,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
   Columns matrices;
   bool donor_work = false;
   for (std::size_t q = 0; !snapshot.only && q < n; ++q) {
-    const auto *saved = checkpoint.Find("mhd/donor/" + std::to_string(q));
+    const auto *saved = checkpoint.FindRestored("mhd/donor/" + std::to_string(q));
     if (saved)
       PlaceColumn(out, snapshot, matrices, *saved, q, n);
     else
@@ -912,7 +910,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
   for (std::size_t p = 0; p < out.mediators.size(); ++p) {
     for (std::size_t q = 0; q < out.mediator_donors.size(); ++q) {
       const auto *saved =
-          checkpoint.Find(TriadKey(out.mediators[p], out.mediator_donors[q]));
+          checkpoint.FindRestored(TriadKey(out.mediators[p], out.mediator_donors[q]));
       if (saved)
         PlaceTriad(out, snapshot, *saved, p, q);
       else
@@ -948,10 +946,10 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
     }
     bool condition_work = false;
     for (const auto q : snapshot.donors)
-      condition_work |= !checkpoint.Find("mhd/donor/" + std::to_string(q));
+      condition_work |= !checkpoint.FindRestored("mhd/donor/" + std::to_string(q));
     for (const auto p : snapshot.mediators)
       for (const auto q : snapshot.mediator_donors)
-        condition_work |= !checkpoint.Find(TriadKey(p, q));
+        condition_work |= !checkpoint.FindRestored(TriadKey(p, q));
     std::unique_ptr<MachConditioning> conditioning;
     if (condition_work) {
       checkpoint.Report("Preparing Mach-conditioned receiver shells", true);
@@ -962,7 +960,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
     if (donor_work) checkpoint.Report("Computing MHD and Elsasser donor columns", true);
     for (std::size_t q = 0; donor_work && q < n; ++q) {
       const auto key = "mhd/donor/" + std::to_string(q);
-      if (checkpoint.Find(key)) continue;
+      if (checkpoint.FindRestored(key)) continue;
       checkpoint.Report("MHD donor " + std::to_string(q + 1) + "/" + std::to_string(n));
       Columns columns;
       analysis.BindDonor(q);
@@ -1043,7 +1041,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
                   const Field &rho, const Field &velocity, const Field &magnetic,
                   const Field &pressure, const Field &acceleration, double length,
                   double gamma, double time, const SnapshotIdentity &identity,
-                  AnalysisCheckpoint *checkpoint) {
+                  const std::string &signature, AnalysisCheckpoint &checkpoint) {
   SpectralOperators ops(fft, length);
   const auto grid = ops.geometry;
   const auto nx = grid.grid.nx1;
@@ -1055,10 +1053,6 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
   PARTHENON_REQUIRE_THROWS(filename.size() >= 3 &&
                                filename.substr(filename.size() - 3) == ".bp",
                            "low_pass_output must end with .bp");
-  std::error_code path_error;
-  const bool same_file = std::filesystem::equivalent(filename, source, path_error);
-  PARTHENON_REQUIRE_THROWS(filename != source && !same_file,
-                           "low_pass_output must differ from the input file");
   ValidateInput(ops, rho, pressure);
 
   const int stride = nx / resolution;
@@ -1077,6 +1071,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
   adios2::ADIOS adios(MPI_COMM_WORLD);
   auto io = adios.DeclareIO("EnergyTransferLowPass");
   io.SetEngine("BP5");
+  io.DefineAttribute(AnalysisCheckpoint::signature_attribute, signature);
   io.DefineAttribute("energy_transfer_source", source);
   io.DefineAttribute("energy_transfer_input_resolution", nx);
   io.DefineAttribute("energy_transfer_low_pass_cutoff", double(cutoff));
@@ -1103,7 +1098,8 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
   for (const auto &[name, field] : vectors) {
     if (field->extent(0) == 0) continue;
     for (int d = 0; d < 3; ++d) {
-      fields.emplace_back(std::string(name) + "_" + "xyz"[d], field->data() + d * ops.nr);
+      fields.emplace_back(std::string(name) + "_" + "xyz"[d],
+                          field -> data() + d * ops.nr);
     }
   }
   for (const auto &[name, pointer] : fields)
@@ -1115,7 +1111,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
   const auto host = coarse.GetHostMirror();
   std::vector<double> buffer(points);
   for (const auto &[name, raw] : fields) {
-    if (checkpoint) checkpoint->Report("Low-pass field " + name, true);
+    checkpoint.Report("Low-pass field " + name, true);
     ops.Forward(raw, f.data());
     Kokkos::parallel_for(
         "MHD low-pass and center shift", Policy(0, ops.nf), KOKKOS_LAMBDA(std::size_t p) {

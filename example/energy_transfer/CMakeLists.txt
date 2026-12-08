@@ -20,6 +20,19 @@ if(NOT PARTHENON_DISABLE_EXAMPLES)
           mhd_snapshot_diagnostics.hpp
           mhd_spectral.hpp
   )
+  # Include local edits to the analysis and its FFT implementation in restart identity.
+  get_target_property(analysis_sources energy-transfer SOURCES)
+  list(APPEND analysis_sources ../../src/utils/fft_manager.cpp ../../src/utils/fft_manager.hpp)
+  set(analysis_source_hashes "")
+  foreach(source IN LISTS analysis_sources)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(SHA256 "${path}" source_hash)
+    string(APPEND analysis_source_hashes "${source_hash}")
+  endforeach()
+  string(SHA256 analysis_source_hash "${analysis_source_hashes}")
+  set_source_files_properties(analysis_checkpoint.cpp PROPERTIES
+      COMPILE_DEFINITIONS "ENERGY_TRANSFER_SOURCE_HASH=\"${analysis_source_hash}\"")
   find_package(ADIOS2 REQUIRED COMPONENTS CXX MPI)
   target_link_libraries(energy-transfer PRIVATE Parthenon::parthenon adios2::cxx_mpi MPI::MPI_CXX)
 
