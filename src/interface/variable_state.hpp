@@ -61,14 +61,14 @@ struct VariableState : public empty_state_t {
   int sparse_id;
   int vector_component = NODIR;
   bool initialized = true;
+  // A cell field with Metadata::NodeMemAligned, so one more cell of storage per dim
+  bool node_mem_aligned = false;
 
   int t{-1};
   int u{-1};
   int v{-1};
   TopologicalType topological_type = TopologicalType::Cell;
   TopologicalElement topological_element = TopologicalElement::CC;
-  // A cell field with Metadata::NodeMemAligned, so one more cell of storage per dim
-  bool node_mem_aligned = false;
   std::size_t tensor_components;
   std::size_t tensor_shape[3];
 };

@@ -35,6 +35,8 @@ IndexShape GetIndexShape(const ParArray3D<Real, VariableState> &arr, int ng) {
   int extra_zone = std::max(TopologicalOffsetJ(arr.topological_element),
                             TopologicalOffsetK(arr.topological_element));
   extra_zone = std::max(extra_zone, TopologicalOffsetI(arr.topological_element));
+  // Only cell fields can be node mem aligned (see Metadata), for which this adds the
+  // extra zone that the other topological types already have
   if (arr.node_mem_aligned) extra_zone = 1;
   int nx1 = arr.GetDim(1) > 1 ? arr.GetDim(1) - extra_zone - 2 * ng : 0;
   int nx2 = arr.GetDim(2) > 1 ? arr.GetDim(2) - extra_zone - 2 * ng : 0;
@@ -178,6 +180,15 @@ class SparsePack : public SparsePackBase {
                                3 * ((off2 + 1) + 3 * (off3 + 1)));
   }
 
+  // Whether block b has a neighbor on its own level at offset (off1, off2, off3), from the
+  // neighbor lists of the grid of the pack. Unlike comparing GetLevel with the level of
+  // the block, this is false where there is no neighbor.
+  KOKKOS_INLINE_FUNCTION bool IsSameLevelNeighbor(const int b, const int off3,
+                                                  const int off2, const int off1) const {
+    return block_props_(b, same_level_offset + (off1 + 1) +
+                               3 * ((off2 + 1) + 3 * (off3 + 1)));
+  }
+
   int GetLevelHost(const int b, const int off3, const int off2, const int off1) const {
     return block_props_h_(b, (off1 + 1) + 3 * ((off2 + 1) + 3 * (off3 + 1)));
   }
@@ -186,6 +197,12 @@ class SparsePack : public SparsePackBase {
 
   bool IsOwnedHost(const int b, const int off3, const int off2, const int off1) const {
     return block_props_h_(b, ownership_offset + (off1 + 1) +
+                                 3 * ((off2 + 1) + 3 * (off3 + 1)));
+  }
+
+  bool IsSameLevelNeighborHost(const int b, const int off3, const int off2,
+                               const int off1) const {
+    return block_props_h_(b, same_level_offset + (off1 + 1) +
                                  3 * ((off2 + 1) + 3 * (off3 + 1)));
   }
 

@@ -32,12 +32,12 @@ namespace parthenon::loop_abstraction {
 // Views on the non-coordinate inner tags address every array with the memory layout of
 // the index space (CC or NN). An array allocated with the other layout (e.g. a
 // Metadata::NodeMemAligned cell field in a CC space) would be read at the wrong cells, so
-// require that the extents agree. Unallocated (empty) arrays are skipped.
+// require that the extents agree in debug builds. Unallocated (empty) arrays are skipped.
 template <class Indexer3D_t, class Array_t>
 KOKKOS_INLINE_FUNCTION void RequireMemoryLayout(const Indexer3D_t &memory_indexer,
                                                 const Array_t &arr) {
   if (arr.size() == 0) return;
-  PARTHENON_REQUIRE(
+  PARTHENON_DEBUG_REQUIRE(
       arr.extent_int(0) == memory_indexer.template EndIdx<0>() -
                                memory_indexer.template StartIdx<0>() + 1 &&
           arr.extent_int(1) == memory_indexer.template EndIdx<1>() -

@@ -208,10 +208,8 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
   // Whether the block has a neighbor on the given grid that is coarser, by level or by
   // block coarsenings
   bool HasCoarserNeighbors(const GridIdentifier &grid) const {
-    if (grid.type() != GridType::two_level_composite) return has_coarser_neighbors_;
-    return loc.level() == grid.logical_level()
-               ? has_coarser_gmg_same_neighbors_
-               : has_coarser_gmg_composite_finer_neighbors_;
+    auto it = has_coarser_neighbors_.find(CoarserNeighborsKey(grid));
+    return it != has_coarser_neighbors_.end() && it->second;
   }
 
   BoundaryFlag boundary_flag[6];
@@ -523,9 +521,15 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
   std::vector<NeighborBlock> gmg_finer_neighbors;
   std::vector<NeighborBlock> gmg_self_neighbors;
 
-  bool has_coarser_neighbors_ = false;
-  bool has_coarser_gmg_same_neighbors_ = false;
-  bool has_coarser_gmg_composite_finer_neighbors_ = false;
+  // Keyed by the grid type and the logical level of composite grids, since the neighbors
+  // of a block do not depend on the other members of GridIdentifier
+  using CoarserNeighborsKey_t = std::pair<GridType, int>;
+  static CoarserNeighborsKey_t CoarserNeighborsKey(const GridIdentifier &grid) {
+    if (grid.type() == GridType::two_level_composite)
+      return {grid.type(), grid.logical_level()};
+    return {GridType::leaf, 0};
+  }
+  std::map<CoarserNeighborsKey_t, bool> has_coarser_neighbors_;
 };
 
 using BlockList_t = std::vector<std::shared_ptr<MeshBlock>>;

@@ -271,9 +271,7 @@ TaskStatus CopyData(const std::shared_ptr<MeshData<Real>> &md) {
   auto pack = desc.GetPack(md.get(), only_fine_on_composite);
   const int scratch_size = 0;
   const int scratch_level = 0;
-  // Warning: This inner loop strategy only works because we are using IndexDomain::entire.
-  // The span is found by pointer arithmetic, so that it also covers node mem aligned
-  // cell fields.
+  // Warning: This inner loop strategy only works because we are using IndexDomain::entire
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "CopyData", DevExecSpace(), scratch_size, scratch_level,
       0, pack.GetNBlocks() - 1, KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b) {
@@ -301,9 +299,7 @@ void CopyDataElement(const std::shared_ptr<MeshData<Real>> &md_in, const pack_t 
 
   const int scratch_size = 0;
   const int scratch_level = 0;
-  // Warning: This inner loop strategy only works because we are using IndexDomain::entire.
-  // The span is found by pointer arithmetic, so that it also covers node mem aligned
-  // cell fields.
+  // Warning: This inner loop strategy only works because we are using IndexDomain::entire
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "CopyData", DevExecSpace(), scratch_size, scratch_level,
       0, pack_in.GetNBlocks() - 1,
@@ -396,9 +392,7 @@ TaskStatus AddFieldsAndStoreInteriorSelect(const std::shared_ptr<MeshData<Real>>
   auto pack = desc.GetPack(md.get(), include_block, only_fine_on_composite);
   const int scratch_size = 0;
   const int scratch_level = 0;
-  // Warning: This inner loop strategy only works because we are using IndexDomain::entire.
-  // The span is found by pointer arithmetic, so that it also covers node mem aligned
-  // cell fields.
+  // Warning: This inner loop strategy only works because we are using IndexDomain::entire
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "AddFieldsAndStore", DevExecSpace(), scratch_size,
       scratch_level, 0, pack.GetNBlocks() - 1,
@@ -436,9 +430,7 @@ void AddFieldsAndStoreElement(const std::shared_ptr<MeshData<Real>> &md_a,
 
   const int scratch_size = 0;
   const int scratch_level = 0;
-  // Warning: This inner loop strategy only works because we are using IndexDomain::entire.
-  // The span is found by pointer arithmetic, so that it also covers node mem aligned
-  // cell fields.
+  // Warning: This inner loop strategy only works because we are using IndexDomain::entire
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "AddFieldsAndStore", DevExecSpace(), scratch_size,
       scratch_level, 0, pack_a.GetNBlocks() - 1,

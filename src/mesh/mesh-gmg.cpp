@@ -108,7 +108,7 @@ void SetMeshBlockNeighbors(Mesh *pmesh, GridIdentifier grid_id, BlockList_t &blo
         });
     if (grid_id.type() == GridType::leaf) {
       pmb->neighbors = all_neighbors;
-      pmb->has_coarser_neighbors_ = has_coarser;
+      pmb->has_coarser_neighbors_[MeshBlock::CoarserNeighborsKey(grid_id)] = has_coarser;
       // Store this block's own ownership of shared topological elements (in its own
       // logical frame), computed exactly as for a neighbor but for the block itself.
       pmb->ownership = DetermineOwnership(loc, neighbors, false, newly_refined);
@@ -116,11 +116,11 @@ void SetMeshBlockNeighbors(Mesh *pmesh, GridIdentifier grid_id, BlockList_t &blo
     } else if (grid_id.type() == GridType::two_level_composite &&
                pmb->loc.level() == grid_id.logical_level()) {
       pmb->gmg_same_neighbors = all_neighbors;
-      pmb->has_coarser_gmg_same_neighbors_ = has_coarser;
+      pmb->has_coarser_neighbors_[MeshBlock::CoarserNeighborsKey(grid_id)] = has_coarser;
     } else if (grid_id.type() == GridType::two_level_composite &&
                pmb->loc.level() == grid_id.logical_level() - 1) {
       pmb->gmg_composite_finer_neighbors = all_neighbors;
-      pmb->has_coarser_gmg_composite_finer_neighbors_ = has_coarser;
+      pmb->has_coarser_neighbors_[MeshBlock::CoarserNeighborsKey(grid_id)] = has_coarser;
     }
   }
 }
