@@ -87,8 +87,11 @@ inline Kokkos::Array<Delta, 3> GetDeltas(Space &space) {
 }
 
 // The index in the views of r of a cell (k, j, i) in the chunk of r. Make it before the
-// inner loop: reading the start of the chunk from r in the loop instead makes BlockRBGS
-// 20% slower on the CPU.
+// inner loop and use its copy of the deltas in the loop. Captures are read through the
+// this pointer of the outer lambda, which clang does not mark dereferenceable, so it
+// cannot hoist reads that happen only under a branch of the loop body. In BlockRBGS, the
+// deltas are then reloaded for every cell, and the loop loses its unit stride version,
+// which makes it 20% slower on the CPU.
 struct ViewIndexer {
   KOKKOS_FORCEINLINE_FUNCTION ViewIndexer(const Range &r,
                                           const Kokkos::Array<Delta, 3> &d)
@@ -299,7 +302,7 @@ void BlockRBGS(MeshData<Real> *md_inv_diag,
                 if (((k + j + i) & 1) != colour) return;
                 const auto n = index(k, j, i);
                 if (inv(n) != 0.0)
-                  x(n) = OffDiagonalResidual<NDIM>(x, rhs, a, d, n) * inv(n);
+                  x(n) = OffDiagonalResidual<NDIM>(x, rhs, a, index.d, n) * inv(n);
               });
               r.TeamBarrier();
             }
