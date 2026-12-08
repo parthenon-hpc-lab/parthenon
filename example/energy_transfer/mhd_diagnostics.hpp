@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,9 @@ struct MhdDataset {
 struct MhdDiagnostics {
   std::map<std::string, MhdDataset> datasets;
   std::map<std::string, double> statistics;
+  std::map<std::string, std::string> descriptions;
+  std::map<std::string, std::vector<double>> coordinates;
+  std::map<std::string, std::vector<std::string>> labels;
   std::vector<double> edges;
   std::vector<int> mediators;
   std::vector<int> mediator_donors;
@@ -49,17 +53,26 @@ struct MhdDiagnostics {
   void Write(openPMD::Iteration &iteration) const;
 };
 
+std::vector<int> SelectShellIndices(const std::string &text, int count);
+
 MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManager &fft,
                           const Field &rho, const Field &velocity, const Field &magnetic,
                           const Field &pressure, const Field &acceleration,
                           const std::vector<double> &edges, parthenon::Real length,
                           parthenon::Real gamma, AnalysisCheckpoint &checkpoint);
 
+struct SnapshotIdentity {
+  std::optional<int> cycle;
+  double time_unit = 1.;
+  std::string iteration, revision, solver_deck, parent;
+};
+
 void WriteLowPass(parthenon::FFTManager &fft, int resolution, parthenon::Real cutoff,
                   const std::string &filename, const std::string &source,
                   const Field &rho, const Field &velocity, const Field &magnetic,
                   const Field &pressure, const Field &acceleration, double length,
-                  double gamma, double time, AnalysisCheckpoint *checkpoint = nullptr);
+                  double gamma, double time, const SnapshotIdentity &identity,
+                  AnalysisCheckpoint *checkpoint = nullptr);
 
 } // namespace energy_transfer
 

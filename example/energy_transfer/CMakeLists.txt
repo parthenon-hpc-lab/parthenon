@@ -14,6 +14,9 @@ if(NOT PARTHENON_DISABLE_EXAMPLES)
           analysis_checkpoint.hpp
           mhd_diagnostics.cpp
           mhd_diagnostics.hpp
+          mhd_snapshot_diagnostics.cpp
+          mhd_snapshot_diagnostics.hpp
+          mhd_spectral.hpp
   )
   find_package(ADIOS2 REQUIRED COMPONENTS CXX MPI)
   target_link_libraries(energy-transfer PRIVATE Parthenon::parthenon adios2::cxx_mpi MPI::MPI_CXX)
@@ -22,7 +25,7 @@ if(NOT PARTHENON_DISABLE_EXAMPLES)
     execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy, adios2, openpmd_api"
                     RESULT_VARIABLE test_python_status OUTPUT_QUIET ERROR_QUIET)
     if(test_python_status EQUAL 0)
-      foreach(test IN ITEMS flux mhd spectra checkpoint)
+      foreach(test IN ITEMS flux mhd spectra checkpoint snapshot_diagnostics)
         set(test_args ${CMAKE_CURRENT_SOURCE_DIR}/test_${test}.py $<TARGET_FILE:energy-transfer>)
         if(PARTHENON_SINGLE_PRECISION)
           list(APPEND test_args --single)

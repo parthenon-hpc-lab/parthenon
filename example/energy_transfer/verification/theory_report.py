@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Verify compact MHD theory products and plot their measured scale ranges."""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import openpmd_api as opmd
+
+from verify import check, read_output
+
+P = "mhd_theory_"
+D = "theory_"
+
+
+def load(path):
+    attrs, data = read_output(path)
+    series = opmd.Series(str(path), opmd.Access.read_only)
+    iteration = series.iterations[next(iter(series.iterations))]
+    for key in iteration.attributes:
+        if key.startswith(("input_", "analysis_")):
+            attrs[key] = iteration.get_attribute(key)
+    series.close()
+    return attrs, data
+
+
+def divide(num, den):
+    num, den = np.broadcast_arrays(num, den)
+    return np.divide(
+        num, den, out=np.full(num.shape, np.nan, dtype=float), where=den != 0
+    )
+
+
+def named(attrs, data, record, labels):
+    return dict(
+        zip(attrs[P + labels], np.moveaxis(data[D + record], -1, 0), strict=True)
+    )
+
+
+def flux_summary(attrs, data, points, upper_mode):
+    if "BUT" not in data:
+        return {}
+    edges = np.asarray(attrs["mhd_shell_edges"])
+    upper = edges[1:]
+    selected = (upper > 0) & (upper <= upper_mode)
+    kept = np.flatnonzero(selected)
+    cuts = upper[kept][:-1]
+    if cuts.size == 0:
+        return {}
+    uu, bb, but, bup = (
+        data[key][np.ix_(kept, kept)] / points for key in ("UU", "BB", "BUT", "BUPbb")
+    )
+    tension = but - but.T
+    pressure = bup - bup.T
+    total = uu + bb + tension + pressure
+    i = np.arange(kept.size)
+    local = np.abs(i[:, None] - i[None, :]) <= 4
+    first = (i[:, None] == 0) | (i[None, :] == 0)
+    fluxes = {}
+    for key, matrix in (
+        ("kinetic", uu),
+        ("magnetic", bb),
+        ("mechanical", total),
+        ("pressure", pressure),
+        ("tension", tension),
+        ("tension_local", np.where(local, tension, 0)),
+        ("tension_first_nonlocal", np.where(~local & first, tension, 0)),
+        ("tension_other_nonlocal", np.where(~local & ~first, tension, 0)),
+    ):
+        fluxes[key] = [float(matrix[s:, :s].sum()) for s in range(1, kept.size)]
+    index = np.flatnonzero(np.isclose(cuts, 8, atol=1e-10, rtol=0))
+    return {
+        "cutoffs_mode": cuts,
+        "flux_per_cell": fluxes,
+        "signed_mechanical_flux_at_8": (
+            fluxes["mechanical"][index[0]] if index.size else None
+        ),
+        "first_kinetic_to_magnetic_per_cell": -but[0],
+        "first_magnetic_to_kinetic_per_cell": but[:, 0],
+        "kinetic_receiver_tension_per_cell": but.sum(axis=1),
+        "kinetic_receiver_advection_per_cell": uu.sum(axis=1),
+        "shell_upper_mode": upper[kept],
+    }
+
+
+def summarize(attrs, data, upper_mode):
+    state = named(attrs, data, "state_moments", "state_moments")
+    spectra = named(attrs, data, "spectra", "spectrum_moments")
+    points = int(state["weight"][0])
+    assert spectra["mode_count"].sum() == points
+    check_precision = 5e-6 if attrs["mhd_real_bits"] == 32 else 2e-10
+    for term in ("kinetic_energy", "magnetic_energy"):
+        if term == "kinetic_energy" and attrs.get("mhd_density_fraction") != 1:
+            continue  # The physical state moments retain source density.
+        spectrum = "weighted_kinetic_energy" if term == "kinetic_energy" else term
+        np.testing.assert_allclose(
+            spectra[spectrum].sum(), state[term][0] / points, rtol=check_precision
+        )
+    table = {}
+    for i, weight in enumerate(("volume", "mass")):
+        values = {key: value[i] / state["weight"][i] for key, value in state.items()}
+        for quantity in ("alfven_mach", "alfven_mach_squared", "plasma_beta"):
+            values[quantity] = float(
+                divide(state[quantity][i], state["valid_magnetic_weight"][i])
+            )
+        for speed in ("alfven_speed", "sound_speed", "alfven_mach", "sonic_mach"):
+            values[speed + "_rms"] = np.sqrt(values[speed + "_squared"])
+        if not attrs[P + "forcing_available"]:
+            values["forcing_power"] = None
+        table[weight] = values
+    result = {
+        "provenance": {
+            key: value
+            for key, value in attrs.items()
+            if key
+            in (
+                "input_file",
+                "input_parent_snapshot",
+                "input_iteration_path",
+                "input_time",
+                "mhd_input_time",
+                "input_cycle",
+                "input_solver_revision",
+                "analysis_shape",
+                "input_low_pass_cutoff_mode",
+                "mhd_magnetic_projection",
+            )
+        },
+        "state": table,
+        "box_rms_speed_ratio": attrs[P + "box_rms_speed_ratio"],
+        "box_energy_ratio_sqrt": attrs[P + "energy_ratio_sqrt"],
+        "magnetic_integral_length": attrs[P + "magnetic_integral_length"],
+        "magnetic_power_peak_bin": attrs[P + "magnetic_power_peak_bin"],
+        "log_magnetic_power_peak_bin": attrs[P + "log_magnetic_power_peak_bin"],
+        "signed_shell_fluxes": flux_summary(attrs, data, points, upper_mode),
+        "sampling": "spatial samples in one snapshot, with overlapping pairs",
+    }
+    plus, minus = spectra["z0_plus_energy"], spectra["z0_minus_energy"]
+    result["reference_density_elsasser"] = {
+        "sigma_c_by_mode_bin": divide(plus - minus, plus + minus),
+        "sigma_r_by_mode_bin": divide(spectra["z0_residual_energy"], plus + minus),
+        "energy_plus_over_minus": divide(plus, minus),
+    }
+    if D + "mean_frame_spectra" in data:
+        frame = named(attrs, data, "mean_frame_spectra", "spectrum_moments")
+        result["mean_field_frame"] = {
+            "mode_edges": attrs[P + "mean_frame_mode_edges"],
+            "unit_axis": attrs[P + "mean_frame_axis"],
+            "near_parallel_zero_zplus_fraction": divide(
+                frame["z0_plus_energy"][0], frame["z0_plus_energy"].sum(axis=0)
+            ),
+            "near_parallel_zero_zminus_fraction": divide(
+                frame["z0_minus_energy"][0], frame["z0_minus_energy"].sum(axis=0)
+            ),
+        }
+    if "BUT" in data:
+        basis = check(attrs, data)
+        assert not basis["failures"], basis["failures"]
+        result["mhd_max_required_residual"] = basis["max_required_residual"]
+    if D + "octave_power" in data:
+        m = named(attrs, data, "octave_mach", "mach_moments")
+        bins = len(attrs[P + "log10_bin_edges"]) - 1
+        counts = m["count"].sum(axis=-1)
+        np.testing.assert_array_equal(counts, points)
+        assert np.all(m["count"][..., bins + 3] == 0)
+        power = data[D + "octave_power"].T
+        result["octaves"] = {
+            "lower_mode": attrs[P + "octave_lower_mode"],
+            "cells": counts,
+            "sub_alfvenic_volume_fraction": m["sub_alfvenic_count"].sum(axis=-1)
+            / counts,
+            "sub_alfvenic_mass_fraction": divide(
+                m["sub_alfvenic_density_sum"].sum(axis=-1),
+                m["density_sum"].sum(axis=-1),
+            ),
+            "weak_field_fraction": m["count"][..., bins + 2] / counts,
+            "same_band_sqrt_energy_ratio": np.sqrt(divide(power[0], power[1])),
+            "low_pass_sqrt_energy_ratio": np.sqrt(divide(power[0, None], power[3:])),
+        }
+        if D + "coarse_moments" in data:
+            c = named(attrs, data, "coarse_moments", "coarse_labels")
+            result["octaves"]["vector_coherence"] = divide(
+                c["vector_coherence_sum"], c["valid_tensor_count"]
+            )
+            result["octaves"]["tensor_anisotropy"] = divide(
+                c["tensor_anisotropy_sum"], c["valid_tensor_count"]
+            )
+            result["octaves"]["turbulent_emf_rms"] = np.sqrt(
+                divide(c["turbulent_emf_squared"], c["count"])
+            )
+            result["octaves"]["propagation_strain_sweeping_rms"] = np.sqrt(
+                data[D + "propagation"] / points
+            )
+    if D + "pair_moments" in data:
+        pair = named(attrs, data, "pair_moments", "pair_moments")
+        p = {key: item.sum(axis=(-1, -2, -3)) for key, item in pair.items()}
+        result["pairs"] = {
+            "separation_cells": attrs[P + "pair_separation_cells"],
+            "separation_over_L": np.asarray(attrs[P + "pair_separation_cells"])
+            / attrs["mhd_resolution"],
+            "frames": attrs[P + "pair_frames"],
+            "valid_guide_fraction": divide(p["valid_guide_count"], p["count"]),
+            "polarity_cosine": divide(
+                p["polarity_cosine_sum"], p["polarity_valid_count"]
+            ),
+            "polarity_P2": divide(p["polarity_P2_sum"], p["polarity_valid_count"]),
+            "ub_alignment_unweighted_sine": divide(
+                p["ub_sine_sum"], p["valid_ub_angle_count"]
+            ),
+            "ub_alignment_weighted_sine": divide(
+                p["ub_cross_sum"], p["ub_product_sum"]
+            ),
+            "chi_plus_mean": divide(p["chi_plus_sum"], p["timescale_valid_count"]),
+            "chi_minus_mean": divide(p["chi_minus_sum"], p["timescale_valid_count"]),
+            "timescale_samples": p["timescale_valid_count"],
+        }
+    if P + "condition_receivers" in attrs:
+        ks = np.atleast_1d(attrs[P + "condition_receivers"]).astype(int)
+        qs = np.atleast_1d(attrs[P + "condition_donors"]).astype(int)
+        max_residual = {}
+        profiles = {}
+        for term in ("UU", "BUT", "BUPbb", "PU"):
+            work = named(attrs, data, "condition_" + term, "condition_moments")
+            matrix = data[term][np.ix_(ks, qs)].T
+            actual = work["signed_work"][:, :, 0].sum(axis=-1)
+            scale = max(np.max(np.abs(matrix)), 1.0)
+            max_residual[term] = float(
+                np.max(np.abs(actual - matrix[..., None])) / scale
+            )
+            assert max_residual[term] < 2 * check_precision, max_residual
+            np.testing.assert_array_equal(work["count"][:, :, 0].sum(axis=-1), points)
+            profiles[term] = {
+                "count": work["count"],
+                "signed_work": work["signed_work"],
+                "absolute_work": work["positive_work"] - work["negative_work"],
+                "mean_work_per_cell": divide(work["signed_work"], work["count"]),
+            }
+        result["conditioned_work_max_scaled_residuals"] = max_residual
+        result["conditioned_work"] = {
+            "receiver_shells": ks,
+            "donor_shells": qs,
+            "reference_labels": attrs[P + "condition_references"],
+            "log10_bin_edges": attrs[P + "log10_bin_edges"],
+            "terms": profiles,
+        }
+    return result
+
+
+def budget(attrs, data, previous, following):
+    a0, d0 = load(previous)
+    a2, d2 = load(following)
+    for name in (
+        "analysis_shape",
+        "input_stride",
+        "analysis_box_length_xyz",
+        "input_low_pass_cutoff_mode",
+        "mhd_shell_edges",
+        "mhd_gamma",
+        "mhd_mode",
+        "mhd_magnetic_projection",
+        "mhd_density_fraction",
+        "mhd_longitudinal_fraction",
+    ):
+        if not (a0.get(name) == attrs.get(name) == a2.get(name)):
+            raise ValueError(f"Incompatible budget outputs for {name}")
+    t0, t1, t2 = (
+        index.get("input_time", index.get("mhd_input_time"))
+        for index in (a0, attrs, a2)
+    )
+    if not (t0 is not None and t1 is not None and t2 is not None and t0 < t1 < t2):
+        raise ValueError("Budget outputs require three strictly ordered source times")
+    hl, hr = t1 - t0, t2 - t1
+    points = attrs["mhd_resolution"] ** 3
+    result = {
+        "times": [t0, t1, t2],
+        "forcing_available": "FU" in data,
+        "losses": "explicit and numerical losses are unavailable in these exports",
+    }
+    for energy, terms in (
+        ("energy_u", ("UU", "BUT", "BUPbb", "PU")),
+        ("energy_b", ("BB", "UBTb", "UBPbb")),
+    ):
+        derivative = (
+            (hl / hr) * (d2[energy] - data[energy])
+            + (hr / hl) * (data[energy] - d0[energy])
+        ) / (hl + hr)
+        if energy == "energy_u" and "FU" in data:
+            terms += ("FU",)
+        known = sum(data["rate_" + term] for term in terms)
+        result[energy] = {
+            "time_difference_per_cell": derivative / points,
+            "included_rate_per_cell": known / points,
+            "unaccounted_per_cell": (derivative - known) / points,
+        }
+    return result
+
+
+def plot(attrs, data, report, path):
+    import matplotlib.pyplot as plt
+
+    fig, grid = plt.subplots(2, 2, figsize=(9, 6), layout="constrained")
+    ax = grid[0, 0]
+    spectra = named(attrs, data, "spectra", "spectrum_moments")
+    radius = divide(spectra["mode_radius_sum"], spectra["mode_count"])
+    for key, label in (
+        ("weighted_kinetic_energy", "Kinetic"),
+        ("magnetic_energy", "Magnetic"),
+    ):
+        select = (radius > 0) & (spectra[key] > 0)
+        ax.loglog(radius[select], spectra[key][select], label=label)
+    cutoff = attrs.get("input_low_pass_cutoff_mode")
+    if cutoff is not None:
+        ax.axvline(cutoff, color="0.5", linestyle=":", label="Input cutoff")
+    ax.set(xlabel="Fourier mode radius", ylabel="Energy per cell per bin")
+    ax.legend()
+
+    ax = grid[0, 1]
+    flux = report["signed_shell_fluxes"]
+    if flux:
+        for key in ("mechanical", "kinetic", "magnetic", "tension"):
+            ax.plot(flux["cutoffs_mode"], flux["flux_per_cell"][key], label=key)
+        ax.axvline(8, color="0.5", linestyle=":")
+        ax.legend()
+    ax.set(xscale="log", xlabel="Cutoff mode radius", ylabel="Signed flux per cell")
+
+    ax = grid[1, 0]
+    if octaves := report.get("octaves"):
+        for j, label in enumerate(("Guide modes < k", "Guide modes < k/2")):
+            ax.plot(
+                octaves["lower_mode"],
+                octaves["sub_alfvenic_volume_fraction"][:, j],
+                "o-",
+                label=label,
+            )
+        ax.legend()
+    ax.set(
+        xscale="log",
+        xlabel="Octave lower mode k",
+        ylabel="Volume fraction with local Mach < 1",
+        ylim=(-0.03, 1.03),
+    )
+
+    ax = grid[1, 1]
+    if pairs := report.get("pairs"):
+        for key, label in (
+            ("polarity_cosine", "Signed cosine"),
+            ("polarity_P2", "Even orientation"),
+            ("ub_alignment_unweighted_sine", "Unweighted alignment"),
+            ("ub_alignment_weighted_sine", "Weighted alignment"),
+        ):
+            ax.plot(pairs["separation_over_L"], pairs[key][:, 0], "o-", label=label)
+        ax.legend(fontsize="small")
+    ax.set(xscale="log", xlabel="Separation / box length", ylabel="Pair averages")
+    fig.savefig(path, dpi=180)
+    plt.close(fig)
+
+
+def json_value(value):
+    if isinstance(value, np.ndarray):
+        return json_value(value.tolist())
+    if isinstance(value, np.generic):
+        return json_value(value.item())
+    if isinstance(value, list):
+        return [json_value(element) for element in value]
+    if isinstance(value, dict):
+        return {key: json_value(element) for key, element in value.items()}
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+    return value
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("export", type=Path)
+    parser.add_argument("report", type=Path)
+    parser.add_argument(
+        "--upper-mode",
+        type=float,
+        default=24,
+        help="include complete shell intervals with upper edge at or below this mode",
+    )
+    parser.add_argument("--plot", type=Path)
+    parser.add_argument(
+        "--bracket", type=Path, nargs=2, metavar=("PREVIOUS", "FOLLOWING")
+    )
+    args = parser.parse_args()
+    attrs, data = load(args.export)
+    report = summarize(attrs, data, args.upper_mode)
+    if args.bracket:
+        report["time_bracket_budget"] = budget(attrs, data, *args.bracket)
+    args.report.write_text(
+        json.dumps(json_value(report), indent=2, allow_nan=False) + "\n"
+    )
+    if args.plot:
+        plot(attrs, data, report, args.plot)
+
+
+if __name__ == "__main__":
+    main()

@@ -357,6 +357,10 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
           mhd_mode == "incompressible",
       "mhd_mode must be none, compressible, frozen, or incompressible");
   const bool compute_mhd = mhd_mode != "none";
+  const auto compute_theory =
+      pinput->GetOrAddBoolean("energy_transfer", "mhd_theory", false);
+  PARTHENON_REQUIRE_THROWS(!compute_theory || compute_mhd,
+                           "mhd_theory requires an MHD analysis mode");
   const auto low_pass_resolution =
       pinput->GetOrAddInteger("energy_transfer", "low_pass_resolution", 0);
   const bool low_pass_only =
@@ -520,6 +524,14 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   parthenon::ParArray1D<Real> acc_flat("acc_flat",
                                        need_acceleration ? 3 * fft_size_inbox : 0);
   double input_time = std::numeric_limits<double>::quiet_NaN();
+  energy_transfer::SnapshotIdentity identity;
+  double source_low_pass_cutoff = std::numeric_limits<double>::quiet_NaN();
+  std::string source_restriction;
+  std::vector<double> source_position, source_spacing;
+  const auto provenance =
+      compute_theory
+          ? pinput->GetOrAddString("energy_transfer", "mhd_snapshot_provenance", "")
+          : std::string();
 
   // --- Load fields: either from ADIOS2/bp5 file or from existing meshblock data ---
   const adios2::Dims mesh_shape = {static_cast<std::size_t>(Nz),
@@ -554,11 +566,43 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
         pinput->GetOrAddString("energy_transfer", "input_variable_prefix", "");
     auto time = io.InquireAttribute<double>("energy_transfer_time");
     const auto meshes = input_variable_prefix.find("/meshes");
-    if (!time && meshes != std::string::npos) {
-      time =
-          io.InquireAttribute<double>(input_variable_prefix.substr(0, meshes) + "/time");
-    }
+    const auto source_iteration = meshes == std::string::npos
+                                      ? std::string()
+                                      : input_variable_prefix.substr(0, meshes);
+    if (!time && !source_iteration.empty())
+      time = io.InquireAttribute<double>(source_iteration + "/time");
     if (time && !time.Data().empty()) input_time = time.Data()[0];
+    if (compute_theory || low_pass_resolution > 0) {
+      const auto attribute = [&](const std::string &name) {
+        const auto value = io.InquireAttribute<std::string>(name);
+        return value && !value.Data().empty() ? value.Data()[0] : std::string();
+      };
+      identity.parent = attribute("energy_transfer_source");
+      identity.iteration = attribute("energy_transfer_source_iteration");
+      identity.revision = attribute("energy_transfer_source_revision");
+      identity.solver_deck = attribute("energy_transfer_source_deck");
+      source_restriction = attribute("energy_transfer_restriction");
+      const auto identity_cycle = io.InquireAttribute<int>("energy_transfer_cycle");
+      const auto time_unit = io.InquireAttribute<double>("energy_transfer_time_unit");
+      const auto cutoff = io.InquireAttribute<double>("energy_transfer_low_pass_cutoff");
+      if (identity_cycle && !identity_cycle.Data().empty())
+        identity.cycle = identity_cycle.Data()[0];
+      if (time_unit && !time_unit.Data().empty())
+        identity.time_unit = time_unit.Data()[0];
+      if (cutoff && !cutoff.Data().empty()) source_low_pass_cutoff = cutoff.Data()[0];
+      if (!source_iteration.empty()) {
+        identity.iteration = source_iteration;
+        const auto cycle = io.InquireAttribute<int>(source_iteration + "/NCycle");
+        const auto units = io.InquireAttribute<double>(source_iteration + "/timeUnitSI");
+        const auto spacing =
+            io.InquireAttribute<double>(input_variable_prefix + "/gridSpacing");
+        if (cycle && !cycle.Data().empty()) identity.cycle = cycle.Data()[0];
+        if (units && !units.Data().empty()) identity.time_unit = units.Data()[0];
+        if (spacing) source_spacing = spacing.Data();
+        identity.revision = attribute(source_iteration + "/ParthenonGitHash");
+        identity.solver_deck = attribute(source_iteration + "/InputFile");
+      }
+    }
     auto join_input_name = [&](const std::string &mesh,
                                const std::string &field) -> std::string {
       std::string name = input_variable_prefix;
@@ -619,6 +663,10 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
     const auto rho_name =
         input_name("input_rho_mesh", "input_rho_field", "rho", "SCALAR");
+    if (compute_theory) {
+      const auto position = io.InquireAttribute<double>(rho_name + "/position");
+      if (position) source_position = position.Data();
+    }
     read_field(rho_name, rho_flat, 0);
 
     if (input_conserved) {
@@ -782,7 +830,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
         pinput->GetOrAddReal("energy_transfer", "low_pass_cutoff",
                              0.5 * low_pass_resolution),
         low_pass_output, read_from_file ? input_file : "mesh fields", rho_flat, vel_flat,
-        mag_flat, pres_flat, acc_flat, Lx, gamma, input_time, &checkpoint);
+        mag_flat, pres_flat, acc_flat, Lx, gamma, input_time, identity, &checkpoint);
     checkpoint.Save("low-pass", {});
     checkpoint.Flush();
   }
@@ -1540,6 +1588,39 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       it.setAttribute("input_shape", source_shape);
       it.setAttribute("analysis_shape", mesh_shape);
       if (std::isfinite(input_time)) it.setAttribute("input_time", input_time);
+    }
+    if (compute_theory) {
+      if (std::isfinite(input_time)) it.setTime(input_time);
+      it.setTimeUnitSI(identity.time_unit);
+      if (identity.cycle) it.setAttribute("input_cycle", *identity.cycle);
+      if (!identity.iteration.empty())
+        it.setAttribute("input_iteration_path", identity.iteration);
+      if (!identity.revision.empty())
+        it.setAttribute("input_solver_revision", identity.revision);
+      if (!identity.solver_deck.empty())
+        it.setAttribute("input_solver_deck", identity.solver_deck);
+      if (!identity.parent.empty())
+        it.setAttribute("input_parent_snapshot", identity.parent);
+      if (!source_restriction.empty())
+        it.setAttribute("input_restriction", source_restriction);
+      if (std::isfinite(source_low_pass_cutoff))
+        it.setAttribute("input_low_pass_cutoff_mode", source_low_pass_cutoff);
+      if (!source_position.empty())
+        it.setAttribute("input_cell_position_zyx", source_position);
+      if (!source_spacing.empty()) it.setAttribute("input_spacing_zyx", source_spacing);
+      if (!provenance.empty()) it.setAttribute("mhd_snapshot_provenance", provenance);
+      it.setAttribute("analysis_origin_xyz",
+                      std::vector<double>{mesh_size.xmin(parthenon::X1DIR),
+                                          mesh_size.xmin(parthenon::X2DIR),
+                                          mesh_size.xmin(parthenon::X3DIR)});
+      it.setAttribute(
+          "analysis_box_length_xyz",
+          std::vector<double>{
+              mesh_size.xmax(parthenon::X1DIR) - mesh_size.xmin(parthenon::X1DIR),
+              mesh_size.xmax(parthenon::X2DIR) - mesh_size.xmin(parthenon::X2DIR),
+              mesh_size.xmax(parthenon::X3DIR) - mesh_size.xmin(parthenon::X3DIR)});
+      it.setAttribute("analysis_geometry",
+                      std::string("periodic Cartesian cell-centered"));
     }
     mhd.Write(it);
 

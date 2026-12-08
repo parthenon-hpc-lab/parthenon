@@ -1,0 +1,59 @@
+#ifndef EXAMPLE_ENERGY_TRANSFER_MHD_SNAPSHOT_DIAGNOSTICS_HPP_
+#define EXAMPLE_ENERGY_TRANSFER_MHD_SNAPSHOT_DIAGNOSTICS_HPP_
+
+#include "analysis_checkpoint.hpp"
+#include "mhd_spectral.hpp"
+
+namespace energy_transfer {
+
+struct SnapshotFields {
+  const Field &rho, &velocity, &magnetic, &pressure, &acceleration;
+  const FourierField &velocity_ft, &magnetic_ft, &weighted_ft, &density_ft, &force_ft;
+};
+
+struct SnapshotOptions {
+  SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostics &out);
+  void Describe(MhdDiagnostics &out) const;
+  double OctaveForShell(int shell, const MhdDiagnostics &out) const;
+
+  bool enabled = false;
+  bool only = false;
+  bool geometry = false;
+  bool mean_frame = false;
+  bool donor_scale = false;
+  int bins = 0;
+  double log_min = 0, log_max = 0, field_floor = 0;
+  std::vector<double> octaves, guide_ratios;
+  std::vector<int> separations, receivers, donors, mediators, mediator_donors;
+};
+
+void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
+                     const SnapshotOptions &options, MhdDiagnostics &out,
+                     AnalysisCheckpoint &checkpoint);
+
+class MachConditioning {
+ public:
+  MachConditioning(const SpectralOperators &ops, const SnapshotFields &fields,
+                   const SnapshotOptions &options, const MhdDiagnostics &out);
+  void Prepare(int donor);
+  void Record(AnalysisCheckpoint::Values &columns, const std::string &term,
+              const Field &rhs) const;
+  static void Place(MhdDiagnostics &out, const SnapshotOptions &options, int donor,
+                    const std::string &term, const std::vector<double> &values,
+                    int mediator = -1);
+
+ private:
+  using Mask = Kokkos::View<unsigned char **, Kokkos::LayoutRight>;
+  const SpectralOperators &ops_;
+  const SnapshotFields fields_;
+  const SnapshotOptions &options_;
+  const MhdDiagnostics &out_;
+  std::vector<Field> receivers_;
+  std::vector<Mask> receiver_mach_;
+  Mask donor_mach_;
+  bool active_ = false;
+  bool use_donor_scale_ = false;
+};
+
+} // namespace energy_transfer
+#endif // EXAMPLE_ENERGY_TRANSFER_MHD_SNAPSHOT_DIAGNOSTICS_HPP_

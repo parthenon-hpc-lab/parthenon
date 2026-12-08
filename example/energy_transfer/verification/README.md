@@ -73,6 +73,9 @@ The largest required normalized residual on the native cases was
 | Fourier restriction, Nyquist convention, aliasing, and resolution | Manufactured restriction, (64³), (128³), and native (512³) | [Resolution and numerics](resolution-and-numerics.md) |
 | First-cell sampling and paired legacy/MHD exports | Manufactured CPU/CUDA, CUDA at 512³ and 256³ | [Stride sampling](stride-sampling.md) |
 | Interrupted analysis and reuse of completed output | Manufactured CPU/CUDA, CUDA at 256³ | [Checkpoint and restart](checkpoint-restart.md) |
+| Snapshot state, spectra, reference-density Elsässer power, and forcing | Manufactured CPU/CUDA and common-cutoff CUDA at 64³ and 128³ | [Theory state and forcing](theory-state.md) |
+| Mach-conditioned work and decomposition across mediators | Manufactured CPU/CUDA, including restart, and common-cutoff CUDA at 64³ and 128³ | [Theory work and mediator closure](theory-work.md) |
+| Local guide estimators, alignment, polarity, and magnetic geometry | Manufactured CPU/CUDA and common-cutoff CUDA at 64³ and 128³ | [Theory guide-field checks](theory-guide.md) |
 | CPU/GPU agreement and native resource use | CPU/CUDA on restricted grids, CUDA on the native grid | [CPU/GPU agreement](cpu-gpu.md) |
 | Recovery of pair transfers from mediator sums | Manufactured and restricted inputs with complete mediator coverage | [Mediator sums](mediators.md) |
 | Isolated inverse-density contributions in tension and pressure | Manufactured and projected restricted inputs | [Inverse-density coefficient](inverse-density.md) |

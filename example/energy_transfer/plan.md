@@ -640,6 +640,30 @@ complete, it stages and publishes the usual openPMD BP5 and removes the
 restart file. Outputs made by earlier versions lack the restart signature.
 Use a new output name or explicitly set `resume = false` for those files.
 
+### MHD theory diagnostics
+
+Set `mhd_theory = true` in an MHD analysis to export the compact
+single-snapshot diagnostics from the two theory plans. With
+`mhd_theory_only = true`, the analysis keeps shell energies and skips
+shell-to-shell and mediator transfers. The fields and discrete spectral operators
+are shared with the MHD transfer analysis. Outputs use `mhd_theory_*`
+records and attributes.
+
+| Parameter | Effect |
+|---|---|
+| `mhd_theory_octaves` | Comma-separated lower Fourier mode radii for octaves `[k,2k)`. The default is `2,4`. |
+| `mhd_theory_pair_separations`, `mhd_theory_guide_ratios` | Even separations in cells and filter-to-separation ratios. Pair sampling is off until separations are provided. The default guide ratios are `2,4,8`. |
+| `mhd_theory_log_bins`, `mhd_theory_log_min`, `mhd_theory_log_max`, `mhd_theory_field_floor` | Shared log10 histogram bins and the weak-field threshold in code magnetic units. Defaults are 24, −4, 2, and 1e−12. |
+| `mhd_theory_geometry` | Add curvature, magnetic stress, band acceleration, coarse EMF, guide propagation, strain, and sweeping diagnostics. Off by default. |
+| `mhd_theory_mean_frame` | Add a two-dimensional parallel/perpendicular spectrum relative to the box mean field when it exceeds the weak-field threshold. Off by default. |
+| `mhd_condition_receivers`, `mhd_condition_donors` | Select transfer shell indices for Mach-conditioned UU, BUT, BUPbb, and PU. Receiver selection enables the calculation. Donors default to all shells. |
+| `mhd_condition_donor_scale`, `mhd_condition_mediators` | Also condition the first nonzero kinetic shell on the donor octave, or select a subset of configured mediators for Mach-conditioned BUT. |
+| `mhd_elsasser_mediators` | Also decompose the direct Elsässer cascade and coupling into the configured mediator bands. |
+| `mhd_snapshot_provenance` | Optional run lineage and physics notes to include with the available source time, cycle, solver deck and revision. |
+
+Use the [snapshot theory verification](verification/theory-snapshot.md) for
+array conventions, data availability, commands, and the reference pilot.
+
 ### 6. Document each verification and maintain an overview
 
 - Write a separate Markdown document, Python script, or Python notebook for

@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Check MHD theory reductions against manufactured periodic snapshots."""
+
+import argparse
+from pathlib import Path
+import tempfile
+
+import numpy as np
+
+from test_checkpoint import interrupt
+from test_mhd import Fourier, deck, manufactured, read_output, run, write_input
+
+
+def moments(attrs, data, record, labels):
+    return dict(
+        zip(attrs["mhd_theory_" + labels], np.moveaxis(data["theory_" + record], -1, 0))
+    )
+
+
+def close(actual, expected, tolerance, err_msg=""):
+    np.testing.assert_allclose(
+        actual, expected, rtol=tolerance, atol=tolerance, err_msg=err_msg
+    )
+
+
+def consistency(attrs, data, rho, velocity, magnetic, pressure, force, tolerance):
+    points = rho.size
+    dims = (1, 2, 3)
+    state = moments(attrs, data, "state_moments", "state_moments")
+    close(state["weight"], [points, rho.sum()], tolerance)
+    close(state["rho"], [rho.sum(), (rho**2).sum()], tolerance)
+    kinetic = 0.5 * (velocity**2).sum(axis=0) * rho
+    magnetic_energy = 0.5 * (magnetic**2).sum(axis=0)
+    close(state["kinetic_energy"][0], kinetic.sum(), tolerance)
+    close(state["magnetic_energy"][0], magnetic_energy.sum(), tolerance)
+    close(state["internal_energy"][0], 1.5 * pressure.sum(), tolerance)
+    spectra = moments(attrs, data, "spectra", "spectrum_moments")
+    close(spectra["mode_count"].sum(), points, tolerance)
+    close(spectra["weighted_kinetic_energy"].sum(), kinetic.mean(), tolerance)
+    close(spectra["magnetic_energy"].sum(), magnetic_energy.mean(), tolerance)
+    close(spectra["velocity_power"].sum(), (velocity**2).sum(axis=0).mean(), tolerance)
+    for sign, value in (("plus", 1), ("minus", -1)):
+        z = velocity + value * magnetic / np.sqrt(rho.mean())
+        close(
+            spectra[f"z0_{sign}_energy"].sum(), 0.25 * np.sum(z**2) / points, tolerance
+        )
+    if force is not None:
+        direct = np.sum(rho * np.sum(velocity * force, axis=0))
+        close(state["forcing_power"][0], direct, tolerance)
+        close(data["FU"].sum(), direct, tolerance)
+        close(
+            spectra["acceleration_power"].sum(),
+            (force**2).sum(axis=0).mean(),
+            tolerance,
+        )
+    if "theory_mean_frame_spectra" in data:
+        frame = data["theory_mean_frame_spectra"]
+        close(frame.sum(axis=(0, 1)), data["theory_spectra"].sum(axis=0), tolerance)
+    fourier = Fourier(rho.shape[0])
+    k = attrs["mhd_theory_octave_lower_mode"]
+    W = velocity * np.sqrt(rho)
+    e_u = 0.5 * np.sum(np.abs(np.fft.fftn(W, axes=dims) / points) ** 2, axis=0)
+    e_b = 0.5 * np.sum(np.abs(np.fft.fftn(magnetic, axes=dims) / points) ** 2, axis=0)
+    for index, edge in enumerate(k):
+        band = (fourier.radius >= edge) & (fourier.radius < 2 * edge)
+        power = data["theory_octave_power"][index]
+        close(
+            power[[0, 1, 3, 4]],
+            [
+                e_u[band].sum(),
+                e_b[band].sum(),
+                e_b[fourier.radius < edge].sum(),
+                e_b[fourier.radius < edge / 2].sum(),
+            ],
+            tolerance,
+        )
+    mach = moments(attrs, data, "octave_mach", "mach_moments")
+    close(mach["count"].sum(axis=-1), points, tolerance)
+    np.testing.assert_array_equal(mach["count"][..., -1], 0)
+    close(
+        data["theory_octave_speed_joint"].sum(axis=(-3, -2))[..., 0], points, tolerance
+    )
+
+    receivers = attrs.get("mhd_theory_condition_receivers")
+    if receivers is not None:
+        ks = np.atleast_1d(receivers).astype(int)
+        qs = np.atleast_1d(attrs["mhd_theory_condition_donors"]).astype(int)
+        for term in ("BUT", "UU", "BUPbb", "PU"):
+            work = moments(attrs, data, "condition_" + term, "condition_moments")
+            close(work["count"][:, :, 0].sum(axis=-1), points, tolerance)
+            close(
+                work["signed_work"],
+                work["positive_work"] + work["negative_work"],
+                tolerance,
+            )
+            unconditioned = data[term][np.ix_(ks, qs)].T
+            for cutoff in (0, 1):
+                close(
+                    work["signed_work"][:, :, 0, cutoff].sum(axis=-1),
+                    unconditioned,
+                    tolerance,
+                    term,
+                )
+                close(
+                    work["signed_work"][:, 0, 1, cutoff].sum(axis=-1),
+                    unconditioned[:, 0],
+                    tolerance,
+                    term,
+                )
+        close(data["BUT"], -data["UBTb"].T, tolerance)
+        if "theory_condition_mediator_BUT" in data:
+            cp = np.atleast_1d(attrs["mhd_theory_condition_mediators"]).astype(int)
+            cq = np.atleast_1d(attrs["mhd_theory_condition_mediator_donors"]).astype(
+                int
+            )
+            mp = np.atleast_1d(attrs["mhd_mediator_shells"])
+            mq = np.atleast_1d(attrs["mhd_mediator_donor_shells"])
+            expected = data["triad_BUT"][
+                np.ix_(np.searchsorted(mp, cp), ks, np.searchsorted(mq, cq))
+            ]
+            conditioned = moments(
+                attrs, data, "condition_mediator_BUT", "condition_moments"
+            )
+            close(
+                conditioned["signed_work"][:, :, :, 0, 0].sum(axis=-1),
+                expected.transpose(0, 2, 1),
+                tolerance,
+            )
+        for channel in (
+            "z_plus_cascade",
+            "z_minus_cascade",
+            "z_plus_coupling",
+            "z_minus_coupling",
+        ):
+            if "triad_" + channel in data:
+                close(
+                    data["triad_" + channel].sum(axis=0),
+                    data[channel],
+                    tolerance,
+                    channel,
+                )
+
+
+def analyze(exe, root, label, fields, ranks, **options):
+    source = root / (label + ".bp")
+    write_input(source, *fields)
+    n = fields[0].shape[0]
+    settings = dict(
+        input_file=source,
+        mhd_theory="true",
+        mhd_theory_geometry="true",
+        mhd_theory_mean_frame="true",
+        mhd_theory_octaves="2,4",
+        mhd_theory_pair_separations="2,4",
+        mhd_theory_guide_ratios="2,4",
+        mhd_theory_field_floor="1e-5",
+    )
+    settings.update(options)
+    run(exe, root / label, ranks, deck(n, (n, n // 2, n // 2), **settings))
+    return read_output(root / label / "transfer.%05T.bp")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=lambda p: Path(p).resolve())
+    parser.add_argument("--ranks", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--single", action="store_true")
+    args = parser.parse_args()
+    tol = 3e-3 if args.single else 3e-10
+    n = 16
+    with tempfile.TemporaryDirectory(prefix="mhd-snapshot-diagnostics-") as directory:
+        root = Path(directory)
+        fields = manufactured(n)
+        attrs, data = analyze(
+            args.executable,
+            root,
+            "variable",
+            fields,
+            args.ranks,
+            mhd_forcing="true",
+            mhd_condition_receivers="1,2",
+            mhd_condition_donors="0,1,2,3",
+            mhd_mediators="all",
+            mhd_mediator_donors="all",
+            mhd_elsasser_mediators="true",
+            mhd_condition_mediators="0,1",
+        )
+        consistency(attrs, data, *fields, tol)
+        resumed = root / "resumed"
+        settings = (
+            root / "variable" / "input"
+        ).read_text() + "checkpoint_interval = 1e-9\n"
+        interrupt(args.executable, resumed, args.ranks, settings, 33)
+        run(args.executable, resumed, args.ranks, settings)
+        assert "Restored " in (resumed / "run.log").read_text()
+        _, restored = read_output(resumed / "transfer.%05T.bp")
+        assert restored.keys() == data.keys()
+        for key in data:
+            close(restored[key], data[key], tol, key)
+        print("PASS restart of conditioned work and MHD theory products", flush=True)
+        print(
+            "PASS volume/mass moments, Parseval, FU and conditioned work partitions",
+            flush=True,
+        )
+
+        shape = (n,) * 3
+        z, y, x = np.indices(shape) * 2 * np.pi / n
+        rho, pressure = np.full(shape, 4.0), np.ones(shape)
+        u = 0.25 * np.array([np.cos(2 * z), np.sin(2 * z), np.zeros(shape)])
+        guide = np.zeros_like(u)
+        guide[2] = 1
+        for label, b in (("wave", guide - 2 * u), ("zero_field", np.zeros_like(u))):
+            fields = (rho, u, b, pressure, None)
+            attrs, data = analyze(
+                args.executable,
+                root,
+                label,
+                fields,
+                args.ranks,
+                mhd_theory_only="true",
+            )
+            consistency(attrs, data, *fields, tol)
+            mach = moments(attrs, data, "octave_mach", "mach_moments")
+            pair = moments(attrs, data, "pair_moments", "pair_moments")
+            for name in ("count", "valid_guide_count"):
+                sums = pair[name].sum(axis=(-1, -2))
+                close(sums, rho.size if name == "count" or label == "wave" else 0, tol)
+            if label == "wave":
+                close(mach["mach_sum"][0].sum(axis=-1) / rho.size, 0.5, tol)
+                close(mach["sub_alfvenic_count"][0].sum(axis=-1), rho.size, tol)
+                # For the sharp guide and axial separation, delta b0 = -delta u.
+                strength = pair["ub_product_sum"][0, 0, 2].sum()
+                assert strength > 0
+                close(pair["ub_cosine_sum"][0, 0, 2].sum() / rho.size, -1, tol)
+                close(pair["ub_cross_sum"][0, 0, 2].sum(), 0, tol)
+                prop = moments(attrs, data, "propagation", "propagation_labels")
+                close(prop["guide_propagation_squared"][0] / rho.size, [0, 0.25], tol)
+                close(prop["same_band_strain_squared"][0] / rho.size, [0, 0], tol)
+                spectrum_labels = attrs["mhd_theory_spectrum_moments"]
+                wave_power = data["theory_mean_frame_spectra"][
+                    ..., spectrum_labels.index("z0_minus_energy")
+                ]
+                close(wave_power[2, 0], 0.0625, tol)
+                close(wave_power[2, :].sum(), wave_power[2, 0], tol)
+                control = attrs["mhd_theory_pair_frames"].index(
+                    "strength_matched_shuffled_heat"
+                )
+                heat = attrs["mhd_theory_pair_frames"].index("heat_2")
+                close(
+                    pair["valid_guide_count"][:, control].sum(axis=(-1, -2)),
+                    pair["valid_guide_count"][:, heat].sum(axis=(-1, -2)),
+                    tol,
+                )
+
+            else:
+                close(mach["count"][..., -2], rho.size, tol)
+            print(
+                f"PASS {label}: midpoint geometry, Mach ratio and exceptional counts",
+                flush=True,
+            )
+
+        fold = np.array([np.zeros(shape), np.sin(2 * x), np.zeros(shape)])
+        fields = (rho, u, fold, pressure, None)
+        attrs, data = analyze(
+            args.executable, root, "fold", fields, args.ranks, mhd_theory_only="true"
+        )
+        geometry = moments(attrs, data, "geometry_moments", "geometry_labels")
+        close(geometry["stretch_squared"], 0, tol)
+        assert geometry["B_cross_J_squared"] > 0
+        pair = moments(attrs, data, "pair_moments", "pair_moments")
+        frame = attrs["mhd_theory_pair_frames"].index("two_point")
+        count = pair["polarity_valid_count"][1, frame, 0].sum()
+        assert count > 0
+        close(pair["polarity_reversals"][1, frame, 0].sum() / count, 1, tol)
+        close(pair["polarity_P2_sum"][1, frame, 0].sum() / count, 1, tol)
+        bad = fold.copy()
+        bad[0] = 0.5 * np.cos(2 * x)
+        attrs, projected = analyze(
+            args.executable,
+            root,
+            "projected",
+            (rho, u, bad, pressure, None),
+            args.ranks,
+            mhd_theory_only="true",
+            mhd_project_magnetic="true",
+        )
+        close(projected["theory_spectra"], data["theory_spectra"], tol)
+        print(
+            "PASS solenoidal fold, polarity versus orientation and magnetic projection",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()

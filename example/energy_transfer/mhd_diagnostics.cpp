@@ -1,12 +1,14 @@
 #include "mhd_diagnostics.hpp"
 
 #include "analysis_checkpoint.hpp"
+#include "mhd_snapshot_diagnostics.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <utility>
@@ -21,205 +23,33 @@
 #include "utils/fft_manager.hpp"
 
 namespace energy_transfer {
+
+std::vector<int> SelectShellIndices(const std::string &text, int count) {
+  std::vector<int> result;
+  if (text == "all") {
+    result.resize(count);
+    std::iota(result.begin(), result.end(), 0);
+  } else {
+    std::istringstream input(text);
+    std::string token;
+    while (std::getline(input, token, ',')) {
+      std::size_t parsed = 0;
+      const auto index = std::stoi(token, &parsed);
+      PARTHENON_REQUIRE_THROWS(parsed == token.size() && index >= 0 && index < count,
+                               "MHD shell index out of bounds");
+      result.push_back(index);
+    }
+    std::sort(result.begin(), result.end());
+    PARTHENON_REQUIRE_THROWS(std::adjacent_find(result.begin(), result.end()) ==
+                                 result.end(),
+                             "MHD shell selections must be unique");
+  }
+  return result;
+}
+
 namespace {
 
-using parthenon::Real;
-using Complex = Kokkos::complex<Real>;
-using FourierField = parthenon::ParArray1D<Complex>;
-using Policy = Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>;
 constexpr auto block = "energy_transfer";
-
-void Sum(double *values, int count) {
-  PARTHENON_MPI_CHECK(
-      MPI_Allreduce(MPI_IN_PLACE, values, count, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD));
-}
-
-double Maximum(double value) {
-  PARTHENON_MPI_CHECK(
-      MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD));
-  return value;
-}
-
-struct SpectralGrid {
-  parthenon::FFTManager::KernelHelper grid;
-
-  KOKKOS_INLINE_FUNCTION
-  Kokkos::Array<int, 3> Mode(std::size_t p) const {
-    const auto &box = grid.fourier_box;
-    const auto nx = box.size[0], ny = box.size[1];
-    const int i = p % nx + box.low[0];
-    const int j = (p / nx) % ny + box.low[1];
-    const int k = p / (std::size_t(nx) * ny) + box.low[2];
-    const auto mode = grid.Wavevector(k, j, i);
-    return {mode[2], mode[1], mode[0]};
-  }
-
-  KOKKOS_INLINE_FUNCTION
-  Kokkos::Array<int, 3> DerivativeMode(std::size_t p) const {
-    auto mode = Mode(p);
-    const Kokkos::Array<int, 3> extent{grid.nx1, grid.nx2, grid.nx3};
-    // A real discrete first derivative annihilates the Nyquist mode on its axis.
-    for (int d = 0; d < 3; ++d) {
-      if (extent[d] % 2 == 0 && mode[d] == extent[d] / 2) mode[d] = 0;
-    }
-    return mode;
-  }
-
-  KOKKOS_INLINE_FUNCTION
-  double Radius(std::size_t p) const {
-    const auto k = Mode(p);
-    return Kokkos::sqrt(double(k[0]) * k[0] + double(k[1]) * k[1] + double(k[2]) * k[2]);
-  }
-
-  KOKKOS_INLINE_FUNCTION
-  double Multiplicity(std::size_t p) const {
-    const auto kx = Mode(p)[0];
-    return (kx == 0 || 2 * kx == grid.nx1) ? 1.0 : 2.0;
-  }
-};
-
-class SpectralOperators {
- public:
-  SpectralOperators(parthenon::FFTManager &fft, Real length)
-      : fft(fft), geometry{fft.GetKernelHelper()}, nr(fft.size_real_space_box()),
-        nf(fft.size_fourier_space_box()), scale(2 * M_PI / length),
-        scalar("MHD scalar scratch", nr), temporary("MHD inverse scratch", nr),
-        spectrum("MHD product spectrum", nf), inverse("MHD inverse spectrum", nf) {}
-
-  void Forward(const Real *field, Complex *value, int components = 1) const {
-    Kokkos::fence();
-    for (int c = 0; c < components; ++c) {
-      fft.Forward(field + c * nr, value + c * nf);
-    }
-    Kokkos::fence();
-  }
-
-  void Backward(const Complex *value, Real *field) const {
-    Kokkos::fence();
-    fft.Backward(value, field);
-    Kokkos::fence();
-  }
-
-  void Filter(const FourierField &original, const Field &filtered,
-              const FourierField &filtered_ft, double low, double high) const {
-    const auto n = nf;
-    const auto grid = geometry;
-    for (std::size_t c = 0; c < filtered.extent(0) / nr; ++c) {
-      auto src = original.data() + c * nf;
-      auto dst = filtered_ft.data() + c * nf;
-      Kokkos::parallel_for(
-          "MHD shell mask", Policy(0, n), KOKKOS_LAMBDA(std::size_t p) {
-            const auto radius = grid.Radius(p);
-            dst[p] = radius > low && radius <= high ? src[p] : Complex{};
-          });
-      Backward(dst, filtered.data() + c * nr);
-    }
-  }
-
-  void Derivative(const Complex *source, int d, Real *destination) const {
-    const auto grid = geometry;
-    const auto factor = scale;
-    const auto work = inverse.data();
-    Kokkos::parallel_for(
-        "MHD spectral derivative", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
-          work[p] = Complex(0, factor * grid.DerivativeMode(p)[d]) * source[p];
-        });
-    Backward(work, destination);
-  }
-
-  void Gradient(const Field &source, const Field &target) const {
-    Forward(source.data(), spectrum.data());
-    for (int d = 0; d < 3; ++d) {
-      Derivative(spectrum.data(), d, target.data() + d * nr);
-    }
-  }
-
-  void Divergence(const FourierField &source, const Field &target) const {
-    const auto grid = geometry;
-    const auto n = nf;
-    const auto factor = scale;
-    const auto work = inverse.data();
-    Kokkos::parallel_for(
-        "MHD spectral divergence", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
-          const auto k = grid.DerivativeMode(p);
-          work[p] =
-              Complex(0, factor) * (Real(k[0]) * source(p) + Real(k[1]) * source(p + n) +
-                                    Real(k[2]) * source(p + 2 * n));
-        });
-    Backward(work, target.data());
-  }
-
-  void Project(const Field &field, const FourierField &ft,
-               Real longitudinal_fraction) const {
-    const auto grid = geometry;
-    const auto n = nf;
-    Kokkos::parallel_for(
-        "MHD Helmholtz projection", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
-          const auto k = grid.DerivativeMode(p);
-          const Real k2 = Real(k[0]) * k[0] + Real(k[1]) * k[1] + Real(k[2]) * k[2];
-          if (k2 == 0) return;
-          const auto coefficient =
-              (1 - longitudinal_fraction) / k2 *
-              (Real(k[0]) * ft(p) + Real(k[1]) * ft(p + n) + Real(k[2]) * ft(p + 2 * n));
-          for (int d = 0; d < 3; ++d)
-            ft(p + d * n) -= Real(k[d]) * coefficient;
-        });
-    for (int d = 0; d < 3; ++d)
-      Backward(ft.data() + d * nf, field.data() + d * nr);
-  }
-
-  // Add j_coeff * J_v X + d_coeff * D_v X. Accumulate all three
-  // conservative derivatives in Fourier space before transforming back.
-  void Transport(const Field &v, const Field &x, const FourierField &x_ft,
-                 const Field &rhs, Real j_coeff, Real d_coeff) const {
-    const auto n = nr;
-    const auto grid = geometry;
-    const auto factor = scale * d_coeff;
-    const auto product = scalar.data();
-    const auto derivative = temporary.data();
-    const auto term = spectrum.data();
-    const auto div = inverse.data();
-    for (std::size_t c = 0; c < x.extent(0) / nr; ++c) {
-      const auto source = x.data() + c * nr;
-      const auto target = rhs.data() + c * nr;
-      if (j_coeff != 0) {
-        for (int d = 0; d < 3; ++d) {
-          Derivative(x_ft.data() + c * nf, d, derivative);
-          const auto speed = v.data() + d * n;
-          Kokkos::parallel_for(
-              "MHD advective form", Policy(0, nr), KOKKOS_LAMBDA(std::size_t p) {
-                target[p] += j_coeff * speed[p] * derivative[p];
-              });
-        }
-      }
-      if (d_coeff != 0) {
-        Kokkos::deep_copy(inverse, Complex{});
-        for (int d = 0; d < 3; ++d) {
-          const auto speed = v.data() + d * n;
-          Kokkos::parallel_for(
-              "MHD conservative product", Policy(0, nr),
-              KOKKOS_LAMBDA(std::size_t p) { product[p] = speed[p] * source[p]; });
-          Forward(product, term);
-          Kokkos::parallel_for(
-              "MHD conservative derivative", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
-                div[p] += Complex(0, factor * grid.DerivativeMode(p)[d]) * term[p];
-              });
-        }
-        Backward(div, derivative);
-        Kokkos::parallel_for(
-            "MHD add conservative form", Policy(0, nr),
-            KOKKOS_LAMBDA(std::size_t p) { target[p] += derivative[p]; });
-      }
-    }
-  }
-
-  parthenon::FFTManager &fft;
-  SpectralGrid geometry;
-  std::size_t nr, nf;
-  Real scale;
-  Field scalar, temporary;
-  FourierField spectrum, inverse;
-};
 
 using ShellValues = std::array<std::vector<double>, 2>;
 
@@ -343,8 +173,13 @@ void ReduceColumns(Columns &columns) {
   }
 }
 
-void PlaceColumn(Columns &matrices, const Columns &columns, int q, int n) {
+void PlaceColumn(MhdDiagnostics &out, const SnapshotOptions &options, Columns &matrices,
+                 const Columns &columns, int q, int n) {
   for (const auto &[name, column] : columns) {
+    if (name.starts_with("theory_work/")) {
+      MachConditioning::Place(out, options, q, name, column);
+      continue;
+    }
     auto &matrix = matrices.try_emplace(name, std::size_t(n) * n, 0.).first->second;
     for (int k = 0; k < n; ++k)
       matrix[k * n + q] = column.at(k);
@@ -355,12 +190,17 @@ std::string TriadKey(int p, int q) {
   return "mhd/triad/" + std::to_string(p) + "/" + std::to_string(q);
 }
 
-void PlaceTriad(MhdDiagnostics &out, const Columns &columns, std::size_t p,
-                std::size_t q) {
+void PlaceTriad(MhdDiagnostics &out, const SnapshotOptions &options,
+                const Columns &columns, std::size_t p, std::size_t q) {
   const auto n = out.edges.size() - 1;
   const auto nd = out.mediator_donors.size();
   const auto np = out.mediators.size();
   for (const auto &[name, column] : columns) {
+    if (name.starts_with("theory_work/")) {
+      MachConditioning::Place(out, options, out.mediator_donors[q], name, column,
+                              out.mediators[p]);
+      continue;
+    }
     auto &dataset =
         out.datasets.try_emplace("mhd_triad_" + name, MhdDataset{{np, n, nd}, {}})
             .first->second;
@@ -396,28 +236,6 @@ void ExportMatrices(MhdDiagnostics &out, Columns &matrices, int n) {
   }
 }
 
-std::vector<int> Indices(const std::string &text, int count) {
-  std::vector<int> result;
-  if (text == "all") {
-    result.resize(count);
-    std::iota(result.begin(), result.end(), 0);
-  } else {
-    std::istringstream input(text);
-    std::string token;
-    while (std::getline(input, token, ',')) {
-      std::size_t parsed = 0;
-      const auto index = std::stoi(token, &parsed);
-      PARTHENON_REQUIRE_THROWS(parsed == token.size() && index >= 0 && index < count,
-                               "MHD shell index out of bounds");
-      result.push_back(index);
-    }
-    std::sort(result.begin(), result.end());
-    PARTHENON_REQUIRE_THROWS(std::adjacent_find(result.begin(), result.end()) ==
-                                 result.end(),
-                             "MHD shell selections must be unique");
-  }
-  return result;
-}
 
 void ValidateInput(const SpectralOperators &ops, const Field &rho,
                    const Field &pressure) {
@@ -671,27 +489,35 @@ class TransferAnalysis {
 
   void Standard(int q, Columns &mat, const Field &advecting, const Field &tension,
                 const Field &magnetic_mediator, const Field &thermal_mediator,
-                bool complete) {
+                bool complete, MachConditioning *conditioning = nullptr) {
     const auto nr = ops.nr;
     const auto rhs = vector_rhs, work = scalar_work, r = radius;
+    const auto kinetic = [&](const std::string &name, const std::string &sign_term = {}) {
+      StoreVector(mat, name, 0, complete, sign_term);
+      if (conditioning && (complete || name == "BUT"))
+        conditioning->Record(mat, name, rhs);
+    };
     const auto advect = [&](const ShellField &field, const std::string &name, int role) {
       Kokkos::deep_copy(rhs, Real{});
       ops.Transport(advecting, field.real, field.ft, rhs, -0.5, -0.5);
-      StoreVector(mat, name, role, complete);
+      if (role == 0)
+        kinetic(name);
+      else
+        StoreVector(mat, name, role, complete);
     };
     advect(wq, "UU", 0);
     advect(bq, "BB", 1);
 
     Kokkos::deep_copy(rhs, Real{});
     ops.Transport(tension, bq.real, bq.ft, rhs, 1., 0.);
-    StoreVector(mat, "BUT", 0, complete);
+    kinetic("BUT");
 
     Kokkos::deep_copy(rhs, Real{});
     ops.Transport(tension, wq.real, wq.ft, rhs, 0., 1.);
     StoreVector(mat, "UBTb", 1, complete);
 
     MagneticPressureU(magnetic_mediator, bq.real);
-    StoreVector(mat, "BUPbb", 0, complete, "magnetic_pressure");
+    kinetic("BUPbb", "magnetic_pressure");
     MagneticPressureB(magnetic_mediator, wq.real);
     StoreVector(mat, "UBPbb", 1, complete, "magnetic_pressure");
 
@@ -725,7 +551,7 @@ class TransferAnalysis {
     if (!complete) return;
     Filter(pressure_ft, pq, q);
     PressureGradient(pq.real, -1.);
-    StoreVector(mat, "PU", 0, true, "thermal_pressure");
+    kinetic("PU", "thermal_pressure");
     if (inverse_density_alfven.extent(0) > 0) InverseDensityTransfers(mat);
 
     if (acceleration.extent(0)) {
@@ -744,13 +570,14 @@ class TransferAnalysis {
     }
   }
 
-  void Elsasser(Columns &mat) {
+  void Elsasser(Columns &mat, const Field &advecting, const Field &tension,
+                bool complete = true) {
     const auto nr = ops.nr, nf = ops.nf;
     const auto W = wq.real, B = bq.real;
     const auto W_ft = wq.ft, B_ft = bq.ft;
     const auto z = signed_q.real, other = opposite_q.real;
     const auto z_ft = signed_q.ft, other_ft = opposite_q.ft;
-    const auto v = signed_advecting, u = velocity, b = alfven;
+    const auto v = signed_advecting, u = advecting, b = tension;
     const auto rhs = vector_rhs;
     for (const int s : {1, -1}) {
       Kokkos::parallel_for(
@@ -767,20 +594,22 @@ class TransferAnalysis {
 
       Kokkos::deep_copy(rhs, Real{});
       ops.Transport(v, z, z_ft, rhs, -0.5, 0.);
-      if (out.mode == "incompressible") {
+      if (complete && out.mode == "incompressible") {
         const auto classical = products.Contract(rhs, weighted_ft, magnetic_ft);
         const std::string name = s == 1 ? "z_plus_classical" : "z_minus_classical";
         AddColumn(mat, name, classical[0]);
         AddColumn(mat, name, classical[1], s);
       }
       ops.Transport(v, z, z_ft, rhs, 0., -0.5);
-      StoreSign(mat, "cascade", s, products.Contract(rhs, weighted_ft, magnetic_ft));
+      StoreSign(mat, "cascade", s, products.Contract(rhs, weighted_ft, magnetic_ft), 1,
+                complete);
       Kokkos::deep_copy(rhs, Real{});
       ops.Transport(b, other, other_ft, rhs, -0.5 * s, 0.5 * s);
-      StoreSign(mat, "coupling", s, products.Contract(rhs, weighted_ft, magnetic_ft));
+      StoreSign(mat, "coupling", s, products.Contract(rhs, weighted_ft, magnetic_ft), 1,
+                complete);
     }
 
-    if (out.pressure_donors) {
+    if (complete && out.pressure_donors) {
       // The contribution of a single polarity to W_Q and B_Q is Z^t_Q/2
       // and t Z^t_Q/2, respectively.
       for (const int t : {1, -1}) {
@@ -804,7 +633,8 @@ class TransferAnalysis {
     }
   }
 
-  void Mediators(AnalysisCheckpoint &checkpoint) {
+  void Mediators(AnalysisCheckpoint &checkpoint, bool elsasser,
+                 const SnapshotOptions &options, MachConditioning *conditioning) {
     checkpoint.Report("Computing MHD mediator transfers", true);
     const auto &p_indices = out.mediators;
     const auto &q_indices = out.mediator_donors;
@@ -813,6 +643,10 @@ class TransferAnalysis {
     ShellField u("MHD U mediator", ops, 3), b("MHD Alfven mediator", ops, 3),
         B("MHD B mediator", ops, 3), S("MHD S mediator", ops, 1);
     for (std::size_t p = 0; p < p_indices.size(); ++p) {
+      auto *conditional = std::binary_search(options.mediators.begin(),
+                                             options.mediators.end(), p_indices[p])
+                              ? conditioning
+                              : nullptr;
       bool filtered = false;
       for (std::size_t q = 0; q < q_indices.size(); ++q) {
         const auto key = TriadKey(p_indices[p], q_indices[q]);
@@ -829,12 +663,20 @@ class TransferAnalysis {
         }
         Columns columns;
         BindDonor(q_indices[q]);
-        Standard(q_indices[q], columns, u.real, b.real, B.real, S.real, false);
+        if (conditional) conditional->Prepare(q_indices[q]);
+        Standard(q_indices[q], columns, u.real, b.real, B.real, S.real, false,
+                 conditional);
+        if (elsasser) Elsasser(columns, u.real, b.real, false);
         ReduceColumns(columns);
-        PlaceTriad(out, columns, p, q);
+        PlaceTriad(out, options, columns, p, q);
         checkpoint.Save(key, std::move(columns));
       }
     }
+  }
+
+  SnapshotFields SnapshotInputs(const Field &rho, const Field &pressure) const {
+    return {rho,         velocity,    magnetic,    pressure, acceleration,
+            velocity_ft, magnetic_ft, weighted_ft, rho_ft,   acceleration_ft};
   }
 
   const SpectralOperators &ops;
@@ -953,10 +795,11 @@ class TransferAnalysis {
   }
 
   static void StoreSign(Columns &mat, const std::string &name, int s,
-                        const ShellValues &value, int factor = 1) {
+                        const ShellValues &value, int factor = 1, bool complete = true) {
     const std::string stem = s == 1 ? "z_plus_" : "z_minus_";
     AddColumn(mat, stem + name, value[0], 0.5 * factor);
     AddColumn(mat, stem + name, value[1], 0.5 * factor * s);
+    if (!complete) return;
     AddColumn(mat, stem + "total", value[0], 0.5 * factor);
     AddColumn(mat, stem + "total", value[1], 0.5 * factor * s);
     AddColumn(mat, stem + "mixed", value[0], 0.5 * factor);
@@ -1019,10 +862,10 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
     }
   }
   const auto n = out.edges.size() - 1;
-  out.mediators = Indices(input.GetOrAddString(block, "mhd_mediators", ""), n);
+  out.mediators = SelectShellIndices(input.GetOrAddString(block, "mhd_mediators", ""), n);
   if (!out.mediators.empty()) {
     out.mediator_donors =
-        Indices(input.GetOrAddString(block, "mhd_mediator_donors", "all"), n);
+        SelectShellIndices(input.GetOrAddString(block, "mhd_mediator_donors", "all"), n);
     PARTHENON_REQUIRE_THROWS(!out.mediator_donors.empty(),
                              "Select at least one MHD donor shell");
   }
@@ -1036,6 +879,16 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
   PARTHENON_REQUIRE_THROWS(density_fraction >= 0 && density_fraction <= 1 &&
                                longitudinal_fraction >= 0 && longitudinal_fraction <= 1,
                            "MHD density and longitudinal fractions must be in [0,1]");
+  const bool elsasser_mediators =
+      input.GetOrAddBoolean(block, "mhd_elsasser_mediators", false);
+  if (elsasser_mediators)
+    out.descriptions["mhd_elsasser_mediator_terms"] =
+        "cascade uses u_P minus polarity*b_P; coupling uses b_P";
+  const SnapshotOptions snapshot(input, out);
+  if (snapshot.only) {
+    out.mediators.clear();
+    out.mediator_donors.clear();
+  }
   const auto *setup = checkpoint.Find("mhd/setup");
   if (setup) {
     for (const auto &[name, values] : *setup) {
@@ -1048,10 +901,10 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
 
   Columns matrices;
   bool donor_work = false;
-  for (std::size_t q = 0; q < n; ++q) {
+  for (std::size_t q = 0; !snapshot.only && q < n; ++q) {
     const auto *saved = checkpoint.Find("mhd/donor/" + std::to_string(q));
     if (saved)
-      PlaceColumn(matrices, *saved, q, n);
+      PlaceColumn(out, snapshot, matrices, *saved, q, n);
     else
       donor_work = true;
   }
@@ -1061,13 +914,13 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
       const auto *saved =
           checkpoint.Find(TriadKey(out.mediators[p], out.mediator_donors[q]));
       if (saved)
-        PlaceTriad(out, *saved, p, q);
+        PlaceTriad(out, snapshot, *saved, p, q);
       else
         mediator_work = true;
     }
   }
 
-  if (!setup || donor_work || mediator_work) {
+  if (!setup || donor_work || mediator_work || snapshot.enabled) {
     checkpoint.Report("Preparing MHD spectral fields", true);
     SpectralOperators ops(fft, length);
     if (!setup) {
@@ -1093,6 +946,18 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
         if (!name.starts_with("mhd_triad_")) values.emplace(name, dataset.values);
       checkpoint.Save("mhd/setup", std::move(values));
     }
+    bool condition_work = false;
+    for (const auto q : snapshot.donors)
+      condition_work |= !checkpoint.Find("mhd/donor/" + std::to_string(q));
+    for (const auto p : snapshot.mediators)
+      for (const auto q : snapshot.mediator_donors)
+        condition_work |= !checkpoint.Find(TriadKey(p, q));
+    std::unique_ptr<MachConditioning> conditioning;
+    if (condition_work) {
+      checkpoint.Report("Preparing Mach-conditioned receiver shells", true);
+      conditioning = std::make_unique<MachConditioning>(
+          ops, analysis.SnapshotInputs(rho, pressure), snapshot, out);
+    }
     timer.reset();
     if (donor_work) checkpoint.Report("Computing MHD and Elsasser donor columns", true);
     for (std::size_t q = 0; donor_work && q < n; ++q) {
@@ -1101,17 +966,24 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
       checkpoint.Report("MHD donor " + std::to_string(q + 1) + "/" + std::to_string(n));
       Columns columns;
       analysis.BindDonor(q);
+      if (conditioning) conditioning->Prepare(q);
       analysis.Standard(q, columns, analysis.velocity, analysis.alfven, analysis.magnetic,
-                        analysis.thermal, true);
-      analysis.Elsasser(columns);
+                        analysis.thermal, true, conditioning.get());
+      analysis.Elsasser(columns, analysis.velocity, analysis.alfven);
       ReduceColumns(columns);
-      PlaceColumn(matrices, columns, q, n);
+      PlaceColumn(out, snapshot, matrices, columns, q, n);
       checkpoint.Save(key, std::move(columns));
     }
+    if (snapshot.mediators.empty()) conditioning.reset();
     out.statistics["transfer_seconds"] = Maximum(timer.seconds());
     timer.reset();
-    if (mediator_work) analysis.Mediators(checkpoint);
+    if (mediator_work)
+      analysis.Mediators(checkpoint, elsasser_mediators, snapshot, conditioning.get());
+    conditioning.reset();
     out.statistics["mediator_seconds"] = Maximum(timer.seconds());
+    if (snapshot.enabled)
+      AnalyzeSnapshot(ops, analysis.SnapshotInputs(rho, pressure), snapshot, out,
+                      checkpoint);
   } else {
     out.statistics["transfer_seconds"] = 0;
     out.statistics["mediator_seconds"] = 0;
@@ -1152,6 +1024,12 @@ void MhdDiagnostics::Write(openPMD::Iteration &iteration) const {
   }
   for (auto &[name, value] : statistics)
     iteration.setAttribute("mhd_" + name, value);
+  for (const auto &[name, value] : descriptions)
+    iteration.setAttribute(name, value);
+  for (const auto &[name, value] : coordinates)
+    if (!value.empty()) iteration.setAttribute(name, value);
+  for (const auto &[name, value] : labels)
+    if (!value.empty()) iteration.setAttribute(name, value);
   for (const auto &[name, dataset] : datasets) {
     auto field = iteration.meshes[name][openPMD::MeshRecordComponent::SCALAR];
     field.resetDataset(openPMD::Dataset(openPMD::Datatype::DOUBLE, dataset.shape));
@@ -1164,7 +1042,8 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
                   const std::string &filename, const std::string &source,
                   const Field &rho, const Field &velocity, const Field &magnetic,
                   const Field &pressure, const Field &acceleration, double length,
-                  double gamma, double time, AnalysisCheckpoint *checkpoint) {
+                  double gamma, double time, const SnapshotIdentity &identity,
+                  AnalysisCheckpoint *checkpoint) {
   SpectralOperators ops(fft, length);
   const auto grid = ops.geometry;
   const auto nx = grid.grid.nx1;
@@ -1207,6 +1086,16 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
   io.DefineAttribute("energy_transfer_box_length", length);
   io.DefineAttribute("energy_transfer_gamma", gamma);
   if (std::isfinite(time)) io.DefineAttribute("energy_transfer_time", time);
+  io.DefineAttribute("energy_transfer_time_unit", identity.time_unit);
+  if (identity.cycle) io.DefineAttribute("energy_transfer_cycle", *identity.cycle);
+  if (!identity.iteration.empty())
+    io.DefineAttribute("energy_transfer_source_iteration", identity.iteration);
+  if (!identity.revision.empty())
+    io.DefineAttribute("energy_transfer_source_revision", identity.revision);
+  if (!identity.solver_deck.empty())
+    io.DefineAttribute("energy_transfer_source_deck", identity.solver_deck);
+  if (!identity.parent.empty())
+    io.DefineAttribute("energy_transfer_source_parent", identity.parent);
   std::vector<std::pair<std::string, const Real *>> fields{{"rho", rho.data()},
                                                            {"pres", pressure.data()}};
   const std::array<std::pair<const char *, const Field *>, 3> vectors{
