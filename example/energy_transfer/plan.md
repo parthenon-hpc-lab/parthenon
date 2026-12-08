@@ -612,6 +612,34 @@ coarse cell centers with those of the retained fine cells while keeping
 the box length at one. Both BP5 exports record the source and analysis
 shapes, stride, and available source time.
 
+### Progress and restart
+
+Rank 0 reports analysis phases and timed progress to the terminal. The
+following controls belong to `<energy_transfer>` and times are in seconds.
+
+| Parameter | Default | Effect |
+|---|---:|---|
+| `progress_interval` | 30 | Minimum time between progress messages within a phase. Zero leaves phase and checkpoint messages enabled. |
+| `checkpoint_interval` | 600 | Save reduced results after this interval at the next completed work unit. Zero disables new checkpoint writes. |
+| `resume` | true | Restore an existing checkpoint or exit successfully when the requested BP5 output is already complete. Use false to start a fresh calculation and replace that output. |
+
+During analysis, the restart file is named after the output iteration,
+for example `transfer.00000.bp.checkpoint`. Rank 0 writes a temporary file
+and renames it over the previous checkpoint. A checkpoint includes
+completed donor columns, direct flux cutoffs, spectra, MHD setup diagnostics,
+and individual mediator–donor combinations. A job interrupted inside a work
+unit starts that unit again. The low-pass export is a separate work unit
+whose progress is reported per field.
+
+Restart with the same analysis settings and output path. The file-based
+reader checks the source BP5 path, file sizes and modification times, and
+the recorded settings, code revision, and precision. MPI rank counts and
+MeshBlock sizes may change for the same file-backed grid. The analysis
+rebuilds the FFT inputs needed by the missing work. Once results are
+complete, it stages and publishes the usual openPMD BP5 and removes the
+restart file. Outputs made by earlier versions lack the restart signature.
+Use a new output name or explicitly set `resume = false` for those files.
+
 ### 6. Document each verification and maintain an overview
 
 - Write a separate Markdown document, Python script, or Python notebook for

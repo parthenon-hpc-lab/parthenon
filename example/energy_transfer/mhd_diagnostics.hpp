@@ -20,6 +20,8 @@ class ParameterInput;
 
 namespace energy_transfer {
 
+class AnalysisCheckpoint;
+
 using Field = parthenon::ParArray1D<parthenon::Real>;
 
 struct MhdDataset {
@@ -50,14 +52,14 @@ struct MhdDiagnostics {
 MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManager &fft,
                           const Field &rho, const Field &velocity, const Field &magnetic,
                           const Field &pressure, const Field &acceleration,
-                          const std::vector<double> &edges,
-                          parthenon::Real length, parthenon::Real gamma);
+                          const std::vector<double> &edges, parthenon::Real length,
+                          parthenon::Real gamma, AnalysisCheckpoint &checkpoint);
 
 void WriteLowPass(parthenon::FFTManager &fft, int resolution, parthenon::Real cutoff,
                   const std::string &filename, const std::string &source,
                   const Field &rho, const Field &velocity, const Field &magnetic,
                   const Field &pressure, const Field &acceleration, double length,
-                  double gamma, double time);
+                  double gamma, double time, AnalysisCheckpoint *checkpoint = nullptr);
 
 } // namespace energy_transfer
 

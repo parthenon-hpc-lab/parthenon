@@ -1,5 +1,6 @@
 #include <array>
 #include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -10,12 +11,14 @@
 #include <adios2.h>
 #include <openPMD/openPMD.hpp>
 
+#include "analysis_checkpoint.hpp"
 #include "energy_transfer_driver.hpp"
 #include "mhd_diagnostics.hpp"
 #include <parthenon/driver.hpp>
 #include <utils/calc_spectrum.hpp>
 
 using namespace parthenon::driver::prelude;
+using energy_transfer::AnalysisCheckpoint;
 using energy_transfer::EnergyTransferDriver;
 
 // Keep shell-transfer accumulations, MPI collectives, and output matrices in double
@@ -268,17 +271,17 @@ static void SpectralDivergence(parthenon::FFTManager *fft_mgr,
 // Positive flux transfers energy toward larger wavenumbers. As for the shell
 // matrices, these are spatial sums, not volume averages. The advecting U is full.
 // ============================================================================
-static parthenon::HostArray2D<TransferReal> CrossScaleFlux(
-    parthenon::FFTManager *fft_mgr,
-    const parthenon::ParArray1D<Kokkos::complex<Real>> &FT_field,
-    const parthenon::ParArray1D<Real> &velocity,
-    const parthenon::ParArray1D<Real> &div_velocity,
-    parthenon::ParArray1D<Kokkos::complex<Real>> &FT_scratch,
-    const std::vector<Real> &edges, Real two_pi_over_L) {
+static void CrossScaleFlux(parthenon::FFTManager *fft_mgr,
+                           const parthenon::ParArray1D<Kokkos::complex<Real>> &FT_field,
+                           const parthenon::ParArray1D<Real> &velocity,
+                           const parthenon::ParArray1D<Real> &div_velocity,
+                           parthenon::ParArray1D<Kokkos::complex<Real>> &FT_scratch,
+                           const std::vector<Real> &edges, Real two_pi_over_L,
+                           parthenon::HostArray2D<TransferReal> &flux,
+                           AnalysisCheckpoint &checkpoint, const std::string &name) {
+  checkpoint.Report("Computing " + name, true);
   const auto nr = fft_mgr->size_real_space_box();
   const auto nf = fft_mgr->size_fourier_space_box();
-  parthenon::HostArray2D<TransferReal> flux("cross_scale_flux", edges.size(), 3);
-  Kokkos::deep_copy(flux, 0.0);
   parthenon::ParArray1D<Real> low("flux_low", 3 * nr);
   parthenon::ParArray1D<Real> high("flux_high", 3 * nr);
   parthenon::ParArray1D<Real> advection("flux_advection", 3 * nr);
@@ -286,6 +289,10 @@ static parthenon::HostArray2D<TransferReal> CrossScaleFlux(
 
   // At the first/last edge one side is empty, so both endpoint fluxes are zero.
   for (std::size_t s = 1; s + 1 < edges.size(); ++s) {
+    const auto key = name + "/" + std::to_string(s);
+    if (checkpoint.Find(key)) continue;
+    checkpoint.Report(name + " cutoff " + std::to_string(s) + "/" +
+                      std::to_string(edges.size() - 2));
     ShellFilter(fft_mgr, 3, FT_field, FT_scratch, low, edges.front(), edges[s]);
     ShellFilter(fft_mgr, 3, FT_field, FT_scratch, high, edges[s], edges.back());
     Kokkos::deep_copy(advection, 0.0);
@@ -320,8 +327,8 @@ static parthenon::HostArray2D<TransferReal> CrossScaleFlux(
     flux(s, 0) = sums[0];
     flux(s, 1) = sums[1];
     flux(s, 2) = sums[0] + sums[1];
+    checkpoint.Save(key, {{"flux", {flux(s, 0), flux(s, 1), flux(s, 2)}}});
   }
-  return flux;
 }
 
 // ============================================================================
@@ -414,6 +421,19 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     PARTHENON_FAIL("energy_transfer/output_number must be non-negative");
   }
 
+  const auto low_pass_output =
+      low_pass_resolution > 0 ? pinput->GetString("energy_transfer", "low_pass_output")
+                              : std::string();
+  AnalysisCheckpoint checkpoint(*pinput, input_file,
+                                low_pass_only ? low_pass_output : output_file,
+                                output_number, low_pass_only);
+  if (checkpoint.Complete() || (low_pass_only && checkpoint.Find("low-pass") &&
+                                std::filesystem::exists(low_pass_output))) {
+    Driver::PostExecute(DriverStatus::complete);
+    return DriverStatus::complete;
+  }
+  const bool write_output = parthenon::Globals::my_rank == 0;
+
   auto mesh_size = pmesh->mesh_size;
   const auto Nx = mesh_size.nx(parthenon::X1DIR);
   const auto Ny = mesh_size.nx(parthenon::X2DIR);
@@ -465,6 +485,8 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     std::cout << std::endl;
   }
 
+  checkpoint.Report("Preparing FFT layout and input fields", true);
+
   // --- Get FFT infrastructure ---
   PARTHENON_REQUIRE_THROWS(pmesh->DefaultNumPartitions() == 1,
                            "Only pack_size=-1 currently supported for energy transfer.");
@@ -478,9 +500,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       compute_BB || compute_BUT || compute_UBTb || compute_BUPbb || compute_UBPbb;
   const bool need_b_flat = compute_BUT || compute_UBTb;
   const bool need_FT_b = compute_UBTb;
-  const bool need_DivU = compute_UU || compute_BB || compute_flux_U || compute_flux_W;
+  const bool need_DivU = compute_UU || compute_BB;
   const bool need_FT_W = compute_UU || compute_UBTb || compute_UBPbb || compute_BUT ||
-                         compute_BUPbb || compute_PU || compute_FU || compute_flux_W;
+                         compute_BUPbb || compute_PU || compute_FU;
   const bool need_scalar_scratch = compute_UBTb || compute_BUPbb;
   const bool need_mag_loaded = need_mag || compute_spec_B || compute_mhd ||
                                low_pass_resolution > 0 ||
@@ -491,7 +513,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   parthenon::ParArray1D<Real> mag_flat("mag_flat",
                                        need_mag_loaded ? 3 * fft_size_inbox : 0);
   parthenon::ParArray1D<Real> W_flat(
-      "W_flat", !low_pass_only && (need_FT_W || compute_spec_W) ? 3 * fft_size_inbox : 0);
+      "W_flat", !low_pass_only && (need_FT_W || compute_spec_W || compute_flux_W)
+                    ? 3 * fft_size_inbox
+                    : 0);
   parthenon::ParArray1D<Real> pres_flat("pres_flat", need_pressure ? fft_size_inbox : 0);
   parthenon::ParArray1D<Real> acc_flat("acc_flat",
                                        need_acceleration ? 3 * fft_size_inbox : 0);
@@ -572,6 +596,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
     auto read_field = [&](const std::string &name, parthenon::ParArray1D<Real> dest,
                           const std::size_t offset) {
+      checkpoint.Report("Reading input field " + name, true);
       auto read = [&](auto var, auto zero) {
         using InputReal = decltype(zero);
         validate_shape(name, var.Shape());
@@ -749,15 +774,17 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     }
   }
 
-  if (low_pass_resolution > 0) {
+  if (low_pass_resolution > 0 &&
+      (!checkpoint.Find("low-pass") || !std::filesystem::exists(low_pass_output))) {
+    checkpoint.Report("Writing low-pass input " + low_pass_output, true);
     energy_transfer::WriteLowPass(
         *FFTMgr, low_pass_resolution,
         pinput->GetOrAddReal("energy_transfer", "low_pass_cutoff",
                              0.5 * low_pass_resolution),
-        pinput->GetString("energy_transfer", "low_pass_output"),
-        read_from_file ? pinput->GetString("energy_transfer", "input_file")
-                       : "mesh fields",
-        rho_flat, vel_flat, mag_flat, pres_flat, acc_flat, Lx, gamma, input_time);
+        low_pass_output, read_from_file ? input_file : "mesh fields", rho_flat, vel_flat,
+        mag_flat, pres_flat, acc_flat, Lx, gamma, input_time, &checkpoint);
+    checkpoint.Save("low-pass", {});
+    checkpoint.Flush();
   }
   if (low_pass_only) {
     Driver::PostExecute(DriverStatus::complete);
@@ -771,109 +798,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     const auto mhd_edges =
         BuildShellEdges<double>(binning, num_shells, Nx, log_shells_per_octave);
     mhd = energy_transfer::AnalyzeMhd(*pinput, *FFTMgr, rho_flat, vel_flat, mag_flat,
-                                      pres_flat, acc_flat, mhd_edges, Lx, gamma);
+                                      pres_flat, acc_flat, mhd_edges, Lx, gamma,
+                                      checkpoint);
     if (std::isfinite(input_time)) mhd.statistics["input_time"] = input_time;
-  }
-
-  // Compute W only for the legacy terms and spectra that need it.
-  if (W_flat.extent(0) > 0)
-    parthenon::par_for(
-        "ComputeW", std::size_t(0), fft_size_inbox - 1,
-        KOKKOS_LAMBDA(const std::size_t idx) {
-          const Real sqrt_rho = Kokkos::sqrt(rho_flat(idx));
-          for (int n = 0; n < 3; n++) {
-            W_flat(n * fft_size_inbox + idx) =
-                sqrt_rho * vel_flat(n * fft_size_inbox + idx);
-          }
-        });
-  Kokkos::fence();
-
-  // --- Forward FFT fields that are needed ---
-  parthenon::ParArray1D<Real> DivU("DivU", need_DivU ? fft_size_inbox : 0);
-  parthenon::ParArray1D<Kokkos::complex<Real>> FT_scratch("FT_scratch",
-                                                          3 * fft_size_outbox);
-  parthenon::ParArray1D<Kokkos::complex<Real>> FT_W(
-      "FT_W", need_FT_W ? 3 * fft_size_outbox : 0);
-  parthenon::ParArray1D<Kokkos::complex<Real>> FT_U("FT_U",
-                                                    need_DivU ? 3 * fft_size_outbox : 0);
-
-  for (int n = 0; n < 3; n++) {
-    if (need_FT_W) {
-      FFTMgr->Forward(W_flat.data() + n * fft_size_inbox,
-                      FT_W.data() + n * fft_size_outbox);
-    }
-    if (need_DivU) {
-      FFTMgr->Forward(vel_flat.data() + n * fft_size_inbox,
-                      FT_U.data() + n * fft_size_outbox);
-    }
-  }
-  if (!compute_spec_W) {
-    W_flat = parthenon::ParArray1D<Real>();
-  }
-  if (need_DivU) {
-    SpectralDivergence(FFTMgr, FT_U, FT_scratch, DivU, two_pi_over_L);
-  }
-
-  parthenon::HostArray2D<TransferReal> flux_u_h;
-  parthenon::HostArray2D<TransferReal> flux_w_h;
-  if (compute_flux_U) {
-    flux_u_h = CrossScaleFlux(FFTMgr, FT_U, vel_flat, DivU, FT_scratch, shell_edges,
-                              two_pi_over_L);
-  }
-  if (compute_flux_W) {
-    flux_w_h = CrossScaleFlux(FFTMgr, FT_W, vel_flat, DivU, FT_scratch, shell_edges,
-                              two_pi_over_L);
-  }
-  FT_U = parthenon::ParArray1D<Kokkos::complex<Real>>();
-
-  parthenon::ParArray1D<Kokkos::complex<Real>> FT_B("FT_B",
-                                                    need_mag ? 3 * fft_size_outbox : 0);
-  if (need_mag) {
-    for (int n = 0; n < 3; n++) {
-      FFTMgr->Forward(mag_flat.data() + n * fft_size_inbox,
-                      FT_B.data() + n * fft_size_outbox);
-    }
-  }
-
-  // Forward FFT pressure and acceleration if needed
-  parthenon::ParArray1D<Kokkos::complex<Real>> FT_P("FT_P",
-                                                    compute_PU ? fft_size_outbox : 0);
-  if (compute_PU) {
-    FFTMgr->Forward(pres_flat.data(), FT_P.data());
-    pres_flat = parthenon::ParArray1D<Real>();
-  }
-
-  parthenon::ParArray1D<Kokkos::complex<Real>> FT_Acc(
-      "FT_Acc", compute_FU ? 3 * fft_size_outbox : 0);
-  if (compute_FU) {
-    for (int n = 0; n < 3; n++) {
-      FFTMgr->Forward(acc_flat.data() + n * fft_size_inbox,
-                      FT_Acc.data() + n * fft_size_outbox);
-    }
-    acc_flat = parthenon::ParArray1D<Real>();
-  }
-
-  // Compute b = B/sqrt(rho) and its FT for magnetic tension terms.
-  parthenon::ParArray1D<Real> b_flat("b_flat", need_b_flat ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Kokkos::complex<Real>> FT_b("FT_b",
-                                                    need_FT_b ? 3 * fft_size_outbox : 0);
-  if (need_b_flat) {
-    parthenon::par_for(
-        "ComputeSmallB", std::size_t(0), fft_size_inbox - 1,
-        KOKKOS_LAMBDA(const std::size_t idx) {
-          const Real inv_sqrt_rho = 1.0 / Kokkos::sqrt(rho_flat(idx));
-          for (int n = 0; n < 3; n++) {
-            b_flat(n * fft_size_inbox + idx) =
-                mag_flat(n * fft_size_inbox + idx) * inv_sqrt_rho;
-          }
-        });
-    Kokkos::fence();
-  }
-  if (need_FT_b) {
-    for (int n = 0; n < 3; n++) {
-      FFTMgr->Forward(b_flat.data() + n * fft_size_inbox,
-                      FT_b.data() + n * fft_size_outbox);
-    }
   }
 
   // --- Allocate transfer matrices (host 2D views) ---
@@ -894,56 +821,193 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   auto PU_matrix = make_matrix("PU", compute_PU);
   auto FU_matrix = make_matrix("FU", compute_FU);
 
-  // --- Working arrays for shell-filtered fields (only allocate what's needed) ---
+  const std::vector<parthenon::HostArray2D<TransferReal>> matrices{
+      UUA_matrix,   UUC_matrix,   BBA_matrix,   BBC_matrix,   BUT_matrix, UBTb_matrix,
+      UBTbA_matrix, UBTbC_matrix, BUPbb_matrix, UBPbb_matrix, PU_matrix,  FU_matrix};
+  bool shell_work = false;
+  for (int q = 0; compute_shell_transfers && q < n_shells; ++q) {
+    const auto *saved = checkpoint.Find("legacy/" + std::to_string(q));
+    shell_work |= saved == nullptr;
+    if (!saved) continue;
+    for (const auto &matrix : matrices) {
+      if (matrix.extent(0) == 0) continue;
+      const auto &column = saved->at(matrix.KokkosView().label());
+      for (int k = 0; k < n_shells; ++k)
+        matrix(k, q) = column.at(k);
+    }
+  }
+
+  auto restore_flux = [&](const std::string &name, bool enabled,
+                          parthenon::HostArray2D<TransferReal> &flux) {
+    if (!enabled) return false;
+    flux = parthenon::HostArray2D<TransferReal>(name, shell_edges.size(), 3);
+    Kokkos::deep_copy(flux, 0.0);
+    bool missing = false;
+    for (std::size_t s = 1; s + 1 < shell_edges.size(); ++s) {
+      const auto *saved = checkpoint.Find(name + "/" + std::to_string(s));
+      missing |= saved == nullptr;
+      if (!saved) continue;
+      for (int t = 0; t < 3; ++t)
+        flux(s, t) = saved->at("flux").at(t);
+    }
+    return missing;
+  };
+  parthenon::HostArray2D<TransferReal> flux_u_h, flux_w_h;
+  const bool flux_u_work = restore_flux("flux_u", compute_flux_U, flux_u_h);
+  const bool flux_w_work = restore_flux("flux_w", compute_flux_W, flux_w_h);
+
+  const bool fft_W = (shell_work && need_FT_W) || flux_w_work;
+  // Compute W only for unfinished transfers, fluxes, or spectra.
+  if (fft_W || (compute_spec_W && !checkpoint.Find("spectrum/W")))
+    parthenon::par_for(
+        "ComputeW", std::size_t(0), fft_size_inbox - 1,
+        KOKKOS_LAMBDA(const std::size_t idx) {
+          const Real sqrt_rho = Kokkos::sqrt(rho_flat(idx));
+          for (int n = 0; n < 3; n++) {
+            W_flat(n * fft_size_inbox + idx) =
+                sqrt_rho * vel_flat(n * fft_size_inbox + idx);
+          }
+        });
+  Kokkos::fence();
+
+  const bool legacy_work = shell_work || flux_u_work || flux_w_work;
+  if (legacy_work) checkpoint.Report("Preparing legacy transfer FFTs", true);
+  const bool fft_U = (shell_work && need_DivU) || flux_u_work || flux_w_work;
+  // --- Forward FFT fields that are needed ---
+  parthenon::ParArray1D<Real> DivU("DivU", fft_U ? fft_size_inbox : 0);
+  parthenon::ParArray1D<Kokkos::complex<Real>> FT_scratch(
+      "FT_scratch", legacy_work ? 3 * fft_size_outbox : 0);
+  parthenon::ParArray1D<Kokkos::complex<Real>> FT_W("FT_W",
+                                                    fft_W ? 3 * fft_size_outbox : 0);
+  parthenon::ParArray1D<Kokkos::complex<Real>> FT_U("FT_U",
+                                                    fft_U ? 3 * fft_size_outbox : 0);
+
+  for (int n = 0; n < 3; n++) {
+    if (fft_W) {
+      FFTMgr->Forward(W_flat.data() + n * fft_size_inbox,
+                      FT_W.data() + n * fft_size_outbox);
+    }
+    if (fft_U) {
+      FFTMgr->Forward(vel_flat.data() + n * fft_size_inbox,
+                      FT_U.data() + n * fft_size_outbox);
+    }
+  }
+  if (!compute_spec_W) {
+    W_flat = parthenon::ParArray1D<Real>();
+  }
+  if (fft_U) {
+    SpectralDivergence(FFTMgr, FT_U, FT_scratch, DivU, two_pi_over_L);
+  }
+
+  if (flux_u_work) {
+    CrossScaleFlux(FFTMgr, FT_U, vel_flat, DivU, FT_scratch, shell_edges, two_pi_over_L,
+                   flux_u_h, checkpoint, "flux_u");
+  }
+  if (flux_w_work) {
+    CrossScaleFlux(FFTMgr, FT_W, vel_flat, DivU, FT_scratch, shell_edges, two_pi_over_L,
+                   flux_w_h, checkpoint, "flux_w");
+  }
+  FT_U = parthenon::ParArray1D<Kokkos::complex<Real>>();
+
+  parthenon::ParArray1D<Kokkos::complex<Real>> FT_B(
+      "FT_B", (shell_work && need_mag) ? 3 * fft_size_outbox : 0);
+  if (shell_work && need_mag) {
+    for (int n = 0; n < 3; n++) {
+      FFTMgr->Forward(mag_flat.data() + n * fft_size_inbox,
+                      FT_B.data() + n * fft_size_outbox);
+    }
+  }
+
+  // Forward FFT pressure and acceleration if needed
+  parthenon::ParArray1D<Kokkos::complex<Real>> FT_P(
+      "FT_P", (shell_work && compute_PU) ? fft_size_outbox : 0);
+  if (shell_work && compute_PU) {
+    FFTMgr->Forward(pres_flat.data(), FT_P.data());
+    pres_flat = parthenon::ParArray1D<Real>();
+  }
+
+  parthenon::ParArray1D<Kokkos::complex<Real>> FT_Acc(
+      "FT_Acc", (shell_work && compute_FU) ? 3 * fft_size_outbox : 0);
+  if (shell_work && compute_FU) {
+    for (int n = 0; n < 3; n++) {
+      FFTMgr->Forward(acc_flat.data() + n * fft_size_inbox,
+                      FT_Acc.data() + n * fft_size_outbox);
+    }
+    acc_flat = parthenon::ParArray1D<Real>();
+  }
+
+  // Compute b = B/sqrt(rho) and its FT for magnetic tension terms.
+  parthenon::ParArray1D<Real> b_flat(
+      "b_flat", (shell_work && need_b_flat) ? 3 * fft_size_inbox : 0);
+  parthenon::ParArray1D<Kokkos::complex<Real>> FT_b(
+      "FT_b", (shell_work && need_FT_b) ? 3 * fft_size_outbox : 0);
+  if (shell_work && need_b_flat) {
+    parthenon::par_for(
+        "ComputeSmallB", std::size_t(0), fft_size_inbox - 1,
+        KOKKOS_LAMBDA(const std::size_t idx) {
+          const Real inv_sqrt_rho = 1.0 / Kokkos::sqrt(rho_flat(idx));
+          for (int n = 0; n < 3; n++) {
+            b_flat(n * fft_size_inbox + idx) =
+                mag_flat(n * fft_size_inbox + idx) * inv_sqrt_rho;
+          }
+        });
+    Kokkos::fence();
+  }
+  if (shell_work && need_FT_b) {
+    for (int n = 0; n < 3; n++) {
+      FFTMgr->Forward(b_flat.data() + n * fft_size_inbox,
+                      FT_b.data() + n * fft_size_outbox);
+    }
+  }
+
+  // Shell-filtered work arrays are needed only for pending legacy columns.
+  const auto shell_nr = shell_work ? fft_size_inbox : 0;
+  const auto shell_nf = shell_work ? fft_size_outbox : 0;
   parthenon::ParArray1D<Real> W_Q(
-      "W_Q", (compute_UU || compute_UBTb || compute_UBPbb) ? 3 * fft_size_inbox : 0);
+      "W_Q", (compute_UU || compute_UBTb || compute_UBPbb) ? 3 * shell_nr : 0);
   parthenon::ParArray1D<Real> W_K(
       "W_K", (compute_UU || compute_BUT || compute_BUPbb || compute_PU || compute_FU)
-                 ? 3 * fft_size_inbox
+                 ? 3 * shell_nr
                  : 0);
-  parthenon::ParArray1D<Real> B_Q("B_Q", need_mag ? 3 * fft_size_inbox : 0);
+  parthenon::ParArray1D<Real> B_Q("B_Q", need_mag ? 3 * shell_nr : 0);
   parthenon::ParArray1D<Real> B_K(
-      "B_K", (compute_BB || compute_UBTb || compute_UBPbb) ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> UdotGradW_Q("UdotGradW_Q",
-                                          compute_UU ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> UdotGradB_Q("UdotGradB_Q",
-                                          compute_BB ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> bDotGradB_Q("bDotGradB_Q",
-                                          compute_BUT ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> DivbW_Q("DivbW_Q", compute_UBTb ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> bDotGradW_Q("bDotGradW_Q",
-                                          compute_UBTb ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> Divb("Divb", compute_UBTb ? fft_size_inbox : 0);
+      "B_K", (compute_BB || compute_UBTb || compute_UBPbb) ? 3 * shell_nr : 0);
+  parthenon::ParArray1D<Real> UdotGradW_Q("UdotGradW_Q", compute_UU ? 3 * shell_nr : 0);
+  parthenon::ParArray1D<Real> UdotGradB_Q("UdotGradB_Q", compute_BB ? 3 * shell_nr : 0);
+  parthenon::ParArray1D<Real> bDotGradB_Q("bDotGradB_Q", compute_BUT ? 3 * shell_nr : 0);
+  parthenon::ParArray1D<Real> DivbW_Q("DivbW_Q", compute_UBTb ? 3 * shell_nr : 0);
+  parthenon::ParArray1D<Real> bDotGradW_Q("bDotGradW_Q", compute_UBTb ? 3 * shell_nr : 0);
+  parthenon::ParArray1D<Real> Divb("Divb", compute_UBTb ? shell_nr : 0);
   parthenon::ParArray1D<Real> scalar_scratch("scalar_scratch",
-                                             need_scalar_scratch ? fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> gradBdotBQ("gradBdotBQ",
-                                         compute_BUPbb ? 3 * fft_size_inbox : 0);
+                                             need_scalar_scratch ? shell_nr : 0);
+  parthenon::ParArray1D<Real> gradBdotBQ("gradBdotBQ", compute_BUPbb ? 3 * shell_nr : 0);
   parthenon::ParArray1D<Kokkos::complex<Real>> FT_scalar_scratch(
-      "FT_scalar_scratch", need_scalar_scratch ? fft_size_outbox : 0);
+      "FT_scalar_scratch", need_scalar_scratch ? shell_nf : 0);
   parthenon::ParArray1D<Real> W_Q_over_sqrt_rho("W_Q_over_sqrt_rho",
-                                                compute_UBPbb ? 3 * fft_size_inbox : 0);
+                                                compute_UBPbb ? 3 * shell_nr : 0);
   parthenon::ParArray1D<Real> DivWQOverSqrtRho("DivWQOverSqrtRho",
-                                               compute_UBPbb ? fft_size_inbox : 0);
+                                               compute_UBPbb ? shell_nr : 0);
   parthenon::ParArray1D<Kokkos::complex<Real>> FT_vector_scratch(
-      "FT_vector_scratch", compute_UBPbb ? 3 * fft_size_outbox : 0);
-  parthenon::ParArray1D<Real> gradP_Q("gradP_Q", compute_PU ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> Acc_Q("Acc_Q", compute_FU ? 3 * fft_size_inbox : 0);
-  parthenon::ParArray1D<Real> dW_Q_dx("dW_Q_dx", fft_size_inbox);
+      "FT_vector_scratch", compute_UBPbb ? 3 * shell_nf : 0);
+  parthenon::ParArray1D<Real> gradP_Q("gradP_Q", compute_PU ? 3 * shell_nr : 0);
+  parthenon::ParArray1D<Real> Acc_Q("Acc_Q", compute_FU ? 3 * shell_nr : 0);
+  parthenon::ParArray1D<Real> dW_Q_dx("dW_Q_dx", shell_nr);
 
-  if (compute_UBTb) {
+  if (shell_work && compute_UBTb) {
     SpectralDivergence(FFTMgr, FT_b, FT_scratch, Divb, two_pi_over_L);
     FT_b = parthenon::ParArray1D<Kokkos::complex<Real>>();
   }
 
   // --- Main double loop ---
-  for (int q = 0; compute_shell_transfers && q < n_shells; q++) {
+  if (shell_work) checkpoint.Report("Computing legacy donor columns", true);
+  for (int q = 0; shell_work && q < n_shells; q++) {
+    const auto key = "legacy/" + std::to_string(q);
+    if (checkpoint.Find(key)) continue;
     const Real Q_low = shell_edges[q];
     const Real Q_high = shell_edges[q + 1];
 
-    if (parthenon::Globals::my_rank == 0) {
-      std::cout << "Processing Q shell " << q << "/" << n_shells << " [" << Q_low << ", "
-                << Q_high << "]" << std::endl;
-    }
+    checkpoint.Report("Legacy donor " + std::to_string(q + 1) + "/" +
+                      std::to_string(n_shells));
 
     // Shell-filter W_Q
     if (compute_UU || compute_UBTb || compute_UBPbb) {
@@ -1134,6 +1198,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
     // Inner K loop
     for (int kk = 0; kk < n_shells; kk++) {
+      checkpoint.Report("Legacy donor " + std::to_string(q + 1) + "/" +
+                        std::to_string(n_shells) + ", receiver " +
+                        std::to_string(kk + 1) + "/" + std::to_string(n_shells));
       const Real K_low = shell_edges[kk];
       const Real K_high = shell_edges[kk + 1];
 
@@ -1367,18 +1434,50 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       }
 
     } // end K loop
+    if (write_output) {
+      AnalysisCheckpoint::Values column;
+      for (const auto &matrix : matrices) {
+        if (matrix.extent(0) == 0) continue;
+        auto &values = column[matrix.KokkosView().label()];
+        for (int k = 0; k < n_shells; ++k)
+          values.push_back(matrix(k, q));
+      }
+      checkpoint.Save(key, std::move(column));
+    }
   } // end Q loop
 
-  // Calculate the power spectra
-  const bool write_output = parthenon::Globals::my_rank == 0;
-  parthenon::HostArray2D<TransferReal> spectra_u_h;
-  parthenon::HostArray2D<TransferReal> spectra_rho_h;
-  parthenon::HostArray2D<TransferReal> spectra_w_h;
-  parthenon::HostArray2D<TransferReal> spectra_b_h;
-  if (compute_spec_U) {
-    auto spectra = parthenon::utils::fft::CalcSpectrum(pmesh, vel_flat, 3);
-    if (write_output) spectra_u_h = spectra.GetHostMirrorAndCopy();
-
+  // Calculate and retain each globally reduced spectrum independently.
+  using HostSpectrum = parthenon::HostArray2D<TransferReal>;
+  auto spectrum = [&](const std::string &field, const energy_transfer::Field &data,
+                      int components, HostSpectrum &host) {
+    const auto key = "spectrum/" + field;
+    if (const auto *saved = checkpoint.Find(key)) {
+      if (write_output) {
+        const auto &values = saved->at("bins");
+        host = HostSpectrum(field, values.size() / 3, 3);
+        for (std::size_t i = 0; i < host.extent(0); ++i)
+          for (int c = 0; c < 3; ++c)
+            host(i, c) = values[3 * i + c];
+      }
+      return false;
+    }
+    checkpoint.Report("Computing " + field + " spectrum", true);
+    auto reduced = parthenon::utils::fft::CalcSpectrum(pmesh, data, components);
+    if (write_output) {
+      host = reduced.GetHostMirrorAndCopy();
+      std::vector<double> values;
+      values.reserve(host.size());
+      for (std::size_t i = 0; i < host.extent(0); ++i)
+        for (int c = 0; c < 3; ++c)
+          values.push_back(host(i, c));
+      AnalysisCheckpoint::Values unit;
+      unit.emplace("bins", std::move(values));
+      checkpoint.Save(key, std::move(unit));
+    }
+    return true;
+  };
+  HostSpectrum spectra_u_h, spectra_rho_h, spectra_w_h, spectra_b_h;
+  if (compute_spec_U && spectrum("U", vel_flat, 3, spectra_u_h)) {
     // Sanity checks (compare power in real space to spectral space power)
     Kokkos::Array<TransferReal, 4> sums{{0.0, 0.0, 0.0, 0.0}};
     Kokkos::parallel_reduce(
@@ -1417,63 +1516,20 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
                 << " sum u_2=" << sums[2] << " sum u_3=" << sums[3] << "\n";
     }
   }
-  if (compute_spec_rho) {
-    auto spectra = parthenon::utils::fft::CalcSpectrum(pmesh, rho_flat, 1);
-    if (write_output) spectra_rho_h = spectra.GetHostMirrorAndCopy();
-  }
-  if (compute_spec_W) {
-    auto spectra = parthenon::utils::fft::CalcSpectrum(pmesh, W_flat, 3);
-    if (write_output) spectra_w_h = spectra.GetHostMirrorAndCopy();
-  }
-  if (compute_spec_B) {
-    auto spectra = parthenon::utils::fft::CalcSpectrum(pmesh, mag_flat, 3);
-    if (write_output) spectra_b_h = spectra.GetHostMirrorAndCopy();
-  }
+  if (compute_spec_rho) spectrum("rho", rho_flat, 1, spectra_rho_h);
+  if (compute_spec_W) spectrum("W", W_flat, 3, spectra_w_h);
+  if (compute_spec_B) spectrum("B", mag_flat, 3, spectra_b_h);
 
-  // --- Write output via openPMD/ADIOS2 ---
-  // Python reading example:
-  //   import openpmd_api as io
-  //   s = io.Series("transfer.%05T.bp", io.Access.read_only)
-  //   it = s.iterations[output_number]
-  //   shell_edges = it.get_attribute("shell_edges")
-  //   UU = it.meshes["UU"][io.Mesh_Record_Component.SCALAR].load_chunk()
-  //   s.flush()
   // The spectra have been reduced to rank 0. All other diagnostics are
   // globally reduced as well, so they can be written through a serial series.
-  if (write_output) {
-    std::string fname = output_file;
-    const auto has_iteration_pattern = [](const std::string &name) {
-      for (std::size_t pos = name.find('%'); pos != std::string::npos;
-           pos = name.find('%', pos + 1)) {
-        auto digit_pos = pos + 1;
-        while (digit_pos < name.size() && name[digit_pos] >= '0' &&
-               name[digit_pos] <= '9') {
-          digit_pos++;
-        }
-        if (digit_pos < name.size() && name[digit_pos] == 'T') {
-          return true;
-        }
-      }
-      return false;
-    }(fname);
-    const auto has_bp_suffix =
-        fname.size() >= 3 && fname.substr(fname.size() - 3) == ".bp";
-    if (!has_iteration_pattern) {
-      if (has_bp_suffix) {
-        fname.insert(fname.size() - 3, ".%05T");
-      } else {
-        fname += ".%05T";
-      }
-    }
-    if (fname.size() < 3 || fname.substr(fname.size() - 3) != ".bp") {
-      fname += ".bp";
-    }
+  checkpoint.Publish([&](const std::string &fname, const std::string &signature) {
     openPMD::Series series(fname, openPMD::Access::CREATE, "{}");
 
     series.setIterationEncoding(openPMD::IterationEncoding::fileBased);
 
     auto it = series.iterations[static_cast<uint64_t>(output_number)];
     it.open();
+    it.setAttribute("energy_transfer_checkpoint_signature", signature);
     it.setAttribute("shell_edges", shell_edges);
     it.setAttribute("n_shells", n_shells);
     it.setAttribute("binning", binning);
@@ -1627,8 +1683,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     }
 
     series.close();
-    std::cout << "Wrote " << fname << " with iteration " << output_number << std::endl;
-  }
+  });
 
   Driver::PostExecute(DriverStatus::complete);
   return DriverStatus::complete;

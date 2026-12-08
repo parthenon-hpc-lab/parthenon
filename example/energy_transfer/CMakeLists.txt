@@ -10,6 +10,8 @@ if(NOT PARTHENON_DISABLE_EXAMPLES)
       energy-transfer
           energy_transfer_driver.cpp
           energy_transfer_driver.hpp
+          analysis_checkpoint.cpp
+          analysis_checkpoint.hpp
           mhd_diagnostics.cpp
           mhd_diagnostics.hpp
   )
@@ -20,7 +22,7 @@ if(NOT PARTHENON_DISABLE_EXAMPLES)
     execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy, adios2, openpmd_api"
                     RESULT_VARIABLE test_python_status OUTPUT_QUIET ERROR_QUIET)
     if(test_python_status EQUAL 0)
-      foreach(test IN ITEMS flux mhd spectra)
+      foreach(test IN ITEMS flux mhd spectra checkpoint)
         set(test_args ${CMAKE_CURRENT_SOURCE_DIR}/test_${test}.py $<TARGET_FILE:energy-transfer>)
         if(PARTHENON_SINGLE_PRECISION)
           list(APPEND test_args --single)
