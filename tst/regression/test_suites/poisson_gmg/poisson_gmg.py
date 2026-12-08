@@ -138,6 +138,7 @@ def _element_cases(element):
         "poisson/solver_params/postsmoother=BlockGS",
     ]
     ol1 = ["poisson/solver_params/block_overlap=1"]
+    sym = ["poisson/solver_params/symmetric_couplings=true"]
     bgs_its = {
         "face": (23, 11, 23),
         "edge": (14, 9, 18),
@@ -159,6 +160,12 @@ def _element_cases(element):
         case(
             "MG, BlockGS, overlap 1, uniform 64^2",
             ["poisson/solver=MG"] + bgs + ol1,
+            bgs_its[1],
+            per_cell * 64**2,
+        ),
+        case(
+            "MG, BlockGS, overlap 1, symmetric couplings, uniform 64^2",
+            ["poisson/solver=MG"] + bgs + ol1 + sym,
             bgs_its[1],
             per_cell * 64**2,
         ),
@@ -294,6 +301,9 @@ class TestCase(utils.test_case.TestCaseAbs):
             "poisson/solver_params/postsmoother=BlockGS",
         ]
         ol1 = ["poisson/solver_params/block_overlap=1"]
+        # Only the upper couplings stored. Ghosts whose lower neighbor is held by a block
+        # on another level are not updated, which can cost an iteration on AMR grids.
+        sym = ["poisson/solver_params/symmetric_couplings=true"]
 
         def bbc(n):
             return [f"parthenon/mesh/base_block_coarsenings={n}"]
@@ -317,6 +327,18 @@ class TestCase(utils.test_case.TestCaseAbs):
             (
                 "GMG, BlockGS overlap 1, AMR, base block coarsening",
                 bbc(1) + bgs + ol1,
+                17,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS overlap 1, symmetric couplings, AMR, no base block coarsening",
+                bgs + ol1 + sym,
+                10,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS overlap 1, symmetric couplings, AMR, base block coarsening",
+                bbc(1) + bgs + ol1 + sym,
                 17,
                 1.0e-12,
             ),

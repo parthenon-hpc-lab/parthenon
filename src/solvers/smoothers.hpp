@@ -41,6 +41,15 @@
 // and 2 d + 1 for the upper neighbor in direction d. They are found by probing Ax (see
 // SetProbe and ExtractCouplings), which assumes that Ax does not couple different
 // components or fields.
+//
+// If the fluxes are symmetric, i.e. A_nm = F_nm / V_n with F symmetric and V_n the
+// volume of the cell of index n, the smoothers store F instead of A: 1 / F_nn and the
+// upper couplings F_n(n + e_d). The coupling to the lower neighbor m = n - e_d is then
+// the upper coupling stored at m, so only 1 + ndim fields are exchanged and read. This
+// holds within a block and between blocks on the same level. The lower couplings are only
+// kept for the first elements of a block in each direction, whose lower neighbor is a
+// ghost that may belong to a block on another level, and are copied to the ghost's upper
+// coupling after the exchange (see RestoreLowerCouplings).
 
 namespace parthenon {
 namespace solvers {
@@ -217,10 +226,9 @@ struct ElementBounds {
 // in-place smoother that did would read the copy in the same sweep, and its fixed point
 // would not solve the equations.
 template <class pack_t>
-KOKKOS_FORCEINLINE_FUNCTION bool SharedWithFinerBlock(const pack_t &pack, const int b,
-                                                      const ElementBounds &eb,
-                                                      const int k, const int j,
-                                                      const int i) {
+KOKKOS_FORCEINLINE_FUNCTION bool
+SharedWithFinerBlock(const pack_t &pack, const int b, const ElementBounds &eb,
+                     const int k, const int j, const int i) {
   // The offsets of the blocks that hold the element in each direction
   auto offsets = [](const int n, const IndexRange &r, const bool on_faces, int &lo,
                     int &hi) {
@@ -261,12 +269,15 @@ void SetProbe(MeshData<Real> *md, const pack_t &pack, const int colour) {
       });
 }
 
-template <TopologicalElement te, class pack_t>
+template <TopologicalElement te, bool Symmetric, class pack_t>
 void ExtractCouplings(MeshData<Real> *md, const pack_t &pax, const int colour,
                       const pack_t &pinv, const OffDiagonalPacks<pack_t> &poff) {
   const int ndim = md->GetMeshPointer()->ndim;
   const int ncolours = 2 * ndim + 1;
   const auto space = MakeSpace(md, pax.GetNBlocks(), IndexDomain::interior, 0, te);
+  const Kokkos::Array<int, 3> first{md->GetBoundsI(IndexDomain::interior, te).s,
+                                    md->GetBoundsJ(IndexDomain::interior, te).s,
+                                    md->GetBoundsK(IndexDomain::interior, te).s};
   la::outer(
       space, KOKKOS_LAMBDA(const Range &r, const int b) {
         for (int c = pax.GetLowerBound(b); c <= pax.GetUpperBound(b); ++c) {
@@ -275,22 +286,28 @@ void ExtractCouplings(MeshData<Real> *md, const pack_t &pax, const int colour,
           Kokkos::Array<decltype(ax), kMaxOffDiagonals> a;
           for (int e = 0; e < 2 * ndim; ++e)
             a[e] = la::make_var_view(r, poff[e], te, c);
+          const auto &coords = pax.GetCoordinates(b);
           la::inner(r, [&](const int k, const int j, const int i) {
             // The neighbor of the probe colour is at offset +-delta in direction
             // (delta - 1), with the upper sign for delta <= ndim
             const int delta = (colour - ProbeColour(k, j, i, ndim) + ncolours) % ncolours;
+            const Real v = Symmetric ? coords.CellVolume(k, j, i) : 1.0;
             if (delta == 0) {
-              inv(k, j, i) = robust::ratio(1.0, ax(k, j, i));
+              inv(k, j, i) = robust::ratio(1.0, v * ax(k, j, i));
             } else {
               const int e = delta <= ndim ? 2 * delta - 1 : 2 * (ncolours - delta) - 2;
-              a[e](k, j, i) = ax(k, j, i);
+              if constexpr (Symmetric) {
+                const int n[3]{i, j, k};
+                if (e % 2 == 0 && n[e / 2] != first[e / 2]) return;
+              }
+              a[e](k, j, i) = v * ax(k, j, i);
             }
           });
         }
       });
 }
 
-template <TopologicalElement te, class pack_t>
+template <TopologicalElement te, bool Symmetric, class pack_t>
 void FreezeOverlapGhosts(MeshData<Real> *md, const pack_t &pack, const int overlap) {
   using TE = TopologicalElement;
   // The interior of the elements te, which includes the elements shared with the
@@ -307,37 +324,105 @@ void FreezeOverlapGhosts(MeshData<Real> *md, const pack_t &pack, const int overl
   const bool wide_i = cib.e - cib.s + 1 > overlap;
   const bool wide_j = cjb.e - cjb.s + 1 > overlap;
   const bool wide_k = ckb.e - ckb.s + 1 > overlap;
+  const int ndim = md->GetMeshPointer()->ndim;
   const auto space = MakeSpace(md, pack.GetNBlocks(), IndexDomain::interior, overlap, te);
   la::outer(
       space, KOKKOS_LAMBDA(const Range &r, const int b) {
+        // Whether (k, j, i) is in the interior or held by a neighbor on the same level
+        auto same_level = [&](const int k, const int j, const int i) {
+          const int ok = RegionOffset(k, kb);
+          const int oj = RegionOffset(j, jb);
+          const int oi = RegionOffset(i, ib);
+          if (ok == 0 && oj == 0 && oi == 0) return true;
+          return pack.IsSameLevelNeighbor(b, ok, oj, oi) && (ok == 0 || wide_k) &&
+                 (oj == 0 || wide_j) && (oi == 0 || wide_i);
+        };
+        // Whether the upper couplings at (k, j, i) are known. In the physical boundary
+        // ghosts they are zero (see RestoreLowerCouplings).
+        auto known = [&](const int k, const int j, const int i) {
+          return same_level(k, j, i) ||
+                 pack.IsPhysicalBoundary(b, RegionOffset(k, kb), RegionOffset(j, jb),
+                                         RegionOffset(i, ib));
+        };
         for (int c = pack.GetLowerBound(b); c <= pack.GetUpperBound(b); ++c) {
           auto inv = la::make_var_view(r, pack, te, c);
           la::inner(r, [&](const int k, const int j, const int i) {
-            const int ok = RegionOffset(k, kb);
-            const int oj = RegionOffset(j, jb);
-            const int oi = RegionOffset(i, ib);
-            if (ok == 0 && oj == 0 && oi == 0) return;
-            if (pack.IsSameLevelNeighbor(b, ok, oj, oi) && (ok == 0 || wide_k) &&
-                (oj == 0 || wide_j) && (oi == 0 || wide_i))
+            if (RegionOffset(k, kb) == 0 && RegionOffset(j, jb) == 0 &&
+                RegionOffset(i, ib) == 0)
               return;
-            inv(k, j, i) = 0.0;
+            bool update = same_level(k, j, i);
+            // The coupling to the lower neighbor is stored there, so it must be known
+            if constexpr (Symmetric) {
+              update = update && known(k, j, i - 1);
+              if (ndim > 1) update = update && known(k, j - 1, i);
+              if (ndim > 2) update = update && known(k - 1, j, i);
+            }
+            if (!update) inv(k, j, i) = 0.0;
           });
         }
       });
 }
 
-// rhs_n - sum_m A_nm x_m at the index n, with the neighbor offsets d
-template <int NDIM, class view_t, class idx_t>
+template <TopologicalElement te, class pack_t>
+void RestoreLowerCouplings(MeshData<Real> *md, const OffDiagonalPacks<pack_t> &poff) {
+  const int ndim = md->GetMeshPointer()->ndim;
+  const IndexRange ib = md->GetBoundsI(IndexDomain::interior, te);
+  const IndexRange jb = md->GetBoundsJ(IndexDomain::interior, te);
+  const IndexRange kb = md->GetBoundsK(IndexDomain::interior, te);
+  // The physical boundary conditions set the ghosts from the interior, so the coupling
+  // to a physical boundary ghost is zero. The exchange does not fill these ghosts.
+  const auto entire = MakeSpace(md, poff[0].GetNBlocks(), IndexDomain::entire, 0, te);
+  la::outer(
+      entire, KOKKOS_LAMBDA(const Range &r, const int b) {
+        for (int c = poff[0].GetLowerBound(b); c <= poff[0].GetUpperBound(b); ++c) {
+          for (int e = 1; e < 2 * ndim; e += 2) {
+            auto a = la::make_var_view(r, poff[e], te, c);
+            la::inner(r, [&](const int k, const int j, const int i) {
+              if (poff[0].IsPhysicalBoundary(b, RegionOffset(k, kb), RegionOffset(j, jb),
+                                             RegionOffset(i, ib)))
+                a(k, j, i) = 0.0;
+            });
+          }
+        }
+      });
+  const auto space = MakeSpace(md, poff[0].GetNBlocks(), IndexDomain::interior, 0, te);
+  la::outer(
+      space, KOKKOS_LAMBDA(const Range &r, const int b) {
+        for (int c = poff[0].GetLowerBound(b); c <= poff[0].GetUpperBound(b); ++c) {
+          Kokkos::Array<decltype(la::make_var_view(r, poff[0], te, c)), kMaxOffDiagonals>
+              a;
+          for (int e = 0; e < 2 * ndim; ++e)
+            a[e] = la::make_var_view(r, poff[e], te, c);
+          la::inner(r, [&](const int k, const int j, const int i) {
+            if (i == ib.s) a[1](k, j, i - 1) = a[0](k, j, i);
+            if (ndim > 1 && j == jb.s) a[3](k, j - 1, i) = a[2](k, j, i);
+            if (ndim > 2 && k == kb.s) a[5](k - 1, j, i) = a[4](k, j, i);
+          });
+        }
+      });
+}
+
+// v rhs_n - sum_m A_nm x_m at the index n, with the neighbor offsets d. With Symmetric,
+// A is F, v is V_n and the coupling to the lower neighbor is the upper coupling stored
+// there. Otherwise v is 1.
+template <int NDIM, bool Symmetric, class view_t, class idx_t>
 KOKKOS_FORCEINLINE_FUNCTION Real OffDiagonalResidual(
     const view_t &x, const view_t &rhs, const Kokkos::Array<view_t, kMaxOffDiagonals> &a,
-    const Kokkos::Array<Delta, 3> &d, const idx_t &n) {
-  Real r = rhs(n) - a[0](n) * x(n - d[0]) - a[1](n) * x(n + d[0]);
-  if constexpr (NDIM > 1) r -= a[2](n) * x(n - d[1]) + a[3](n) * x(n + d[1]);
-  if constexpr (NDIM > 2) r -= a[4](n) * x(n - d[2]) + a[5](n) * x(n + d[2]);
+    const Kokkos::Array<Delta, 3> &d, const idx_t &n, const Real v) {
+  auto lower = [&](const int dir) {
+    if constexpr (Symmetric) {
+      return a[2 * dir + 1](n - d[dir]);
+    } else {
+      return a[2 * dir](n);
+    }
+  };
+  Real r = v * rhs(n) - lower(0) * x(n - d[0]) - a[1](n) * x(n + d[0]);
+  if constexpr (NDIM > 1) r -= lower(1) * x(n - d[1]) + a[3](n) * x(n + d[1]);
+  if constexpr (NDIM > 2) r -= lower(2) * x(n - d[2]) + a[5](n) * x(n + d[2]);
   return r;
 }
 
-template <TopologicalElement te, int NDIM, class pack_t>
+template <TopologicalElement te, int NDIM, bool Symmetric, class pack_t>
 void CouplingJacobi(MeshData<Real> *md, const pack_t &pinv,
                     const OffDiagonalPacks<pack_t> &poff, const pack_t &prhs,
                     const pack_t &pin, const pack_t &pout, const Real omega,
@@ -352,25 +437,39 @@ void CouplingJacobi(MeshData<Real> *md, const pack_t &pinv,
           auto out = la::make_var_view(r, pout, te, c);
           auto inv = la::make_var_view(r, pinv, te, c);
           Kokkos::Array<decltype(x), kMaxOffDiagonals> a;
-          for (int e = 0; e < 2 * NDIM; ++e)
+          for (int e = Symmetric; e < 2 * NDIM; e += 1 + Symmetric)
             a[e] = la::make_var_view(r, poff[e], te, c);
-          if (input_is_zero) {
+          if constexpr (Symmetric) {
+            const auto coords = pin.GetCoordinates(b);
+            const ViewIndexer index(r, d);
+            la::inner(r, [&](const int k, const int j, const int i) {
+              const auto n = index(k, j, i);
+              const Real v = coords.CellVolume(k, j, i);
+              out(n) = input_is_zero
+                           ? omega * v * rhs(n) * inv(n)
+                           : (1.0 - omega) * x(n) + omega *
+                                                        OffDiagonalResidual<NDIM, true>(
+                                                            x, rhs, a, index.d, n, v) *
+                                                        inv(n);
+            });
+          } else if (input_is_zero) {
             la::inner(
                 r, [&](const Space::inner_idx_t n) { out(n) = omega * rhs(n) * inv(n); });
           } else {
             la::inner(r, [&](const Space::inner_idx_t n) {
-              out(n) = (1.0 - omega) * x(n) +
-                       omega * OffDiagonalResidual<NDIM>(x, rhs, a, d, n) * inv(n);
+              out(n) =
+                  (1.0 - omega) * x(n) +
+                  omega * OffDiagonalResidual<NDIM, false>(x, rhs, a, d, n, 1.0) * inv(n);
             });
           }
         }
       });
 }
 
-template <TopologicalElement te, int NDIM, class pack_t>
+template <TopologicalElement te, int NDIM, bool Symmetric, class pack_t>
 void BlockRBGS(MeshData<Real> *md, const pack_t &pinv,
-               const OffDiagonalPacks<pack_t> &poff, const pack_t &prhs,
-               const pack_t &px, const int sweeps, const int overlap) {
+               const OffDiagonalPacks<pack_t> &poff, const pack_t &prhs, const pack_t &px,
+               const int sweeps, const int overlap) {
   auto space = MakeSpace(md, px.GetNBlocks(), IndexDomain::interior, overlap, te);
   const auto d = GetDeltas(space);
   const ElementBounds eb(md, te);
@@ -389,8 +488,9 @@ void BlockRBGS(MeshData<Real> *md, const pack_t &pinv,
             auto rhs = la::make_var_view(r, prhs, te, c);
             auto inv = la::make_var_view(r, pinv, te, c);
             Kokkos::Array<decltype(x), kMaxOffDiagonals> a;
-            for (int e = 0; e < 2 * NDIM; ++e)
+            for (int e = Symmetric; e < 2 * NDIM; e += 1 + Symmetric)
               a[e] = la::make_var_view(r, poff[e], te, c);
+            const auto coords = px.GetCoordinates(b);
             const ViewIndexer index(r, d);
             for (int step = first; step < last; ++step) {
               const int colour = step % 2;
@@ -402,8 +502,10 @@ void BlockRBGS(MeshData<Real> *md, const pack_t &pinv,
                 if constexpr (te != TopologicalElement::CC)
                   if (SharedWithFinerBlock(px, b, eb, k, j, i)) return;
                 const auto n = index(k, j, i);
+                const Real v = Symmetric ? coords.CellVolume(k, j, i) : 1.0;
                 if (inv(n) != 0.0)
-                  x(n) = OffDiagonalResidual<NDIM>(x, rhs, a, index.d, n) * inv(n);
+                  x(n) = OffDiagonalResidual<NDIM, Symmetric>(x, rhs, a, index.d, n, v) *
+                         inv(n);
               });
               r.TeamBarrier();
             }
@@ -457,26 +559,31 @@ TaskStatus SetProbe(std::shared_ptr<MeshData<Real>> &md, int colour) {
   static auto desc = MakePackDescriptorFromTypeList<TL>(md.get());
   static const auto tt = utils::FieldsTopologicalType(md.get(), desc);
   auto pack = desc.GetPack(md.get());
-  utils::ForEachElement(tt, [&](auto el) {
-    impl::SetProbe<decltype(el)::value>(md.get(), pack, colour);
-  });
+  utils::ForEachElement(
+      tt, [&](auto el) { impl::SetProbe<decltype(el)::value>(md.get(), pack, colour); });
   return TaskStatus::complete;
 }
 
 // Store the entries of A that md_ax = A p holds for the probe p of the given colour. At
 // an element of that colour this is A_nn, of which md_inv_diag gets the inverse. At any
-// other element it is the coupling to the one neighbor of that colour.
+// other element it is the coupling to the one neighbor of that colour. With symmetric,
+// F is stored rather than A, with only the lower couplings of the first elements in
+// each direction.
 template <class TL>
 TaskStatus ExtractCouplings(std::shared_ptr<MeshData<Real>> &md_ax, int colour,
                             std::shared_ptr<MeshData<Real>> &md_inv_diag,
-                            std::vector<std::shared_ptr<MeshData<Real>>> &md_off) {
+                            std::vector<std::shared_ptr<MeshData<Real>>> &md_off,
+                            bool symmetric) {
   static auto desc = MakePackDescriptorFromTypeList<TL>(md_ax.get());
   static const auto tt = utils::FieldsTopologicalType(md_ax.get(), desc);
   auto pax = desc.GetPack(md_ax.get());
   auto pinv = desc.GetPack(md_inv_diag.get());
   auto poff = GetOffDiagonalPacks(desc, md_off);
   utils::ForEachElement(tt, [&](auto el) {
-    impl::ExtractCouplings<decltype(el)::value>(md_ax.get(), pax, colour, pinv, poff);
+    DispatchBool(symmetric, [&](auto sym) {
+      impl::ExtractCouplings<decltype(el)::value, decltype(sym)::value>(
+          md_ax.get(), pax, colour, pinv, poff);
+    });
   });
   return TaskStatus::complete;
 }
@@ -485,16 +592,36 @@ TaskStatus ExtractCouplings(std::shared_ptr<MeshData<Real>> &md_ax, int colour,
 // the element belongs to a neighbor on the same level. A zero inverse diagonal marks the
 // elements that BlockRBGS does not update. The other ghosts hold values the block filled
 // itself, by prolongation from a coarser neighbor or from the physical boundary
-// conditions, which are not unknowns of the grid. The inverse diagonal must have been
-// exchanged.
+// conditions, which are not unknowns of the grid. With symmetric, the lower neighbor
+// must also be held by a neighbor on the same level, since the coupling to it is stored
+// there. The inverse diagonal must have been exchanged.
 template <class TL>
-TaskStatus FreezeOverlapGhosts(std::shared_ptr<MeshData<Real>> &md_inv_diag,
-                               int overlap) {
+TaskStatus FreezeOverlapGhosts(std::shared_ptr<MeshData<Real>> &md_inv_diag, int overlap,
+                               bool symmetric) {
   static auto desc = MakePackDescriptorFromTypeList<TL>(md_inv_diag.get());
   static const auto tt = utils::FieldsTopologicalType(md_inv_diag.get(), desc);
   auto pack = desc.GetPack(md_inv_diag.get());
   utils::ForEachElement(tt, [&](auto el) {
-    impl::FreezeOverlapGhosts<decltype(el)::value>(md_inv_diag.get(), pack, overlap);
+    DispatchBool(symmetric, [&](auto sym) {
+      impl::FreezeOverlapGhosts<decltype(el)::value, decltype(sym)::value>(
+          md_inv_diag.get(), pack, overlap);
+    });
+  });
+  return TaskStatus::complete;
+}
+
+// With symmetric couplings, set the upper couplings in the physical boundary ghosts to
+// zero, then the upper coupling of the lower neighbor of the first elements of a block
+// in each direction to the lower coupling of the element. This undoes the exchange of
+// the upper couplings there, which fills these ghosts from the neighbor, by
+// prolongation or restriction if it is on another level.
+template <class TL>
+TaskStatus RestoreLowerCouplings(std::vector<std::shared_ptr<MeshData<Real>>> &md_off) {
+  static auto desc = MakePackDescriptorFromTypeList<TL>(md_off[0].get());
+  static const auto tt = utils::FieldsTopologicalType(md_off[0].get(), desc);
+  auto poff = GetOffDiagonalPacks(desc, md_off);
+  utils::ForEachElement(tt, [&](auto el) {
+    impl::RestoreLowerCouplings<decltype(el)::value>(md_off[0].get(), poff);
   });
   return TaskStatus::complete;
 }
@@ -511,7 +638,7 @@ TaskStatus CouplingJacobi(std::shared_ptr<MeshData<Real>> &md_inv_diag,
                           std::shared_ptr<MeshData<Real>> &md_rhs,
                           std::shared_ptr<MeshData<Real>> &md_in,
                           std::shared_ptr<MeshData<Real>> &md_out, Real omega,
-                          bool input_is_zero) {
+                          bool input_is_zero, bool symmetric) {
   static auto desc = MakePackDescriptorFromTypeList<TL>(md_in.get());
   static const auto tt = utils::FieldsTopologicalType(md_in.get(), desc);
   auto pinv = desc.GetPack(md_inv_diag.get());
@@ -520,8 +647,11 @@ TaskStatus CouplingJacobi(std::shared_ptr<MeshData<Real>> &md_inv_diag,
   auto pin = desc.GetPack(md_in.get());
   auto pout = desc.GetPack(md_out.get());
   ForEachElementAndNDim(tt, md_in->GetMeshPointer()->ndim, [&](auto el, auto nd) {
-    impl::CouplingJacobi<decltype(el)::value, decltype(nd)::value>(
-        md_in.get(), pinv, poff, prhs, pin, pout, omega, input_is_zero);
+    DispatchBool(symmetric, [&](auto sym) {
+      impl::CouplingJacobi<decltype(el)::value, decltype(nd)::value,
+                           decltype(sym)::value>(md_in.get(), pinv, poff, prhs, pin, pout,
+                                                 omega, input_is_zero);
+    });
   });
   return TaskStatus::complete;
 }
@@ -536,7 +666,8 @@ template <class TL>
 TaskStatus BlockRBGS(std::shared_ptr<MeshData<Real>> &md_inv_diag,
                      std::vector<std::shared_ptr<MeshData<Real>>> &md_off,
                      std::shared_ptr<MeshData<Real>> &md_rhs,
-                     std::shared_ptr<MeshData<Real>> &md_x, int sweeps, int overlap) {
+                     std::shared_ptr<MeshData<Real>> &md_x, int sweeps, int overlap,
+                     bool symmetric) {
   static auto desc = MakePackDescriptorFromTypeList<TL>(md_x.get());
   static const auto tt = utils::FieldsTopologicalType(md_x.get(), desc);
   auto pinv = desc.GetPack(md_inv_diag.get());
@@ -544,8 +675,10 @@ TaskStatus BlockRBGS(std::shared_ptr<MeshData<Real>> &md_inv_diag,
   auto prhs = desc.GetPack(md_rhs.get());
   auto px = desc.GetPack(md_x.get());
   ForEachElementAndNDim(tt, md_x->GetMeshPointer()->ndim, [&](auto el, auto nd) {
-    impl::BlockRBGS<decltype(el)::value, decltype(nd)::value>(
-        md_x.get(), pinv, poff, prhs, px, sweeps, overlap);
+    DispatchBool(symmetric, [&](auto sym) {
+      impl::BlockRBGS<decltype(el)::value, decltype(nd)::value, decltype(sym)::value>(
+          md_x.get(), pinv, poff, prhs, px, sweeps, overlap);
+    });
   });
   return TaskStatus::complete;
 }

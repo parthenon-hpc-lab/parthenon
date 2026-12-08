@@ -33,6 +33,17 @@ void DispatchNDim(const int ndim, const F &f) {
   }
 }
 
+// Call f with std::true_type or std::false_type, so that f can use the flag as a template
+// parameter
+template <class F>
+void DispatchBool(const bool flag, const F &f) {
+  if (flag) {
+    f(std::true_type());
+  } else {
+    f(std::false_type());
+  }
+}
+
 } // namespace parthenon
 
 #endif // UTILS_DISPATCH_HPP_

@@ -49,6 +49,9 @@ class PoissonEquation {
         (pin->GetOrAddString(label, "boundary_prolongation", "Linear") == "Constant");
   }
 
+  // The flux through a face is D (x_m - x_n) A / dx for both cells
+  bool FluxesAreSymmetric() const { return true; }
+
   // Add tasks to calculate the result of the matrix A (which is implicitly defined by
   // this class) being applied to x_t and store it in field out_t
   parthenon::TaskID Ax(parthenon::TaskList &tl, parthenon::TaskID depends_on,

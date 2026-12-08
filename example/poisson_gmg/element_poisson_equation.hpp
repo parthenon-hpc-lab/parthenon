@@ -47,6 +47,10 @@ class ElementPoissonEquation {
                                     {"periodic", "dirichlet"}) == "dirichlet";
   }
 
+  // The cells have equal volumes. The rows of the Dirichlet boundary elements do not
+  // couple to their neighbors, but the rows of the neighbors couple to them.
+  bool FluxesAreSymmetric() const { return !dirichlet; }
+
   parthenon::TaskID Ax(parthenon::TaskList &tl, parthenon::TaskID depends_on,
                        std::shared_ptr<parthenon::MeshData<Real>> &md_mat,
                        std::shared_ptr<parthenon::MeshData<Real>> &md_in,

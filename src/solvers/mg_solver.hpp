@@ -52,6 +52,8 @@ struct MGParams {
   bool use_couplings = false;
   int block_sweeps = 3;
   int block_overlap = 0;
+  // Store only the upper couplings if the equations have symmetric fluxes
+  bool symmetric_couplings = false;
 
   MGParams() = default;
   MGParams(ParameterInput *pin, const std::string &input_block) {
@@ -79,6 +81,10 @@ struct MGParams {
         input_block, "block_overlap", block_overlap,
         "Number of ghost layers shared with same-level neighbors that BlockGS also "
         "updates.");
+    symmetric_couplings = pin->GetOrAddBoolean(
+        input_block, "symmetric_couplings", symmetric_couplings,
+        "Store and exchange only the upper couplings, if the equations have symmetric "
+        "fluxes.");
     max_coarsenings = pin->GetOrAddInteger(
         input_block, "max_coarsenings", max_coarsenings,
         "Maximum number of levels to include in the multigrid hierarchy.");
@@ -112,7 +118,14 @@ struct MGSolverCounter {
 //
 //  bool AxCorrectsFluxes(std::shared_ptr<MeshData<Real>> &md)
 //
-// which is otherwise assumed true on a multilevel leaf grid.
+// which is otherwise assumed true on a multilevel leaf grid. If A_nm = F_nm / V_n with
+// F symmetric and V_n the volume of the cell of index n, as for the divergence of
+// symmetric fluxes, an equations class can say so with a method
+//
+//  bool FluxesAreSymmetric()
+//
+// With symmetric_couplings, the solver then stores and exchanges only the upper
+// couplings (see smoothers.hpp).
 template <class equations_t, class prolongator_t = ProlongationBlockInteriorDefault,
           class restrictor_t = RestrictionDefault>
 class MGSolver : public SolverBase, MGSolverCounter {
@@ -392,6 +405,16 @@ class MGSolver : public SolverBase, MGSolverCounter {
     }
   }
 
+  // Whether only the upper couplings are stored, which requires symmetric fluxes
+  bool SymmetricCouplings() {
+    if (!params_.symmetric_couplings) return false;
+    if constexpr (requires { eqs_.FluxesAreSymmetric(); }) {
+      return eqs_.FluxesAreSymmetric();
+    } else {
+      return false;
+    }
+  }
+
   // Exchange same-level ghosts of md without setting physical boundaries
   TaskID AddSameLevelExchange(TaskList &tl, TaskID dependence,
                               std::shared_ptr<MeshData<Real>> &md, Mesh *pmesh) {
@@ -412,21 +435,26 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto guard = TimingAccumulatorGuard(solver_timings.GetOrAddAndRegister(
         GetTimeLabel("Setup couplings", partition), tl));
     // The physical boundary conditions fold the coupling to a ghost into the diagonal
+    const bool symmetric = SymmetricCouplings();
     auto task = dependence;
     for (int colour = 0; colour < 2 * pmesh->ndim + 1; ++colour) {
       task = tl.AddTask(task, TF(smoothers::SetProbe<FieldTL>), md_probe, colour);
       task = tl.AddTask(task, TF(BCFunc), md_probe, false);
       task = eqs_.Ax(tl, task, md, md_probe, md_ax);
       task = tl.AddTask(task, TF(smoothers::ExtractCouplings<FieldTL>), md_ax, colour,
-                        md_inv_diag, md_off);
+                        md_inv_diag, md_off, symmetric);
     }
+    // With symmetric couplings, only the upper ones are exchanged
     if (params_.block_overlap > 0) {
       task = AddSameLevelExchange(tl, task, md_inv_diag, pmesh);
-      for (auto &md_e : md_off)
-        task = AddSameLevelExchange(tl, task, md_e, pmesh);
-      task = tl.AddTask(task, TF(smoothers::FreezeOverlapGhosts<FieldTL>), md_inv_diag,
-                        params_.block_overlap);
+      for (int e = symmetric; e < md_off.size(); e += 1 + symmetric)
+        task = AddSameLevelExchange(tl, task, md_off[e], pmesh);
     }
+    if (symmetric)
+      task = tl.AddTask(task, TF(smoothers::RestoreLowerCouplings<FieldTL>), md_off);
+    if (params_.block_overlap > 0)
+      task = tl.AddTask(task, TF(smoothers::FreezeOverlapGhosts<FieldTL>), md_inv_diag,
+                        params_.block_overlap, symmetric);
     return task;
   }
 
@@ -450,8 +478,9 @@ class MGSolver : public SolverBase, MGSolverCounter {
     }
     auto guard = TimingAccumulatorGuard(
         solver_timings.GetOrAddAndRegister(GetTimeLabel("Jacobi", partition), tl));
-    auto jacobi = tl.AddTask(comm, TF(smoothers::CouplingJacobi<FieldTL>), md_inv_diag,
-                             md_off, md_rhs, md_u, md_temp, omega, input_is_zero);
+    auto jacobi =
+        tl.AddTask(comm, TF(smoothers::CouplingJacobi<FieldTL>), md_inv_diag, md_off,
+                   md_rhs, md_u, md_temp, omega, input_is_zero, SymmetricCouplings());
     return tl.AddTask(jacobi, TF(CopyData<FieldTL, true>), md_temp, md_u);
   }
 
@@ -495,7 +524,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     // exchange. It is done after that of u rather than concurrently with it.
     if (overlap > 0 && pre_smooth) task = AddSameLevelExchange(tl, task, md_rhs, pmesh);
     return tl.AddTask(task, TF(smoothers::BlockRBGS<FieldTL>), md_inv_diag, md_off,
-                      md_rhs, md_u, sweeps, overlap);
+                      md_rhs, md_u, sweeps, overlap, SymmetricCouplings());
   }
 
   std::string GetTimeLabel(const std::string &name, int level) {
