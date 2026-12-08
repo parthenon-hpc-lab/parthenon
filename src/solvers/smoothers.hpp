@@ -61,38 +61,71 @@ inline std::vector<Real> SRJWeights(const int steps, const int ndim) {
   return {omega[ndim - 1][0], omega[ndim - 1][1], omega[ndim - 1][2]};
 }
 
+namespace la = loop_abstraction;
+// One team per block on the host and one thread per cell with Kokkos, as in Riot
+constexpr la::loop_tag kLoopTag = la::default_loop_backend_v == la::loop_backend::kokkos
+                                      ? la::loop_tag::boiv
+                                      : la::loop_tag::bvoi;
+using Space = la::IndexSpace<kLoopTag, la::inner_tag::logical_flat>;
+using Range = Space::idx_range_t;
+using Delta = la::MemoryOffset;
+constexpr int kMaxOffDiagonals = 6;
+
+// One pack of the solution fields for each off-diagonal coupling container
+template <class pack_t>
+using OffDiagonalPacks = Kokkos::Array<pack_t, kMaxOffDiagonals>;
+
+template <class desc_t>
+auto GetOffDiagonalPacks(const desc_t &desc,
+                         const std::vector<std::shared_ptr<MeshData<Real>>> &md_off) {
+  OffDiagonalPacks<decltype(desc.GetPack(md_off[0].get()))> packs;
+  for (int e = 0; e < md_off.size(); ++e)
+    packs[e] = desc.GetPack(md_off[e].get());
+  return packs;
+}
+
+// The domain of the elements te of the packed blocks of md, extended by halo ghost
+// layers. The fields are cell sized unless they are node aligned, or are face, edge or
+// node fields that are not cell aligned.
+inline Space MakeSpace(MeshData<Real> *md, const int nblocks, const IndexDomain domain,
+                       const int halo,
+                       const TopologicalElement te = TopologicalElement::CC) {
+  TopologicalElement layout = TopologicalElement::CC;
+  if (md->NumBlocks() > 0) {
+    for (auto &v : md->GetBlockData(0)->GetVariableVector())
+      if (v->IsSet(Metadata::NodeMemAligned) ||
+          ((v->IsSet(Metadata::Face) || v->IsSet(Metadata::Edge) ||
+            v->IsSet(Metadata::Node)) &&
+           !v->IsSet(Metadata::CellMemAligned)))
+        layout = TopologicalElement::NN;
+  }
+  return Space(la::NInner(la::chunk_shape::ij_slab), domain, halo, nblocks, md, te,
+               layout);
+}
+
+inline Space InteriorSpace(MeshData<Real> *md, const int nblocks, const int halo) {
+  return MakeSpace(md, nblocks, IndexDomain::interior, halo);
+}
+
 namespace impl {
 template <TopologicalElement te, class pack_t>
-void Jacobi(MeshData<Real> *md, const pack_t &pack_rhs, const pack_t &pack_Ax,
-            const pack_t &pack_diag, const pack_t &pack_xold, const pack_t &pack_xnew,
+void Jacobi(MeshData<Real> *md, const pack_t &prhs, const pack_t &pax,
+            const pack_t &pdiag, const pack_t &pxold, const pack_t &pxnew,
             const Real weight) {
-  IndexRange ib = md->GetBoundsI(IndexDomain::interior, te);
-  IndexRange jb = md->GetBoundsJ(IndexDomain::interior, te);
-  IndexRange kb = md->GetBoundsK(IndexDomain::interior, te);
-
-  const int scratch_size = 0;
-  const int scratch_level = 0;
-  parthenon::par_for_outer(
-      DEFAULT_OUTER_LOOP_PATTERN, "Jacobi", DevExecSpace(), scratch_size, scratch_level,
-      0, pack_rhs.GetNBlocks() - 1, kb.s, kb.e,
-      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int k) {
-        const int nvars = pack_rhs.GetUpperBound(b) - pack_rhs.GetLowerBound(b) + 1;
-        for (int c = 0; c < nvars; ++c) {
-          Real *Ax = &pack_Ax(b, te, c, k, jb.s, ib.s);
-          Real *diag = &pack_diag(b, te, c, k, jb.s, ib.s);
-          Real *prhs = &pack_rhs(b, te, c, k, jb.s, ib.s);
-          Real *xo = &pack_xold(b, te, c, k, jb.s, ib.s);
-          Real *xn = &pack_xnew(b, te, c, k, jb.s, ib.s);
-          // Use ptr arithmetic to get the number of points we need to go over
-          // (including ghost zones) to get from (k, jb.s, ib.s) to (k, jb.e, ib.e)
-          const int npoints = &pack_Ax(b, te, c, k, jb.e, ib.e) - Ax + 1;
-          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints - 1,
-                                   [&](const int idx) {
-                                     const Real off_diag = Ax[idx] - diag[idx] * xo[idx];
-                                     const Real val = prhs[idx] - off_diag;
-                                     xn[idx] = weight * robust::ratio(val, diag[idx]) +
-                                               (1.0 - weight) * xo[idx];
-                                   });
+  const auto space = MakeSpace(md, prhs.GetNBlocks(), IndexDomain::interior, 0, te);
+  la::outer(
+      space, KOKKOS_LAMBDA(const Range &r, const int b) {
+        for (int c = prhs.GetLowerBound(b); c <= prhs.GetUpperBound(b); ++c) {
+          auto rhs = la::make_var_view(r, prhs, te, c);
+          auto ax = la::make_var_view(r, pax, te, c);
+          auto diag = la::make_var_view(r, pdiag, te, c);
+          auto xo = la::make_var_view(r, pxold, te, c);
+          auto xn = la::make_var_view(r, pxnew, te, c);
+          la::inner(r, [&](const Space::inner_idx_t n) {
+            const Real off_diag = ax(n) - diag(n) * xo(n);
+            xn(n) = weight * robust::ratio(rhs(n) - off_diag, diag(n)) +
+                    (1.0 - weight) * xo(n);
+          });
         }
       });
 }
@@ -120,45 +153,6 @@ Jacobi(std::shared_ptr<MeshData<Real>> &md_rhs, std::shared_ptr<MeshData<Real>> 
                                       pack_xold, pack_xnew, weight);
   });
   return TaskStatus::complete;
-}
-
-namespace la = loop_abstraction;
-// One team per block on the host and one thread per cell with Kokkos, as in Riot
-constexpr la::loop_tag kLoopTag = la::default_loop_backend_v == la::loop_backend::kokkos
-                                      ? la::loop_tag::boiv
-                                      : la::loop_tag::bvoi;
-using Space = la::IndexSpace<kLoopTag, la::inner_tag::logical_flat>;
-using Range = Space::idx_range_t;
-using Delta = la::MemoryOffset;
-constexpr int kMaxOffDiagonals = 6;
-
-// One pack of the solution fields for each off-diagonal coupling container
-template <class pack_t>
-using OffDiagonalPacks = Kokkos::Array<pack_t, kMaxOffDiagonals>;
-
-template <class desc_t>
-auto GetOffDiagonalPacks(const desc_t &desc,
-                         const std::vector<std::shared_ptr<MeshData<Real>>> &md_off) {
-  OffDiagonalPacks<decltype(desc.GetPack(md_off[0].get()))> packs;
-  for (int e = 0; e < md_off.size(); ++e)
-    packs[e] = desc.GetPack(md_off[e].get());
-  return packs;
-}
-
-// The domain of the packed blocks of md, extended by halo ghost layers
-inline Space MakeSpace(MeshData<Real> *md, const int nblocks, const IndexDomain domain,
-                       const int halo) {
-  TopologicalElement layout = TopologicalElement::CC;
-  if (md->NumBlocks() > 0) {
-    for (auto &v : md->GetBlockData(0)->GetVariableVector())
-      if (v->IsSet(Metadata::NodeMemAligned)) layout = TopologicalElement::NN;
-  }
-  return Space(la::NInner(la::chunk_shape::ij_slab), domain, halo, nblocks, md,
-               TopologicalElement::CC, layout);
-}
-
-inline Space InteriorSpace(MeshData<Real> *md, const int nblocks, const int halo) {
-  return MakeSpace(md, nblocks, IndexDomain::interior, halo);
 }
 
 // The offsets of the neighbors in directions X1, X2 and X3
