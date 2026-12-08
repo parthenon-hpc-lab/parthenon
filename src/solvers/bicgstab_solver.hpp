@@ -17,6 +17,7 @@
 #define SOLVERS_BICGSTAB_SOLVER_HPP_
 
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -50,6 +51,14 @@ struct BiCGSTABParams {
   bool print_per_step = false;
   bool relative_residual = false;
   bool volume_weight = false;
+  // Optional stopping norm for the absolute tolerance test. If set, these tasks are added
+  // after the residual update with (md_base, md_r) and must leave the norm in *stop_norm,
+  // which then replaces the rms residual in the absolute test. The relative test is
+  // unchanged.
+  std::function<TaskID(TaskList &, TaskID, std::shared_ptr<MeshData<Real>> &,
+                       std::shared_ptr<MeshData<Real>> &)>
+      stop_norm_tasks;
+  std::shared_ptr<Real> stop_norm = std::make_shared<Real>(0.0);
   BiCGSTABParams() = default;
   BiCGSTABParams(ParameterInput *pin, const std::string &input_block) {
     max_iters = pin->GetOrAddInteger(input_block, "max_iterations", max_iters);
@@ -386,6 +395,8 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
           return TaskStatus::complete;
         },
         this, pmesh);
+    if (params_.stop_norm_tasks)
+      get_res2_rhat0r = params_.stop_norm_tasks(itl, get_res2_rhat0r, md_base, md_r);
 
     // 12. beta <- rhat0r / rhat0r_old * alpha / omega
     // 13. p <- r + beta * (p - omega * v)
@@ -406,12 +417,14 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         TaskQualifier::completion, update_p | correct_x, "rhat0r_old <- rhat0r",
         [partition](BiCGSTABSolver *solver, Mesh *pmesh, int max_iter,
                     std::shared_ptr<Real> abs_res_tol,
-                    std::shared_ptr<Real> rel_res_tol) {
+                    std::shared_ptr<Real> rel_res_tol, std::shared_ptr<Real> stop_norm,
+                    bool use_stop_norm) {
           Real rms_res = std::sqrt(solver->res_rhat0r.val[0] / solver->nelements.val);
           solver->final_residual = rms_res;
           solver->final_iteration = solver->iter_counter;
           Real rel_tol = *rel_res_tol * std::sqrt(solver->rhs2 / solver->nelements.val);
-          if ((rms_res < rel_tol) || (rms_res < *abs_res_tol) ||
+          const Real abs_test = use_stop_norm ? *stop_norm : rms_res;
+          if ((rms_res < rel_tol) || (abs_test < *abs_res_tol) ||
               (solver->iter_counter >= max_iter)) {
             solver->final_residual = rms_res;
             solver->final_iteration = solver->iter_counter;
@@ -420,7 +433,8 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
           return TaskStatus::iterate;
         },
         this, pmesh, params_.max_iters, params_.absolute_residual_tolerance,
-        params_.relative_residual_tolerance);
+        params_.relative_residual_tolerance, params_.stop_norm,
+        static_cast<bool>(params_.stop_norm_tasks));
     timer_res->StopCollectingTasks();
     return tl.AddTask(solver_id, TF(CopyData<FieldTL>), md_x, md_u);
   }
