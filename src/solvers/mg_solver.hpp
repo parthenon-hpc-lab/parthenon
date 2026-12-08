@@ -85,15 +85,6 @@ struct MGParams {
   }
 };
 
-// Used for checking if a given equations class says whether its Ax corrects fluxes
-template <typename T, typename = void>
-struct has_AxCorrectsFluxes : std::false_type {};
-
-template <typename T>
-struct has_AxCorrectsFluxes<T, std::void_t<decltype(std::declval<T>().AxCorrectsFluxes(
-                                   std::declval<std::shared_ptr<MeshData<Real>> &>()))>>
-    : std::true_type {};
-
 struct MGSolverCounter {
   static inline std::size_t id{0};
 };
@@ -394,7 +385,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
   // Whether the couplings of A are stored on the grid of md
   bool HasCouplings(std::shared_ptr<MeshData<Real>> &md, Mesh *pmesh) {
     if (!params_.use_couplings) return false;
-    if constexpr (has_AxCorrectsFluxes<equations_t>::value) {
+    if constexpr (requires { eqs_.AxCorrectsFluxes(md); }) {
       return !eqs_.AxCorrectsFluxes(md);
     } else {
       return !(pmesh->multilevel && md->grid.type() == GridType::leaf);

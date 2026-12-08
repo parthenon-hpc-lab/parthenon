@@ -26,6 +26,7 @@
 #include "mesh/meshblock.hpp"
 #include "pack/sparse_pack/make_pack_descriptor.hpp"
 #include "solvers/solver_utils.hpp"
+#include "utils/dispatch.hpp"
 #include "utils/robust.hpp"
 
 // Kernels of the multigrid smoothers. Jacobi works with any operator, from Ax and the
@@ -270,7 +271,8 @@ TaskStatus FreezeOverlapGhosts(std::shared_ptr<MeshData<Real>> &md_inv_diag,
   const IndexRange jb = md_inv_diag->GetBoundsJ(IndexDomain::interior, TE::CC);
   const IndexRange kb = md_inv_diag->GetBoundsK(IndexDomain::interior, TE::CC);
   // A neighbor only holds the overlap ghosts in a direction if it is at least overlap + 1
-  // cells wide there. All blocks of a grid have the same size.
+  // cells wide there. This is not the case on the coarsest grids, where blocks can be
+  // only one or two cells wide. All blocks of a grid have the same size.
   const bool wide_i = ib.e - ib.s + 1 > overlap;
   const bool wide_j = jb.e - jb.s + 1 > overlap;
   const bool wide_k = kb.e - kb.s + 1 > overlap;
@@ -390,17 +392,6 @@ void BlockRBGS(MeshData<Real> *md_inv_diag,
   }
 }
 } // namespace impl
-
-template <class F>
-void DispatchNDim(const int ndim, const F &f) {
-  if (ndim == 1) {
-    f(std::integral_constant<int, 1>());
-  } else if (ndim == 2) {
-    f(std::integral_constant<int, 2>());
-  } else {
-    f(std::integral_constant<int, 3>());
-  }
-}
 
 // One weighted Jacobi step on the interior,
 //
