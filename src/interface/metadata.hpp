@@ -129,7 +129,7 @@
   /** Align memory of fields to cell centered memory                                     \
       (Field will be missing one layer of ghosts if it is not cell centered) **/         \
   PARTHENON_INTERNAL_FOR_FLAG(CellMemAligned)                                            \
-  /** Align memory of cell fields to node memory, i.e. allocate one extra cell in each    \
+  /** Align memory of cell fields to node memory, i.e. allocate one extra cell in each   \
       non-trivial direction, so they share a layout with face, edge and node fields **/  \
   PARTHENON_INTERNAL_FOR_FLAG(NodeMemAligned)                                            \
   /** Particles in a Swarm will not contain a persistent, unique id field **/            \

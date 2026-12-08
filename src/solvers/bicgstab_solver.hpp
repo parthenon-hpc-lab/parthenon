@@ -416,9 +416,8 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
     auto check = itl.AddTask(
         TaskQualifier::completion, update_p | correct_x, "rhat0r_old <- rhat0r",
         [partition](BiCGSTABSolver *solver, Mesh *pmesh, int max_iter,
-                    std::shared_ptr<Real> abs_res_tol,
-                    std::shared_ptr<Real> rel_res_tol, std::shared_ptr<Real> stop_norm,
-                    bool use_stop_norm) {
+                    std::shared_ptr<Real> abs_res_tol, std::shared_ptr<Real> rel_res_tol,
+                    std::shared_ptr<Real> stop_norm, bool use_stop_norm) {
           Real rms_res = std::sqrt(solver->res_rhat0r.val[0] / solver->nelements.val);
           solver->final_residual = rms_res;
           solver->final_iteration = solver->iter_counter;

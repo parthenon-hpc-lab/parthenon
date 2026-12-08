@@ -58,7 +58,8 @@ TaskStatus Task::operator()() {
     total_calls++;
     last_end = end;
     if (time_task) {
-      TimingAccumulator::timing_chunk_t timing_chunk = std::make_tuple(start, end, status);
+      TimingAccumulator::timing_chunk_t timing_chunk =
+          std::make_tuple(start, end, status);
       for (auto &tc : timing_accumulators)
         tc->AddTiming(timing_chunk, gap);
     }

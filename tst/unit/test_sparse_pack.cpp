@@ -1087,8 +1087,8 @@ TEST_CASE("Node mem aligned cell fields", "[SparsePack]") {
     THEN("It is only valid on cell fields without CellMemAligned") {
       REQUIRE_NOTHROW(Metadata({Metadata::Cell, Metadata::NodeMemAligned}));
       REQUIRE_THROWS(Metadata({Metadata::Face, Metadata::NodeMemAligned}));
-      REQUIRE_THROWS(Metadata(
-          {Metadata::Cell, Metadata::NodeMemAligned, Metadata::CellMemAligned}));
+      REQUIRE_THROWS(
+          Metadata({Metadata::Cell, Metadata::NodeMemAligned, Metadata::CellMemAligned}));
     }
   }
 

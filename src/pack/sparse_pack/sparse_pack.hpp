@@ -180,9 +180,9 @@ class SparsePack : public SparsePackBase {
                                3 * ((off2 + 1) + 3 * (off3 + 1)));
   }
 
-  // Whether block b has a neighbor on its own level at offset (off1, off2, off3), from the
-  // neighbor lists of the grid of the pack. Unlike comparing GetLevel with the level of
-  // the block, this is false where there is no neighbor.
+  // Whether block b has a neighbor on its own level at offset (off1, off2, off3), from
+  // the neighbor lists of the grid of the pack. Unlike comparing GetLevel with the level
+  // of the block, this is false where there is no neighbor.
   KOKKOS_INLINE_FUNCTION bool IsSameLevelNeighbor(const int b, const int off3,
                                                   const int off2, const int off1) const {
     return block_props_(b, same_level_offset + (off1 + 1) +
