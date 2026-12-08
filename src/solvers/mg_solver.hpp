@@ -163,7 +163,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
     using namespace utils;
     TaskID none;
     auto partitions = pmesh->GetDefaultBlockPartitions();
-    if (default_partition_idx >= partitions.size())
+    if (default_partition_idx < 0 ||
+        static_cast<std::size_t>(default_partition_idx) >= partitions.size())
       PARTHENON_FAIL("Does not work with non-default partitioning.");
     auto partition = partitions[default_partition_idx];
 
@@ -187,14 +188,6 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto timing_guard =
         TimingAccumulatorGuard(solver_timings.GetOrAddAndRegister("MG: Residual", tl));
 
-    auto partitions = pmesh->GetDefaultBlockPartitions();
-    if (default_partition_idx < 0 ||
-        static_cast<std::size_t>(default_partition_idx) >= partitions.size())
-      PARTHENON_FAIL("Does not work with non-default partitioning.");
-    auto partition = partitions[default_partition_idx];
-
-    auto &md = pmesh->mesh_data.Add(container_base, partition,
-                                    pmesh->mesh_data.GetCreationFields(container_base));
     auto &md_u = pmesh->mesh_data.Add(container_u, partition, sol_fields);
     auto &md_res_err = pmesh->mesh_data.Add(container_res_err, partition, sol_fields);
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);

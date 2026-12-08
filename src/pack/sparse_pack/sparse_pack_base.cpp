@@ -12,8 +12,6 @@
 //========================================================================================
 // This file was made in part with generative AI
 
-// This file was made in part with generative AI.
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
