@@ -7,7 +7,7 @@
 namespace energy_transfer {
 
 struct SnapshotFields {
-  const Field &rho, &velocity, &magnetic, &pressure, &acceleration;
+  const Field &rho, &velocity, &magnetic, &pressure, &acceleration, &weighted;
   const FourierField &velocity_ft, &magnetic_ft, &weighted_ft, &density_ft, &force_ft;
 };
 
@@ -24,6 +24,8 @@ struct SnapshotOptions {
   int bins = 0;
   double log_min = 0, log_max = 0, field_floor = 0;
   std::vector<double> octaves, guide_ratios;
+  std::vector<int> local_windows;
+  double local_min_coherence = 0.;
   std::vector<int> separations, receivers, donors, mediators, mediator_donors;
 };
 

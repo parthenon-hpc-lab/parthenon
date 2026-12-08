@@ -656,6 +656,8 @@ records and attributes.
 | `mhd_theory_log_bins`, `mhd_theory_log_min`, `mhd_theory_log_max`, `mhd_theory_field_floor` | Shared log10 histogram bins and the weak-field threshold in code magnetic units. Defaults are 24, −4, 2, and 1e−12. |
 | `mhd_theory_geometry` | Add curvature, magnetic stress, band acceleration, coarse EMF, guide propagation, strain, and sweeping diagnostics. Off by default. |
 | `mhd_theory_mean_frame` | Add a two-dimensional parallel/perpendicular spectrum relative to the box mean field when it exceeds the weak-field threshold. Off by default. |
+| `mhd_theory_local_windows` | Comma-separated FFT window widths in cells, for example `16,32`. Each width must be even, fit in the box, and have a half-width that divides the grid side. Empty by default. |
+| `mhd_theory_local_min_coherence` | Minimum squared vector mean divided by mean magnetic power inside each FFT window. The default is 0.01. The absolute `mhd_theory_field_floor` also applies. |
 | `mhd_condition_receivers`, `mhd_condition_donors` | Select transfer shell indices for Mach-conditioned UU, BUT, BUPbb, and PU. Receiver selection enables the calculation. Donors default to all shells. |
 | `mhd_condition_donor_scale`, `mhd_condition_mediators` | Also condition the first nonzero kinetic shell on the donor octave, or select a subset of configured mediators for Mach-conditioned BUT. |
 | `mhd_elsasser_mediators` | Also decompose the direct Elsässer cascade and coupling into the configured mediator bands. |
@@ -663,6 +665,8 @@ records and attributes.
 
 Use the [snapshot theory verification](verification/theory-snapshot.md) for
 array conventions, data availability, commands, and the reference pilot.
+The [local spectrum verification](verification/local-spectrum.md) describes
+the window estimator, power normalization, and plotting command.
 
 ### 6. Document each verification and maintain an overview
 

@@ -84,6 +84,42 @@ def flux_summary(attrs, data, points, upper_mode):
     }
 
 
+def local_spectrum_summary(attrs, data, spectrum, tolerance):
+    directional = data[D + "local_frame_spectra"].sum(axis=(1, 2))
+    unassigned = data[D + "local_unassigned_spectra"].sum(axis=1)
+    nyquist = data[D + "local_nyquist_spectra"].sum(axis=1)
+    labels = attrs[P + "local_spectrum_moments"]
+    expected = np.array([spectrum[name].sum() for name in labels])
+    actual = directional + unassigned + nyquist
+    scale = np.maximum(1.0, np.abs(expected))
+    error = np.abs(actual - expected) / scale
+    if np.max(error) >= tolerance:
+        raise AssertionError(f"Local spectrum Parseval residual {np.max(error):.3g}")
+    windows = named(attrs, data, "local_window_moments", "local_window_moment_labels")
+    side = np.atleast_1d(attrs[P + "local_window_cells"])
+    np.testing.assert_array_equal(
+        windows["count"], (2 * attrs["mhd_resolution"] / side) ** 3
+    )
+    np.testing.assert_array_equal(
+        windows["assigned_count"]
+        + windows["weak_count"]
+        + windows["low_coherence_count"],
+        windows["count"],
+    )
+    return {
+        "window_cells": side,
+        "mode_edges": attrs[P + "local_mode_edges"],
+        "native_mode_spacing": np.atleast_1d(attrs[P + "local_native_mode_spacing"]),
+        "moment_labels": labels,
+        "window_moments": windows,
+        "assigned_fraction": divide(windows["assigned_count"], windows["count"]),
+        "directional_power_fraction": divide(directional, actual),
+        "unassigned_power_fraction": divide(unassigned, actual),
+        "nyquist_power_fraction": divide(nyquist, actual),
+        "max_scaled_parseval_residual": error.max(axis=1),
+    }
+
+
 def summarize(attrs, data, upper_mode):
     state = named(attrs, data, "state_moments", "state_moments")
     spectra = named(attrs, data, "spectra", "spectrum_moments")
@@ -154,6 +190,10 @@ def summarize(attrs, data, upper_mode):
                 frame["z0_minus_energy"][0], frame["z0_minus_energy"].sum(axis=0)
             ),
         }
+    if D + "local_frame_spectra" in data:
+        result["local_spectra"] = local_spectrum_summary(
+            attrs, data, spectra, check_precision
+        )
     if "BUT" in data:
         basis = check(attrs, data)
         assert not basis["failures"], basis["failures"]
@@ -356,6 +396,54 @@ def plot(attrs, data, report, path):
     plt.close(fig)
 
 
+def plot_local_spectra(attrs, data, path):
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LogNorm
+
+    side = np.atleast_1d(attrs[P + "local_window_cells"])
+    edges = np.asarray(attrs[P + "local_mode_edges"]) * (
+        2 * np.pi / attrs["mhd_box_length"]
+    )
+    spectra = named(attrs, data, "local_frame_spectra", "local_spectrum_moments")
+    weights = named(attrs, data, "local_window_moments", "local_window_moment_labels")
+    fig, grid = plt.subplots(
+        len(side), 2, figsize=(8, 3.2 * len(side)), layout="constrained", squeeze=False
+    )
+    for col, (key, title) in enumerate(
+        (
+            ("weighted_kinetic_energy", "Kinetic energy"),
+            ("magnetic_energy", "Magnetic energy"),
+        )
+    ):
+        energy = spectra[key]
+        positive = energy[energy > 0]
+        if positive.size:
+            high = positive.max()
+            low = min(max(high * 1e-8, positive.min()), high / 2)
+            norm = LogNorm(vmin=low, vmax=high)
+        for row, window in enumerate(side):
+            ax = grid[row, col]
+            assigned = weights["assigned_count"][row] / weights["count"][row]
+            ax.set(
+                xlabel=r"$k_\perp$",
+                ylabel=r"$|k_\parallel|$",
+                title=f"{title}\n{int(window)}³ window · {assigned:.0%} assigned",
+                aspect="equal",
+            )
+            if positive.size:
+                image = ax.pcolormesh(
+                    edges,
+                    edges,
+                    np.ma.masked_less_equal(energy[row], 0),
+                    norm=norm,
+                    shading="flat",
+                )
+        if positive.size:
+            fig.colorbar(image, ax=grid[:, col], label="Energy per cell per bin")
+    fig.savefig(path, dpi=180)
+    plt.close(fig)
+
+
 def json_value(value):
     if isinstance(value, np.ndarray):
         return json_value(value.tolist())
@@ -381,6 +469,7 @@ def main():
         help="include complete shell intervals with upper edge at or below this mode",
     )
     parser.add_argument("--plot", type=Path)
+    parser.add_argument("--local-spectrum-plot", type=Path)
     parser.add_argument(
         "--bracket", type=Path, nargs=2, metavar=("PREVIOUS", "FOLLOWING")
     )
@@ -394,6 +483,10 @@ def main():
     )
     if args.plot:
         plot(attrs, data, report, args.plot)
+    if args.local_spectrum_plot:
+        if D + "local_frame_spectra" not in data:
+            parser.error("--local-spectrum-plot requires a local spectrum export")
+        plot_local_spectra(attrs, data, args.local_spectrum_plot)
 
 
 if __name__ == "__main__":

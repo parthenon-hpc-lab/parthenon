@@ -9,6 +9,7 @@
 #include <numeric>
 #include <sstream>
 
+#include "mhd_local_spectra.hpp"
 #include "parameter_input.hpp"
 
 namespace energy_transfer {
@@ -1045,6 +1046,21 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
                                std::isfinite(log_max) && log_min < log_max &&
                                std::isfinite(field_floor) && field_floor > 0,
                            "Invalid MHD theory logarithmic histogram settings");
+  for (const auto width :
+       PositiveList(input.GetOrAddString(block, "mhd_theory_local_windows", ""))) {
+    PARTHENON_REQUIRE_THROWS(
+        std::fmod(width, 2.) == 0 && width <= out.resolution &&
+            out.resolution % (static_cast<int>(width) / 2) == 0,
+        "MHD local spectrum windows must have even width and their half-width "
+        "must divide the mesh side");
+    local_windows.push_back(static_cast<int>(width));
+  }
+  if (!local_windows.empty()) {
+    local_min_coherence =
+        input.GetOrAddReal(block, "mhd_theory_local_min_coherence", 0.01);
+    PARTHENON_REQUIRE_THROWS(local_min_coherence >= 0 && local_min_coherence <= 1,
+                             "MHD local spectrum minimum coherence must be in [0,1]");
+  }
   octaves = PositiveList(input.GetOrAddString(block, "mhd_theory_octaves", "2,4"));
   guide_ratios =
       PositiveList(input.GetOrAddString(block, "mhd_theory_guide_ratios", "2,4,8"));
@@ -1249,6 +1265,65 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
       edges.push_back(i * frame_width);
     out.descriptions["mhd_theory_mean_frame_axes"] =
         "absolute parallel mode,perpendicular mode,moment";
+  }
+  if (!options.local_windows.empty()) {
+    // The local FFTs have even widths and retain their Nyquist power,
+    // including when the box itself has an odd grid size.
+    const auto local_corner = std::sqrt(3.) * (0.5 * out.resolution);
+    const auto width = std::max(double(out.resolution) / options.local_windows.back(),
+                                std::ceil((local_corner + 1) / 64));
+    const auto bins = std::uint64_t(local_corner / width) + 1;
+    auto &edges = out.coordinates["mhd_theory_local_mode_edges"];
+    for (std::size_t i = 0; i <= bins; ++i)
+      edges.push_back(i * width);
+    out.coordinates["mhd_theory_local_window_cells"] = {options.local_windows.begin(),
+                                                        options.local_windows.end()};
+    out.coordinates["mhd_theory_local_native_mode_spacing"].reserve(
+        options.local_windows.size());
+    out.statistics["theory_local_min_coherence"] = options.local_min_coherence;
+    out.descriptions["mhd_theory_local_frame_axes"] =
+        "window,absolute parallel mode,perpendicular mode,moment";
+    out.descriptions["mhd_theory_local_radial_axes"] = "window,radial mode,moment";
+    out.descriptions["mhd_theory_local_window"] =
+        "periodic cell-centered separable sine taper, 50% overlap, mean B weighted by "
+        "squared taper; Nyquist planes stored separately; DC retained";
+    out.descriptions["mhd_theory_local_normalization"] =
+        "per-bin contribution to box-volume mean, squared tapers sum to unity";
+    out.labels["mhd_theory_local_spectrum_moments"] = {
+        "velocity_power",   "weighted_kinetic_energy", "magnetic_energy",
+        "z0_plus_energy",   "z0_minus_energy",         "z0_residual_energy",
+        "z0_cross_helicity"};
+    out.labels["mhd_theory_local_window_moment_labels"] = {"count",
+                                                           "assigned_count",
+                                                           "weak_count",
+                                                           "low_coherence_count",
+                                                           "guide_magnitude_sum",
+                                                           "magnetic_power_sum",
+                                                           "coherence_sum"};
+    const auto moments = out.labels.at("mhd_theory_local_spectrum_moments").size();
+    const auto statistics = out.labels.at("mhd_theory_local_window_moment_labels").size();
+    const auto count = options.local_windows.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto window = options.local_windows[i];
+      out.coordinates["mhd_theory_local_native_mode_spacing"].push_back(
+          double(out.resolution) / window);
+      const auto data =
+          Work(checkpoint, "theory/local_spectrum/" + std::to_string(window),
+               "Computing local spectra with " + std::to_string(window) + "-cell windows",
+               [&] {
+                 return LocalSpectra(ops, fields, window, bins, width, rho0,
+                                     options.field_floor, options.local_min_coherence,
+                                     checkpoint);
+               });
+      PutSlice(out, "local_frame_spectra", count, i, {bins, bins, moments},
+               data.at("local_frame_spectra"));
+      PutSlice(out, "local_unassigned_spectra", count, i, {bins, moments},
+               data.at("local_unassigned_spectra"));
+      PutSlice(out, "local_nyquist_spectra", count, i, {bins, moments},
+               data.at("local_nyquist_spectra"));
+      PutSlice(out, "local_window_moments", count, i, {statistics},
+               data.at("local_window_moments"));
+    }
   }
   double integral = 0, magnetic = 0, peak = 0, log_peak = 0;
   int peak_bin = -1, log_peak_bin = -1;

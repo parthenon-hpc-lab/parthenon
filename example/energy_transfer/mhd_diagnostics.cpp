@@ -675,7 +675,7 @@ class TransferAnalysis {
   }
 
   SnapshotFields SnapshotInputs(const Field &rho, const Field &pressure) const {
-    return {rho,         velocity,    magnetic,    pressure, acceleration,
+    return {rho,         velocity,    magnetic,    pressure, acceleration,   weighted,
             velocity_ft, magnetic_ft, weighted_ft, rho_ft,   acceleration_ft};
   }
 

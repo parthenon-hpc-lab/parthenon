@@ -23,6 +23,7 @@
 #include "fft_manager.hpp"
 #include "heffte.h"
 #include "mesh/mesh.hpp"
+#include "utils/error_checking.hpp"
 
 namespace parthenon {
 
@@ -39,11 +40,13 @@ struct FFTManager::Impl {
 
   heffte::fft3d_r2c<BackendTag> fft_plan;
   ParArray1D<std::complex<Real>> workspace_;
+  int max_batch;
 
   Impl(const heffte::box3d<> &real_space_box, const heffte::box3d<> &fourier_space_box,
-       int r2c_direction, MPI_Comm comm, heffte::plan_options options)
+       int r2c_direction, MPI_Comm comm, heffte::plan_options options, int batch = 1)
       : fft_plan(real_space_box, fourier_space_box, r2c_direction, comm, options),
-        workspace_("fft workspace", fft_plan.size_workspace()) {}
+        workspace_("fft workspace", fft_plan.size_workspace()), max_batch(batch) {
+  }
 };
 
 FFTManager::FFTManager(Mesh *mesh) : mesh_(mesh) {
@@ -84,6 +87,17 @@ FFTManager::FFTManager(Mesh *mesh) : mesh_(mesh) {
                                  MPI_COMM_WORLD, options);
 } // FFTManager::FFTManager
 
+FFTManager::FFTManager(int local_side, int max_batch)
+    : nx1_(local_side), nx2_(local_side), nx3_(local_side) {
+  PARTHENON_REQUIRE_THROWS(local_side > 0 && max_batch > 0,
+                           "Rank-local FFT dimensions and batch must be positive");
+  const heffte::box3d<> real_box({0, 0, 0},
+                                 {local_side - 1, local_side - 1, local_side - 1});
+  const auto options = heffte::default_options<Impl::BackendTag>();
+  impl_ = std::make_unique<Impl>(real_box, real_box.r2c(0), 0, MPI_COMM_SELF, options,
+                                 max_batch);
+}
+
 // -----------------------------
 // Forward / Backward
 // -----------------------------
@@ -94,6 +108,18 @@ void FFTManager::Forward(const Real *input, Kokkos::complex<Real> *output) {
       // but heFFTe's interface uses std::complex, so we need to reinterpret_cast here.
       input, reinterpret_cast<std::complex<Real> *>(output), impl_->workspace_.data(),
       heffte::scale::full);
+}
+
+void FFTManager::ForwardBatch(int batch, const Real *input,
+                              Kokkos::complex<Real> *output) {
+  PARTHENON_REQUIRE_THROWS(batch > 0 && batch <= impl_->max_batch,
+                           "FFT batch exceeds the plan's configured batch capacity");
+  const auto nr = impl_->fft_plan.size_inbox();
+  const auto nf = impl_->fft_plan.size_outbox();
+  // heFFTe's no-reshape batched R2C path can use a real-box stride for the
+  // complex output. Reuse the plan and its single-transform workspace here.
+  for (int b = 0; b < batch; ++b)
+    Forward(input + b * nr, output + b * nf);
 }
 
 void FFTManager::Backward(const Kokkos::complex<Real> *input, Real *output) {

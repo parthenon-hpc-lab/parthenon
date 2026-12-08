@@ -35,9 +35,12 @@ class FFTManager {
 
  public:
   explicit FFTManager(Mesh *mesh);
+  // Rank-local cubic FFTs for spatially windowed spectra.
+  FFTManager(int local_side, int max_batch);
   ~FFTManager();
 
   void Forward(const Real *input, Kokkos::complex<Real> *output);
+  void ForwardBatch(int batch, const Real *input, Kokkos::complex<Real> *output);
 
   void Backward(const Kokkos::complex<Real> *input, Real *output);
 
@@ -97,7 +100,7 @@ class FFTManager {
   struct Impl;                 // opaque implementation
   std::unique_ptr<Impl> impl_; // owns backend-specific data
 
-  Mesh *mesh_;
+  Mesh *mesh_ = nullptr;
 
   // Global mesh dimensions, stored during Initialize()
   int nx1_ = 0, nx2_ = 0, nx3_ = 0;
