@@ -90,6 +90,9 @@ The default operations for cell-centered variables are named
 - ``parthenon::refinement_ops::RestrictAverage``
 - ``parthenon::refinement_ops::ProlongateSharedMinMod``
 - ``parthenon::refinement_ops::ProlongateInternalAverage``
+- ``parthenon::refinement_ops::ProlongateSharedLinear``
+- ``parthenon::refinement_ops::ProlongatePiecewiseConstant``
+- ``parthenon::refinement_ops::ProlongateQuadratic``
 
 both structs are templated on dimension via ``template<int DIM>``.
 
