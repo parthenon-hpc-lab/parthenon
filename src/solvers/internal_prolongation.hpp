@@ -129,8 +129,8 @@ class ProlongationBlockInteriorZeroDirichlet {
 
     using TE = parthenon::TopologicalElement;
 
-    const auto desc = parthenon::MakePackDescriptorFromTypeList<VarTL>(md.get());
-    const auto desc_coarse = parthenon::MakePackDescriptorFromTypeList<VarTL>(
+    static const auto desc = parthenon::MakePackDescriptorFromTypeList<VarTL>(md.get());
+    static const auto desc_coarse = parthenon::MakePackDescriptorFromTypeList<VarTL>(
         md.get(), std::vector<MetadataFlag>{}, std::set<PDOpt>{PDOpt::Coarse});
     auto pack = desc.GetPack(md.get());
     auto pack_coarse = desc_coarse.GetPack(md.get());
@@ -241,8 +241,8 @@ class RestrictionCombined {
     IndexRange cjb = md->GetBoundsJ(CellLevel::coarse, IndexDomain::interior);
     IndexRange ckb = md->GetBoundsK(CellLevel::coarse, IndexDomain::interior);
 
-    const auto desc = parthenon::MakePackDescriptorFromTypeList<VarTL>(md.get());
-    const auto desc_coarse = parthenon::MakePackDescriptorFromTypeList<VarTL>(
+    static const auto desc = parthenon::MakePackDescriptorFromTypeList<VarTL>(md.get());
+    static const auto desc_coarse = parthenon::MakePackDescriptorFromTypeList<VarTL>(
         md.get(), std::vector<MetadataFlag>{}, std::set<PDOpt>{PDOpt::Coarse});
     auto pack = desc.GetPack(md.get());
     auto pack_coarse = desc_coarse.GetPack(md.get());

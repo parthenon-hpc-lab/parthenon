@@ -187,3 +187,24 @@ TEST_CASE("Singular forest construction", "[forest]") {
     REQUIRE(locs.size() == 93);
   }
 }
+
+TEST_CASE("Hyper-rectangular forest in reduced dimensions", "[forest]") {
+  std::array<parthenon::BoundaryFlag, parthenon::BOUNDARY_NFACES> bcs;
+  bcs.fill(parthenon::BoundaryFlag::user);
+  GIVEN("A 2D mesh of 4x4 blocks") {
+    // Symmetry directions are never refined, so they must not limit the tree size: a
+    // 4x4 block mesh is a single tree that can be coarsened twice
+    parthenon::RegionSize mesh_size({0, 0, 0}, {1, 1, 1}, {1, 1, 1}, {64, 64, 1});
+    parthenon::RegionSize block_size({0, 0, 0}, {1, 1, 1}, {1, 1, 1}, {16, 16, 1});
+    auto forest = Forest::HyperRectangular(mesh_size, block_size, bcs);
+    REQUIRE(forest.CountTrees() == 1);
+    REQUIRE(forest.GetMeshBlockListAndResolveGids().size() == 16);
+  }
+  GIVEN("A 2D mesh of 6x4 blocks") {
+    parthenon::RegionSize mesh_size({0, 0, 0}, {1, 1, 1}, {1, 1, 1}, {96, 64, 1});
+    parthenon::RegionSize block_size({0, 0, 0}, {1, 1, 1}, {1, 1, 1}, {16, 16, 1});
+    auto forest = Forest::HyperRectangular(mesh_size, block_size, bcs);
+    REQUIRE(forest.CountTrees() == 6);
+    REQUIRE(forest.GetMeshBlockListAndResolveGids().size() == 24);
+  }
+}

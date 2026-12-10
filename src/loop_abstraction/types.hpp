@@ -108,27 +108,27 @@ struct MemoryOffset {
 };
 
 KOKKOS_INLINE_FUNCTION
-constexpr MemoryOffset operator+(MemoryOffset a, MemoryOffset b) {
+constexpr MemoryOffset operator+(const MemoryOffset &a, const MemoryOffset &b) {
   return {a.dk + b.dk, a.dj + b.dj, a.di + b.di, a.flat + b.flat};
 }
 
 KOKKOS_INLINE_FUNCTION
-constexpr MemoryOffset operator-(MemoryOffset a, MemoryOffset b) {
+constexpr MemoryOffset operator-(const MemoryOffset &a, const MemoryOffset &b) {
   return {a.dk - b.dk, a.dj - b.dj, a.di - b.di, a.flat - b.flat};
 }
 
 KOKKOS_INLINE_FUNCTION
-constexpr MemoryOffset operator-(MemoryOffset a) {
+constexpr MemoryOffset operator-(const MemoryOffset &a) {
   return {-a.dk, -a.dj, -a.di, -a.flat};
 }
 
 KOKKOS_INLINE_FUNCTION
-constexpr MemoryOffset operator*(int n, MemoryOffset a) {
+constexpr MemoryOffset operator*(const int n, const MemoryOffset &a) {
   return {n * a.dk, n * a.dj, n * a.di, n * a.flat};
 }
 
 KOKKOS_INLINE_FUNCTION
-constexpr MemoryOffset operator*(MemoryOffset a, int n) { return n * a; }
+constexpr MemoryOffset operator*(const MemoryOffset &a, const int n) { return n * a; }
 
 // Sentinel reducer type: the default 4th IndexSpace parameter, marking a non-reduction
 // index space. A space carrying a real Kokkos reducer here (see ReductionIndexSpace) is

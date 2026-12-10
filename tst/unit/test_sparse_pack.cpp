@@ -1076,3 +1076,72 @@ TEST_CASE("Pack views preserve the loop abstraction contract through pack_view",
     RunPackViewPatternMatrix<loop_tag::boiv, inner_tag::logical_coords>(name, kji_body);
   }
 }
+
+TEST_CASE("Node mem aligned cell fields", "[SparsePack]") {
+  constexpr int NSIDE = 4;
+  constexpr int NDIM = 3;
+  const int ng = parthenon::Globals::nghost;
+  const std::vector<int> scalar_shape{NSIDE + 2 * ng, NSIDE + 2 * ng, NSIDE + 2 * ng};
+
+  GIVEN("Metadata with NodeMemAligned") {
+    THEN("It is only valid on cell fields without CellMemAligned") {
+      REQUIRE_NOTHROW(Metadata({Metadata::Cell, Metadata::NodeMemAligned}));
+      REQUIRE_THROWS(Metadata({Metadata::Face, Metadata::NodeMemAligned}));
+      REQUIRE_THROWS(
+          Metadata({Metadata::Cell, Metadata::NodeMemAligned, Metadata::CellMemAligned}));
+    }
+  }
+
+  GIVEN("A block with a regular and a node mem aligned cell field") {
+    auto pkg = std::make_shared<StateDescriptor>("node mem aligned package");
+    pkg->AddField<v1>(Metadata({Metadata::Cell, Metadata::Independent}, scalar_shape));
+    pkg->AddField<v2>(Metadata(
+        {Metadata::Cell, Metadata::Independent, Metadata::NodeMemAligned}, scalar_shape));
+    BlockList_t block_list = MakeBlockList(pkg, 1, NSIDE, NDIM);
+    MeshData<Real> mesh_data("base", block_list, nullptr);
+    auto &pmbd = block_list[0]->meshblock_data.Get();
+
+    THEN("The node mem aligned field has one extra cell of storage per dimension") {
+      const auto &d1 = pmbd->Get(v1::name()).data;
+      const auto &d2 = pmbd->Get(v2::name()).data;
+      for (int dim = 1; dim <= 3; ++dim) {
+        REQUIRE(d1.GetDim(dim) == NSIDE + 2 * ng);
+        REQUIRE(d2.GetDim(dim) == NSIDE + 2 * ng + 1);
+      }
+    }
+
+    THEN("A pack addresses the same cells of both fields") {
+      auto desc = parthenon::MakePackDescriptor<v1, v2>(pkg.get());
+      auto pack = desc.GetPack(&mesh_data);
+      auto ib = block_list[0]->cellbounds.GetBoundsI(IndexDomain::entire);
+      auto jb = block_list[0]->cellbounds.GetBoundsJ(IndexDomain::entire);
+      auto kb = block_list[0]->cellbounds.GetBoundsK(IndexDomain::entire);
+      par_for(
+          loop_pattern_mdrange_tag, "fill", DevExecSpace(), kb.s, kb.e, jb.s, jb.e, ib.s,
+          ib.e, KOKKOS_LAMBDA(int k, int j, int i) {
+            pack(0, v1(), k, j, i) = 100 * k + 10 * j + i;
+            pack(0, v2(), k, j, i) = 100 * k + 10 * j + i;
+          });
+      auto d2 = pmbd->Get(v2::name()).data.Get<3>();
+      int nwrong = 0;
+      parthenon::par_reduce(
+          loop_pattern_mdrange_tag, "check", DevExecSpace(), kb.s, kb.e, jb.s, jb.e, ib.s,
+          ib.e,
+          KOKKOS_LAMBDA(int k, int j, int i, int &ltot) {
+            if (d2(k, j, i) != 100 * k + 10 * j + i) ++ltot;
+            if (pack(0, v1(), k, j, i) != pack(0, v2(), k, j, i)) ++ltot;
+            // Both fields have the same index shape
+            constexpr auto CC = parthenon::TopologicalElement::CC;
+            const auto s1 = parthenon::GetIndexShape(pack(0, CC, 0), ng);
+            const auto s2 = parthenon::GetIndexShape(pack(0, CC, 1), ng);
+            for (auto dom : {IndexDomain::interior, IndexDomain::entire}) {
+              if (s1.ie(dom) != s2.ie(dom) || s1.je(dom) != s2.je(dom) ||
+                  s1.ke(dom) != s2.ke(dom) || s1.is(dom) != s2.is(dom))
+                ++ltot;
+            }
+          },
+          nwrong);
+      REQUIRE(nwrong == 0);
+    }
+  }
+}

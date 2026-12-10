@@ -156,7 +156,8 @@ BndInfo::BndInfo(MeshBlock *pmb, const NeighborBlock &nb,
   if (v->IsSet(Metadata::Flux)) elements = GetFluxCorrectionElements(v, nb.offsets);
   ntopological_elements = elements.size();
 
-  lcoord_trans.ncell = var.GetDim(1);
+  // Node mem aligned cell fields have one more cell of storage than cells
+  lcoord_trans.ncell = var.GetDim(1) - (v->IsSet(Metadata::NodeMemAligned) ? 1 : 0);
   int idx{0};
   for (auto el : elements) {
     topo_idx[idx] = el;
@@ -215,7 +216,8 @@ ProResInfo::ProResInfo(MeshBlock *pmb, const NeighborBlock &nb,
 }
 
 ProResInfo ProResInfo::GetInteriorRestrict(MeshBlock *pmb, const NeighborBlock &nb,
-                                           std::shared_ptr<Variable<Real>> v) {
+                                           std::shared_ptr<Variable<Real>> v,
+                                           const GridIdentifier &grid) {
   ProResInfo out(pmb, nb, v);
   if (!out.allocated) return out;
 
@@ -231,7 +233,8 @@ ProResInfo ProResInfo::GetInteriorRestrict(MeshBlock *pmb, const NeighborBlock &
 }
 
 ProResInfo ProResInfo::GetInteriorProlongate(MeshBlock *pmb, const NeighborBlock &nb,
-                                             std::shared_ptr<Variable<Real>> v) {
+                                             std::shared_ptr<Variable<Real>> v,
+                                             const GridIdentifier &grid) {
   ProResInfo out(pmb, nb, v);
   if (!out.allocated) return out;
 
@@ -247,7 +250,8 @@ ProResInfo ProResInfo::GetInteriorProlongate(MeshBlock *pmb, const NeighborBlock
 }
 
 ProResInfo ProResInfo::GetSend(MeshBlock *pmb, const NeighborBlock &nb,
-                               std::shared_ptr<Variable<Real>> v) {
+                               std::shared_ptr<Variable<Real>> v,
+                               const GridIdentifier &grid) {
   ProResInfo out(pmb, nb, v);
   if (!out.allocated) return out;
 
@@ -265,13 +269,14 @@ ProResInfo ProResInfo::GetSend(MeshBlock *pmb, const NeighborBlock &nb,
 }
 
 ProResInfo ProResInfo::GetSet(MeshBlock *pmb, const NeighborBlock &nb,
-                              std::shared_ptr<Variable<Real>> v) {
+                              std::shared_ptr<Variable<Real>> v,
+                              const GridIdentifier &grid) {
   ProResInfo out(pmb, nb, v);
 
   // This will select a superset of the boundaries that actually need to be restricted,
   // more logic could be added to only restrict boundary regions that abut boundary
   // regions that were filled by coarser neighbors
-  bool restricted = pmb->HasCoarserNeighbors();
+  bool restricted = pmb->HasCoarserNeighbors(grid);
 
   for (auto el : v->GetTopologicalElements()) {
     out.IncludeTopoEl(el) = true;

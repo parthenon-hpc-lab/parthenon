@@ -224,7 +224,8 @@ using F_BND_INFO = std::function<BndInfo(MeshBlock *pmb, const NeighborBlock &nb
                                          CommBuffer<buf_pool_t<Real>::owner_t> *buf)>;
 
 using F_PRORES_INFO = std::function<ProResInfo(MeshBlock *pmb, const NeighborBlock &nb,
-                                               std::shared_ptr<Variable<Real>> v)>;
+                                               std::shared_ptr<Variable<Real>> v,
+                                               const GridIdentifier &grid)>;
 
 template <BoundaryType BOUND_TYPE, bool SENDER>
 inline void RebuildBufferCache(std::shared_ptr<MeshData<Real>> md, int nbound,
@@ -254,8 +255,8 @@ inline void RebuildBufferCache(std::shared_ptr<MeshData<Real>> md, int nbound,
         // subsets ordering is same as in cache.bnd_info
         // RefinementFunctions_t owns all relevant functionality, so
         // only one ParArray2D needed.
-        cache.prores_cache.RegisterRegionHost(ibuf, ProResInfoCreator(pmb, nb, v),
-                                              v.get(), pkg);
+        const auto prores = ProResInfoCreator(pmb, nb, v, md->grid);
+        cache.prores_cache.RegisterRegionHost(ibuf, prores, v.get(), pkg);
 
         ++ibound;
       });

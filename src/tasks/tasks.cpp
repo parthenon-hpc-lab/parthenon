@@ -44,17 +44,25 @@ TaskID TaskID::operator|(const TaskID &other) const {
 
 TaskStatus Task::operator()() {
   TimingAccumulator::time_t start;
-  if (time_task && enable_timing) {
+  if (enable_timing) {
     Kokkos::fence();
     start = std::chrono::steady_clock::now();
   }
   auto status = f();
-  if (time_task && enable_timing) {
+  if (enable_timing) {
     Kokkos::fence();
     TimingAccumulator::time_t end = std::chrono::steady_clock::now();
-    TimingAccumulator::timing_chunk_t timing_chunk = std::make_tuple(start, end, status);
-    for (auto &tc : timing_accumulators)
-      tc->AddTiming(timing_chunk);
+    const double gap = std::chrono::duration<double>(start - last_end).count();
+    total_task_time += std::chrono::duration<double>(end - start).count();
+    total_gap_time += gap;
+    total_calls++;
+    last_end = end;
+    if (time_task) {
+      TimingAccumulator::timing_chunk_t timing_chunk =
+          std::make_tuple(start, end, status);
+      for (auto &tc : timing_accumulators)
+        tc->AddTiming(timing_chunk, gap);
+    }
   }
   if (verbose_level_ > 0)
     printf("%s [status = %i, rank = %i]\n", label_.c_str(), static_cast<int>(status),
@@ -137,6 +145,7 @@ TaskListStatus TaskRegion::Execute(Pool_t &pool) {
 
   // first, if needed, finish building the graph
   if (!graph_built) BuildGraph();
+  Task::last_end = std::chrono::steady_clock::now();
 
   // declare this so it can call itself
   std::function<TaskStatus(Task *)> ProcessTask;

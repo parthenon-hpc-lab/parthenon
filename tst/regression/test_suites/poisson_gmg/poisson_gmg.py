@@ -131,6 +131,57 @@ def _element_cases(element):
             dirichlet32,
         ),
     ]
+    # Block Gauss-Seidel with the couplings. The blocks sharing an element each update
+    # their copy, except where a finer block shares it.
+    bgs = [
+        "poisson/solver_params/presmoother=BlockGS",
+        "poisson/solver_params/postsmoother=BlockGS",
+    ]
+    ol1 = ["poisson/solver_params/block_overlap=1"]
+    sym = ["poisson/solver_params/symmetric_couplings=true"]
+    bgs_its = {
+        "face": (23, 11, 23),
+        "edge": (14, 9, 18),
+        "node": (10, 8, 18),
+    }[element]
+    cases += [
+        case(
+            "MG, couplings, AMR, base block coarsening",
+            ["poisson/solver=MG", "poisson/solver_params/use_couplings=true"] + _AMR,
+            15,
+            _AMR_OWNED[element],
+        ),
+        case(
+            "MG, BlockGS, uniform 64^2",
+            ["poisson/solver=MG"] + bgs,
+            bgs_its[0],
+            per_cell * 64**2,
+        ),
+        case(
+            "MG, BlockGS, overlap 1, uniform 64^2",
+            ["poisson/solver=MG"] + bgs + ol1,
+            bgs_its[1],
+            per_cell * 64**2,
+        ),
+        case(
+            "MG, BlockGS, overlap 1, symmetric couplings, uniform 64^2",
+            ["poisson/solver=MG"] + bgs + ol1 + sym,
+            bgs_its[1],
+            per_cell * 64**2,
+        ),
+        case(
+            "MG, BlockGS, overlap 1, AMR, base block coarsening, Dirichlet",
+            ["poisson/solver=MG"] + _AMR + _DIRICHLET + bgs + ol1,
+            bgs_its[2],
+            _AMR_DIRICHLET_OWNED[element],
+        ),
+        case(
+            "MG-BiCGSTAB, BlockGS, overlap 1, uniform 32^3, Dirichlet",
+            ["poisson/solver=BiCGSTAB"] + _RES3D + _DIRICHLET3D + bgs + ol1,
+            9,
+            dirichlet32,
+        ),
+    ]
     if element == "face":
         # The iteration counts of the 64^2 and 128^2 cases should be the same
         cases += [
@@ -243,6 +294,89 @@ class TestCase(utils.test_case.TestCaseAbs):
                 "min_final_error": 0.0,
             },
         ]
+        # Smoothers on the rows of A found by probing Ax. The flux corrected leaf grid
+        # can not be probed, so BlockGS sweeps through Ax there.
+        bgs = [
+            "poisson/solver_params/presmoother=BlockGS",
+            "poisson/solver_params/postsmoother=BlockGS",
+        ]
+        ol1 = ["poisson/solver_params/block_overlap=1"]
+        # Only the upper couplings stored. Ghosts whose lower neighbor is held by a block
+        # on another level are not updated, which can cost an iteration on AMR grids.
+        sym = ["poisson/solver_params/symmetric_couplings=true"]
+
+        def bbc(n):
+            return [f"parthenon/mesh/base_block_coarsenings={n}"]
+
+        fc = ["poisson/flux_correct=true"]
+        bicg = ["poisson/solver=BiCGSTAB"]
+        for name, args, max_iterations, max_final_error in [
+            (
+                "GMG, coupling SRJ1 pre / SRJ2 post, AMR, base block coarsening",
+                bbc(1) + ["poisson/solver_params/use_couplings=true"],
+                25,
+                1.0e-12,
+            ),
+            ("GMG, BlockGS, AMR, base block coarsening", bbc(1) + bgs, 20, 1.0e-12),
+            (
+                "GMG, BlockGS overlap 1, AMR, no base block coarsening",
+                bgs + ol1,
+                10,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS overlap 1, AMR, base block coarsening",
+                bbc(1) + bgs + ol1,
+                17,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS overlap 1, symmetric couplings, AMR, no base block coarsening",
+                bgs + ol1 + sym,
+                10,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS overlap 1, symmetric couplings, AMR, base block coarsening",
+                bbc(1) + bgs + ol1 + sym,
+                17,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS overlap 1, AMR, 2 base block coarsenings, coalesced comms",
+                bbc(2) + bgs + ol1 + ["parthenon/mesh/do_coalesced_comms=true"],
+                18,
+                1.0e-12,
+            ),
+            (
+                "GMG, BlockGS, Flux Correction, AMR, base block coarsening",
+                bbc(1) + fc + bgs,
+                22,
+                1.0e-12,
+            ),
+            (
+                "MG-BiCGSTAB, BlockGS, Flux Correction, AMR, base block coarsening",
+                bbc(1) + fc + bicg + bgs,
+                11,
+                1.0e-10,
+            ),
+            (
+                "MG-BiCGSTAB, BlockGS overlap 1, Flux Correction, AMR, base block coarsening",
+                bbc(1) + fc + bicg + bgs + ol1,
+                11,
+                1.0e-10,
+            ),
+        ]:
+            self.cases.append(
+                {
+                    "name": name,
+                    "input": "parthinput.poisson",
+                    "args": args,
+                    "max_iterations": max_iterations,
+                    "max_final_error": max_final_error,
+                    "min_final_error": 0.0,
+                }
+            )
         for element in ("face", "edge", "node"):
             self.cases += _element_cases(element)
 

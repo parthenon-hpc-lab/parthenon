@@ -75,5 +75,4 @@ absolute_residual_tolerance = 1.e-12
 print_per_step = true
 presmoother = SRJ1
 postsmoother = SRJ2
-do_FAS = true
 volume_weight = true

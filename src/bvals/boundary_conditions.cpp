@@ -34,7 +34,8 @@ bool DoPhysicalSwarmBoundary_(const BoundaryFlag flag, const BoundaryFace face,
 } // namespace boundary_cond_impl
 
 TaskStatus ApplyBoundaryConditionsOnCoarseOrFine(std::shared_ptr<MeshBlockData<Real>> &rc,
-                                                 bool coarse) {
+                                                 bool coarse,
+                                                 const GridIdentifier &grid) {
   PARTHENON_INSTRUMENT
   using namespace boundary_cond_impl;
   MeshBlock *pmb = rc->GetBlockPointer();
@@ -43,7 +44,7 @@ TaskStatus ApplyBoundaryConditionsOnCoarseOrFine(std::shared_ptr<MeshBlockData<R
 
   // We only need to call the BC on the coarse buffer if one of the neighbors
   // is at a coarser level than us.
-  if (coarse && !pmb->HasCoarserNeighbors()) return TaskStatus::complete;
+  if (coarse && !pmb->HasCoarserNeighbors(grid)) return TaskStatus::complete;
 
   auto &tree_bnd_func = pmesh->forest.GetTreePtr(pmb->loc.tree())->MeshBndryFnctn;
   auto &tree_bnd_func_user =
@@ -93,7 +94,7 @@ TaskStatus ApplyBoundaryConditionsMD(std::shared_ptr<MeshData<Real>> &pmd) {
 TaskStatus ApplyBoundaryConditionsOnCoarseOrFineMD(std::shared_ptr<MeshData<Real>> &pmd,
                                                    bool coarse) {
   for (int b = 0; b < pmd->NumBlocks(); ++b)
-    ApplyBoundaryConditionsOnCoarseOrFine(pmd->GetBlockData(b), coarse);
+    ApplyBoundaryConditionsOnCoarseOrFine(pmd->GetBlockData(b), coarse, pmd->grid);
   return TaskStatus::complete;
 }
 

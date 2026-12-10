@@ -29,6 +29,24 @@
 
 namespace parthenon::loop_abstraction {
 
+// Views on the non-coordinate inner tags address every array with the memory layout of
+// the index space (CC or NN). An array allocated with the other layout (e.g. a
+// Metadata::NodeMemAligned cell field in a CC space) would be read at the wrong cells, so
+// require that the extents agree in debug builds. Unallocated (empty) arrays are skipped.
+template <class Indexer3D_t, class Array_t>
+KOKKOS_INLINE_FUNCTION void RequireMemoryLayout(const Indexer3D_t &memory_indexer,
+                                                const Array_t &arr) {
+  if (arr.size() == 0) return;
+  PARTHENON_DEBUG_REQUIRE(
+      arr.extent_int(0) == memory_indexer.template EndIdx<0>() -
+                               memory_indexer.template StartIdx<0>() + 1 &&
+          arr.extent_int(1) == memory_indexer.template EndIdx<1>() -
+                                   memory_indexer.template StartIdx<1>() + 1 &&
+          arr.extent_int(2) == memory_indexer.template EndIdx<2>() -
+                                   memory_indexer.template StartIdx<2>() + 1,
+      "View memory layout does not match the index space memory layout (CC vs NN).");
+}
+
 template <loop_tag LOOP_TAG, inner_tag INNER_TAG, class PackType, class... Ts>
 struct pack_view_t {
   using TL = parthenon::TypeList<Ts...>;
@@ -183,6 +201,7 @@ make_pack_view_impl(const InnerIndexRange<IndexSpaceType> &idx_range,
               if (pack_in.GetSize(idx_range.block, Ts()) > 0) {
                 const auto te = GetTopologicalElementInDir(Ts::topological_type, t);
                 const auto &var = pack_in(idx_range.block, te, Ts(v + sparse_offset));
+                RequireMemoryLayout(memory_indexer, var);
                 out.data_[vstart + t * Ts::size() + v] = var.data() + out.shift_;
               } else {
                 out.data_[vstart + t * Ts::size() + v] = nullptr;
@@ -319,6 +338,7 @@ make_var_view(const InnerIndexRange<IndexSpaceType> &idx_range, const PackType &
     const auto &memory_indexer = idx_range.pidx_space->GetMemoryIndexer();
     out.memory_indexer = &memory_indexer;
     out.shift_ = memory_indexer.GetFlatIdx(idx_range.ks, idx_range.js, idx_range.is);
+    RequireMemoryLayout(memory_indexer, pack_in(idx_range.block, te, vidx));
     out.data_ = pack_in(idx_range.block, te, vidx).data() + out.shift_;
     // This stride should only make sense for a single field where the memory is allocated
     // contiguously, any time that multiple fields are packed into a single variable type

@@ -13,7 +13,6 @@ block,parameters,type,default,description
 "diffusion","z0","Real","0",""
 "","","","",""
 "diffusion/solver_params","block_interior_prolongation","string","MetadataDefault",""
-"diffusion/solver_params","do_FAS","bool","1","Use the full approximation scheme in multigrid, required for amr."
 "diffusion/solver_params","max_coarsenings","int","2147483647","Maximum number of levels to include in the multigrid hierarchy."
 "diffusion/solver_params","max_iterations","int","1000",""
 "diffusion/solver_params","postsmoother","string","SRJ2","Post-smoother used in multigrid.; Allowed values: SRJ1, SRJ2, SRJ3"

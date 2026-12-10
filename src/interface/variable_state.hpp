@@ -61,6 +61,8 @@ struct VariableState : public empty_state_t {
   int sparse_id;
   int vector_component = NODIR;
   bool initialized = true;
+  // A cell field with Metadata::NodeMemAligned, so one more cell of storage per dim
+  bool node_mem_aligned = false;
 
   int t{-1};
   int u{-1};

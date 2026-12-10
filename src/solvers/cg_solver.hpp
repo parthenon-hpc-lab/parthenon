@@ -113,6 +113,7 @@ class CGSolver : public SolverBase, CGSolverCounter {
 
   TaskID AddTasks(TaskList &tl, TaskID dependence, const int partition, Mesh *pmesh) {
     using namespace utils;
+    RequireAllGhostsExchanged(pmesh);
     TaskID none;
     auto partitions = pmesh->GetDefaultBlockPartitions();
     // Should contain all fields necessary for applying the matrix to a give state vector,

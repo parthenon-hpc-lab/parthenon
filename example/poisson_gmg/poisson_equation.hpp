@@ -49,6 +49,9 @@ class PoissonEquation {
         (pin->GetOrAddString(label, "boundary_prolongation", "Linear") == "Constant");
   }
 
+  // The flux through a face is D (x_m - x_n) A / dx for both cells
+  bool FluxesAreSymmetric() const { return true; }
+
   // Add tasks to calculate the result of the matrix A (which is implicitly defined by
   // this class) being applied to x_t and store it in field out_t
   parthenon::TaskID Ax(parthenon::TaskList &tl, parthenon::TaskID depends_on,
@@ -67,9 +70,17 @@ class PoissonEquation {
           tl.AddTask(flux_res, parthenon::LoadAndSendFluxCorrections, md_in);
       auto recv_flxcor =
           tl.AddTask(start_flxcor, parthenon::ReceiveFluxCorrections, md_in);
-      flux_res = tl.AddTask(recv_flxcor, parthenon::SetFluxCorrections, md_in);
+      // Waiting for the send keeps a following Ax from overwriting the fluxes it sends
+      flux_res =
+          tl.AddTask(recv_flxcor | send_flxcor, parthenon::SetFluxCorrections, md_in);
     }
     return tl.AddTask(flux_res, FluxMultiplyMatrix, md_in, md_out);
+  }
+
+  // Whether Ax couples the cells across fine-coarse boundaries through flux correction
+  bool AxCorrectsFluxes(std::shared_ptr<parthenon::MeshData<Real>> &md) const {
+    return do_flux_cor && md->GetMeshPointer()->multilevel &&
+           md->grid.type() != parthenon::GridType::two_level_composite;
   }
 
   template <parthenon::CoordinateDirection dir, class coords_t>

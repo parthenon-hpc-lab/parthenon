@@ -86,7 +86,8 @@ struct BndInfo {
   ~BndInfo() = default;
 
   // These are are used to generate the BndInfo struct for various
-  // kinds of boundary types and operations.
+  // kinds of boundary types and operations, on the grid of the MeshData that holds
+  // the boundaries.
   static BndInfo GetSendBndInfo(MeshBlock *pmb, const NeighborBlock &nb,
                                 std::shared_ptr<Variable<Real>> v,
                                 CommBuffer<buf_pool_t<Real>::owner_t> *buf);
@@ -122,19 +123,24 @@ struct ProResInfo {
   ProResInfo(const ProResInfo &) = default;
   ProResInfo(MeshBlock *pmb, const NeighborBlock &nb, std::shared_ptr<Variable<Real>> v);
   // These are are used to generate the BndInfo struct for various
-  // kinds of boundary types and operations.
+  // kinds of boundary types and operations, on the grid of the MeshData that holds
+  // the boundaries.
   static ProResInfo GetNull(MeshBlock *pmb, const NeighborBlock &nb,
-                            std::shared_ptr<Variable<Real>> v) {
+                            std::shared_ptr<Variable<Real>> v,
+                            const GridIdentifier &grid) {
     return ProResInfo();
   }
   static ProResInfo GetSend(MeshBlock *pmb, const NeighborBlock &nb,
-                            std::shared_ptr<Variable<Real>> v);
+                            std::shared_ptr<Variable<Real>> v,
+                            const GridIdentifier &grid);
   static ProResInfo GetSet(MeshBlock *pmb, const NeighborBlock &nb,
-                           std::shared_ptr<Variable<Real>> v);
+                           std::shared_ptr<Variable<Real>> v, const GridIdentifier &grid);
   static ProResInfo GetInteriorProlongate(MeshBlock *pmb, const NeighborBlock &nb,
-                                          std::shared_ptr<Variable<Real>> v);
+                                          std::shared_ptr<Variable<Real>> v,
+                                          const GridIdentifier &grid);
   static ProResInfo GetInteriorRestrict(MeshBlock *pmb, const NeighborBlock &nb,
-                                        std::shared_ptr<Variable<Real>> v);
+                                        std::shared_ptr<Variable<Real>> v,
+                                        const GridIdentifier &grid);
 };
 
 int GetBufferSize(const MeshBlock *const pmb, const NeighborBlock &nb,

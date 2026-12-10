@@ -159,10 +159,11 @@ SparsePackBase SparsePackBase::Build(T *pmd, const PackDescriptor &desc,
   pack.bounds_h_ = Kokkos::create_mirror_view(pack.bounds_);
 
   // This array stores refinement levels of current block and all neighboring blocks,
-  // followed by the gid of the block and its ownership of shared elements
+  // followed by the gid of the block, its ownership of shared elements and whether it
+  // has a neighbor on its own level
   const Indexer3D bp_idxer({-1, 1}, {-1, 1}, {-1, 1});
   pack.block_props_ =
-      block_props_t("block_props", nblocks, ownership_offset + bp_idxer.size());
+      block_props_t("block_props", nblocks, same_level_offset + bp_idxer.size());
   pack.block_props_h_ = Kokkos::create_mirror_view(pack.block_props_);
 
   pack.coords_ = coords_t(ViewOfViewAlloc("coords"), desc.flat ? max_size : nblocks);
@@ -203,7 +204,12 @@ SparsePackBase SparsePackBase::Build(T *pmd, const PackDescriptor &desc,
       }
       return pmb->GetNeighbors();
     }();
+    for (int n = 0; n < bp_idxer.size(); n++) {
+      pack.block_props_h_(blidx, same_level_offset + n) = false;
+    }
     for (const auto &neighbor : neighbors) {
+      if (neighbor.loc.level() == pmb->loc.level())
+        pack.block_props_h_(blidx, same_level_offset + neighbor.offsets.GetIdx()) = true;
       // Multiple refined neighbors may write to the same index but they will always have
       // the same refinement level.
 

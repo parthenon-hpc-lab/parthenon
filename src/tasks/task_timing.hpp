@@ -48,8 +48,10 @@ class TimingAccumulator : public std::enable_shared_from_this<TimingAccumulator>
  private:
   bool collecting{false};
   std::vector<timing_chunk_t> timings;
-  Real total_time;
+  Real total_time{0.0};
   int ntasks{0};
+  long ncalls{0};
+  Real gap_time{0.0};
 
   class private_t {};
 
@@ -60,7 +62,7 @@ class TimingAccumulator : public std::enable_shared_from_this<TimingAccumulator>
     return std::make_shared<TimingAccumulator>(private_t());
   }
 
-  void AddTiming(const timing_chunk_t &timing);
+  void AddTiming(const timing_chunk_t &timing, Real gap = 0.0);
   void StopCollectingTasks() { collecting = false; }
   void StartCollectingTasks() { collecting = true; }
 
@@ -76,6 +78,9 @@ class TimingAccumulator : public std::enable_shared_from_this<TimingAccumulator>
   Real GetTotalTime() const;
 
   int GetTotalTasks() const { return ntasks; }
+  long GetTotalCalls() const { return ncalls; }
+  // Time between the end of the previous task and the start of each collected one
+  Real GetGapTime() const { return gap_time; }
 
   const std::vector<timing_chunk_t> &GetTimings() const { return timings; }
 };

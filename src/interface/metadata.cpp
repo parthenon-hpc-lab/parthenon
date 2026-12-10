@@ -184,7 +184,7 @@ Metadata::Metadata(const std::vector<MetadataFlag> &bits,
     if (flux_flags.size() == 0) {
       flux_flags.insert(OneCopy);
       if (IsSet(Fine)) flux_flags.insert(Fine);
-      if (IsSet(Cell)) flux_flags.insert(CellMemAligned);
+      if (IsSet(Cell) && !IsSet(NodeMemAligned)) flux_flags.insert(CellMemAligned);
       if (IsSet(Sparse)) flux_flags.insert(Sparse);
     }
 
@@ -293,6 +293,13 @@ bool Metadata::IsValid(bool throw_on_fail) const {
     }
   }
 
+  if (IsSet(NodeMemAligned) && (IsSet(CellMemAligned) || !IsSet(Cell))) {
+    valid = false;
+    if (throw_on_fail) {
+      PARTHENON_THROW("NodeMemAligned is only for cell fields, without CellMemAligned.");
+    }
+  }
+
   if (IsSet(FillGhost) && IsSet(CellMemAligned) && (!IsSet(Cell))) {
     valid = false;
     if (throw_on_fail) {
@@ -389,7 +396,7 @@ std::array<int, MAX_VARIABLE_DIMENSION> Metadata::GetArrayDims(MeshBlock *pmb,
     } else if (IsSet(Node)) {
       arrDims[MAX_VARIABLE_DIMENSION - 1] = 1; // Only one lower left node per cell
     }
-    if (!IsSet(CellMemAligned) && !IsSet(Cell)) {
+    if ((!IsSet(CellMemAligned) && !IsSet(Cell)) || IsSet(NodeMemAligned)) {
       arrDims[0]++;
       if (arrDims[1] > 1) arrDims[1]++;
       if (arrDims[2] > 1) arrDims[2]++;

@@ -200,6 +200,7 @@ make_flux_pack_view_impl(const InnerIndexRange<IndexSpaceType> &idx_range,
                 const int vidx =
                     pack_in.GetLowerBound(idx_range.block, Ts()) + (v + sparse_offset);
                 const auto &fvar = pack_in.flux(idx_range.block, fdir, vidx);
+                RequireMemoryLayout(memory_indexer, fvar);
                 ptr = fvar.size() > 0 ? fvar.data() + out.shift_ : nullptr;
               } else {
                 ptr = nullptr;
@@ -318,6 +319,7 @@ make_flux_view(const InnerIndexRange<IndexSpaceType> &idx_range, const PackType 
     const auto &memory_indexer = idx_range.pidx_space->GetMemoryIndexer();
     out.memory_indexer = &memory_indexer;
     out.shift_ = memory_indexer.GetFlatIdx(idx_range.ks, idx_range.js, idx_range.is);
+    RequireMemoryLayout(memory_indexer, pack_in.flux(idx_range.block, dir, vidx));
     out.data_ = pack_in.flux(idx_range.block, dir, vidx).data() + out.shift_;
     return out;
   }

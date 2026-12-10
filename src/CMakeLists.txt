@@ -303,6 +303,7 @@ add_library(parthenon
   solvers/cg_solver.hpp
   solvers/internal_prolongation.hpp
   solvers/mg_solver.hpp
+  solvers/smoothers.hpp
   solvers/solver_base.hpp
   solvers/solver_utils.hpp
   solvers/tridiag_solver.hpp
@@ -328,6 +329,7 @@ add_library(parthenon
   utils/cell_center_offsets.hpp
   utils/change_rundir.cpp
   utils/communication_buffer.hpp
+  utils/dispatch.hpp
   utils/bump_arena.hpp
   utils/cleantypes.hpp
   utils/concepts_lite.hpp
