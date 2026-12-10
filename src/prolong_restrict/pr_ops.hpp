@@ -291,6 +291,91 @@ using ProlongateSharedMinMod = ProlongateSharedGeneral<true, false>;
 using ProlongateSharedLinear = ProlongateSharedGeneral<false, false>;
 using ProlongatePiecewiseConstant = ProlongateSharedGeneral<false, true>;
 
+// Implements a quadratic prolongation based on a generalization of
+// Tomida and Stone (2022), Section 2.3.1, to non-uniform grids.
+// Note they they refer to this prolongation as tri-cubic.
+struct ProlongateQuadratic {
+  static constexpr bool OperationRequired(TopologicalElement fel,
+                                          TopologicalElement cel) {
+    return fel == cel;
+  }
+
+  template <int DIM, TopologicalElement el>
+  KOKKOS_FORCEINLINE_FUNCTION static void
+  QuadraticWeights(const Coordinates_t &coords, const Coordinates_t &coarse_coords,
+                   const int ci, const int fi, Real *w) {
+    const Real xm = coarse_coords.X<DIM, el>(ci - 1);
+    const Real xc = coarse_coords.X<DIM, el>(ci);
+    const Real xp = coarse_coords.X<DIM, el>(ci + 1);
+    const Real xf = coords.X<DIM, el>(fi);
+
+    // Assuming a uniform grid recovers the weights given by
+    // Tomida and Stone (2022).
+    w[0] = (xf - xc) * (xf - xp) / ((xm - xc) * (xm - xp));
+    w[1] = (xf - xm) * (xf - xp) / ((xc - xm) * (xc - xp));
+    w[2] = (xf - xm) * (xf - xc) / ((xp - xm) * (xp - xc));
+  }
+
+  template <int DIM, TopologicalElement el = TopologicalElement::CC,
+            TopologicalElement /*cel*/ = TopologicalElement::CC>
+  KOKKOS_FORCEINLINE_FUNCTION static void
+  Do(const int l, const int m, const int n, const int k, const int j, const int i,
+     const IndexRange &ckb, const IndexRange &cjb, const IndexRange &cib,
+     const IndexRange &kb, const IndexRange &jb, const IndexRange &ib,
+     const Coordinates_t &coords, const Coordinates_t &coarse_coords,
+     const ParArrayND<Real, VariableState> *pcoarse,
+     const ParArrayND<Real, VariableState> *pfine) {
+    using TE = TopologicalElement;
+    auto &coarse = *pcoarse;
+    auto &fine = *pfine;
+
+    constexpr int element_idx = static_cast<int>(el) % 3;
+    constexpr bool INCLUDE_X1 =
+        (DIM > 0) && (el == TE::CC || el == TE::F2 || el == TE::F3 || el == TE::E1);
+    constexpr bool INCLUDE_X2 =
+        (DIM > 1) && (el == TE::CC || el == TE::F3 || el == TE::F1 || el == TE::E2);
+    constexpr bool INCLUDE_X3 =
+        (DIM > 2) && (el == TE::CC || el == TE::F1 || el == TE::F2 || el == TE::E3);
+
+    const int fi = (DIM > 0) ? (i - cib.s) * 2 + ib.s : ib.s;
+    const int fj = (DIM > 1) ? (j - cjb.s) * 2 + jb.s : jb.s;
+    const int fk = (DIM > 2) ? (k - ckb.s) * 2 + kb.s : kb.s;
+
+    for (int ok_child = 0; ok_child < 1 + INCLUDE_X3; ++ok_child) {
+      Real wk[3]{0.0, 1.0, 0.0};
+      if constexpr (INCLUDE_X3) {
+        QuadraticWeights<3, el>(coords, coarse_coords, k, fk + ok_child, wk);
+      }
+
+      for (int oj_child = 0; oj_child < 1 + INCLUDE_X2; ++oj_child) {
+        Real wj[3]{0.0, 1.0, 0.0};
+        if constexpr (INCLUDE_X2) {
+          QuadraticWeights<2, el>(coords, coarse_coords, j, fj + oj_child, wj);
+        }
+
+        for (int oi_child = 0; oi_child < 1 + INCLUDE_X1; ++oi_child) {
+          Real wi[3]{0.0, 1.0, 0.0};
+          if constexpr (INCLUDE_X1) {
+            QuadraticWeights<1, el>(coords, coarse_coords, i, fi + oi_child, wi);
+          }
+
+          Real value = 0.0;
+          for (int ok = -INCLUDE_X3; ok <= INCLUDE_X3; ++ok) {
+            for (int oj = -INCLUDE_X2; oj <= INCLUDE_X2; ++oj) {
+              for (int oi = -INCLUDE_X1; oi <= INCLUDE_X1; ++oi) {
+                value += wk[ok + 1] * wj[oj + 1] * wi[oi + 1] *
+                         coarse(element_idx, l, m, n, k + ok, j + oj, i + oi);
+              }
+            }
+          }
+
+          fine(element_idx, l, m, n, fk + ok_child, fj + oj_child, fi + oi_child) = value;
+        }
+      }
+    }
+  }
+};
+
 struct ProlongateInternalAverage {
   static constexpr bool OperationRequired(TopologicalElement fel,
                                           TopologicalElement cel) {
