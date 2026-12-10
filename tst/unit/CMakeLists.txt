@@ -18,14 +18,18 @@
 # This file was made in part with generative AI.
 
 list(APPEND unit_tests_SOURCES
+    test_reverse_neighbor.cpp
     test_ascii_table_parsing.cpp
     test_loop_abstraction.cpp
     test_concepts_lite.cpp
     test_coordinates.cpp
+    test_interpolation.cpp
+    test_update.cpp
     test_data_collection.cpp
     test_taskid.cpp
     test_tasklist.cpp
     test_tasklist_fail.cpp
+    test_callbacks.cpp
     test_unit_params.cpp
     test_unit_constants.cpp
     test_unit_domain.cpp
@@ -39,6 +43,7 @@ list(APPEND unit_tests_SOURCES
     test_mesh_data.cpp
     test_output_utils.cpp
     test_pararrays.cpp
+    test_prolongation.cpp
     test_sparse_pack.cpp
     test_parameter_input.cpp
     test_error_checking.cpp

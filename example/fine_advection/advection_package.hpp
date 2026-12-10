@@ -10,6 +10,7 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+// This file was made in part with generative AI
 #ifndef EXAMPLE_FINE_ADVECTION_ADVECTION_PACKAGE_HPP_
 #define EXAMPLE_FINE_ADVECTION_ADVECTION_PACKAGE_HPP_
 
@@ -78,7 +79,7 @@ TaskStatus CalculateFluxes(pack_desc_t &desc, parthenon::TopologicalElement FACE
 
   // Pull out velocity and piecewise constant reconstruction offsets
   // for the given direction
-  Real v;
+  Real v = 0.0;
   int ioff{0}, joff{0}, koff{0};
   if (FACE == TE::F1) {
     v = pkg->Param<Real>("vx");

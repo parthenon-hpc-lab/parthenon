@@ -1,5 +1,5 @@
 //========================================================================================
-// (C) (or copyright) 2023-2024. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2023-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -10,10 +10,12 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+// This file was made in part with generative AI
 #ifndef SOLVERS_MG_SOLVER_HPP_
 #define SOLVERS_MG_SOLVER_HPP_
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <limits>
 #include <memory>
@@ -113,9 +115,9 @@ class MGSolver : public SolverBase, MGSolverCounter {
            const std::string &container_rhs, MGParams params_in,
            equations_t eq_in = equations_t(), prolongator_t prol_in = prolongator_t(),
            restrictor_t rest_in = restrictor_t())
-      : SolverBase(container_base, container_u, container_rhs), params_(params_in),
-        iter_counter(0), eqs_(eq_in), prolongator_(prol_in), initial_guess_is_zero{false},
-        constant_prolongation{false}, restrictor_(rest_in) {
+      : SolverBase(container_base, container_u, container_rhs),
+        initial_guess_is_zero{false}, constant_prolongation{false}, params_(params_in),
+        iter_counter(0), eqs_(eq_in), prolongator_(prol_in), restrictor_(rest_in) {
     FieldTL::IterateTypes(
         [this](auto t) { this->sol_fields.push_back(decltype(t)::name()); });
     std::string solver_id = "mg" + std::to_string(id++);
@@ -160,7 +162,16 @@ class MGSolver : public SolverBase, MGSolverCounter {
                   Mesh *pmesh) {
     using namespace utils;
     TaskID none;
-    auto [itl, solve_id] = tl.AddSublist(dependence, {1, this->params_.max_iters});
+    auto partitions = pmesh->GetDefaultBlockPartitions();
+    if (default_partition_idx < 0 ||
+        static_cast<std::size_t>(default_partition_idx) >= partitions.size())
+      PARTHENON_FAIL("Does not work with non-default partitioning.");
+    auto partition = partitions[default_partition_idx];
+
+    auto &md = pmesh->mesh_data.Add(container_base, partition,
+                                    pmesh->mesh_data.GetCreationFields(container_base));
+    auto count = GlobalElementCount<FieldTL>(dependence, tl, &nelements, md);
+    auto [itl, solve_id] = tl.AddSublist(count, {1, this->params_.max_iters});
     iter_counter = -1;
     auto update_iter = itl.AddTask(
         TaskQualifier::local_sync | TaskQualifier::once_per_region, none, "print",
@@ -177,12 +188,6 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto timing_guard =
         TimingAccumulatorGuard(solver_timings.GetOrAddAndRegister("MG: Residual", tl));
 
-    auto partitions = pmesh->GetDefaultBlockPartitions();
-    if (default_partition_idx >= partitions.size())
-      PARTHENON_FAIL("Does not work with non-default partitioning.");
-    auto partition = partitions[default_partition_idx];
-
-    auto &md = pmesh->mesh_data.Add(container_base, partition);
     auto &md_u = pmesh->mesh_data.Add(container_u, partition, sol_fields);
     auto &md_res_err = pmesh->mesh_data.Add(container_res_err, partition, sol_fields);
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
@@ -199,7 +204,7 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto check = itl.AddTask(
         TaskQualifier::completion, get_res, "Check residual",
         [default_partition_idx](MGSolver *solver, Mesh *pmesh) {
-          Real rms_res = std::sqrt(solver->residual.val / pmesh->GetTotalCells());
+          Real rms_res = std::sqrt(solver->residual.val / solver->nelements.val);
           if (Globals::my_rank == 0 && default_partition_idx == 0)
             printf("%i %e\n", solver->iter_counter, rms_res);
           solver->final_residual = rms_res;
@@ -226,6 +231,27 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
     const auto [min_level, max_level] = GetMinMaxLevel(pmesh);
 
+    // Shared faces, edges and nodes of the rhs that a block does not own are not part of
+    // the solver vectors (e.g. a coarse face covered by a finer neighbor), but the
+    // smoother reads them. Fill them from their owners so that the V-cycle is a linear
+    // function of the owned rhs values. Cell-centered fields have no shared elements.
+    // TODO(LFR): only the shared elements need to be communicated, as in flux correction,
+    // rather than a full boundary exchange.
+    auto partitions = pmesh->GetDefaultBlockPartitions();
+    if (default_partition_idx < partitions.size()) {
+      auto &md_rhs = pmesh->mesh_data.Add(container_rhs,
+                                          partitions[default_partition_idx], sol_fields);
+      static auto desc = parthenon::MakePackDescriptorFromTypeList<FieldTL>(md_rhs.get());
+      static const auto tt = FieldsTopologicalType(md_rhs.get(), desc);
+      if (tt != TopologicalType::Cell) {
+        dependence = AddBoundaryExchangeTasks<BoundaryType::any>(
+            dependence, tl, md_rhs, pmesh->multilevel,
+            [](TaskID id, TaskList *, std::shared_ptr<MeshData<Real>>, bool) {
+              return id;
+            });
+      }
+    }
+
     // We require a local pre- and post-MG sync since multigrid iterations require
     // communication across blocks and partitions on the multigrid levels do not
     // necessarily contain the same blocks as partitions on the leaf grid. This
@@ -236,7 +262,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto mg = pre_sync;
     for (int level = max_level; level >= min_level; --level) {
       auto partitions = pmesh->GetMultigridBlockPartitions(level);
-      if (default_partition_idx < partitions.size()) {
+      if (default_partition_idx >= 0 &&
+          static_cast<std::size_t>(default_partition_idx) < partitions.size()) {
         mg = mg | AddMultiGridTasksPartitionLevel(
                       tl, dependence, partitions[default_partition_idx], pmesh);
       }
@@ -255,7 +282,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto mg_setup = dependence;
     for (int level = max_level; level >= min_level; --level) {
       auto partitions = pmesh->GetMultigridBlockPartitions(level);
-      if (default_partition_idx < partitions.size()) {
+      if (default_partition_idx >= 0 &&
+          static_cast<std::size_t>(default_partition_idx) < partitions.size()) {
         mg_setup =
             mg_setup | AddMultiGridSetupPartitionLevel(
                            tl, dependence, partitions[default_partition_idx], pmesh);
@@ -271,6 +299,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
   MGParams params_;
   int iter_counter;
   AllReduce<Real> residual;
+  // Number of elements on which the solution lives, which normalizes the rms residual
+  AllReduce<Real> nelements;
   equations_t eqs_;
   prolongator_t prolongator_;
   restrictor_t restrictor_;
@@ -284,20 +314,29 @@ class MGSolver : public SolverBase, MGSolverCounter {
                     std::shared_ptr<MeshData<Real>> &md_diag,
                     std::shared_ptr<MeshData<Real>> &md_xold,
                     std::shared_ptr<MeshData<Real>> &md_xnew, double weight) {
-    using namespace parthenon;
-    const int ndim = md_rhs->GetMeshPointer()->ndim;
-    using TE = parthenon::TopologicalElement;
-    TE te = TE::CC;
-    IndexRange ib = md_rhs->GetBoundsI(IndexDomain::interior, te);
-    IndexRange jb = md_rhs->GetBoundsJ(IndexDomain::interior, te);
-    IndexRange kb = md_rhs->GetBoundsK(IndexDomain::interior, te);
-
     static auto desc = parthenon::MakePackDescriptorFromTypeList<FieldTL>(md_rhs.get());
+    static const auto tt = utils::FieldsTopologicalType(md_rhs.get(), desc);
     auto pack_rhs = desc.GetPack(md_rhs.get());
     auto pack_Ax = desc.GetPack(md_Ax.get());
     auto pack_diag = desc.GetPack(md_diag.get());
     auto pack_xold = desc.GetPack(md_xold.get());
     auto pack_xnew = desc.GetPack(md_xnew.get());
+    utils::ForEachElement(tt, [&](auto el) {
+      JacobiElement<decltype(el)::value>(md_rhs, pack_rhs, pack_Ax, pack_diag, pack_xold,
+                                         pack_xnew, weight);
+    });
+    return TaskStatus::complete;
+  }
+
+  template <TopologicalElement te, class pack_t>
+  void JacobiElement(std::shared_ptr<MeshData<Real>> &md_rhs, const pack_t &pack_rhs,
+                     const pack_t &pack_Ax, const pack_t &pack_diag,
+                     const pack_t &pack_xold, const pack_t &pack_xnew, double weight) {
+    using namespace parthenon;
+    IndexRange ib = md_rhs->GetBoundsI(IndexDomain::interior, te);
+    IndexRange jb = md_rhs->GetBoundsJ(IndexDomain::interior, te);
+    IndexRange kb = md_rhs->GetBoundsK(IndexDomain::interior, te);
+
     const int scratch_size = 0;
     const int scratch_level = 0;
     parthenon::par_for_outer(
@@ -323,7 +362,6 @@ class MGSolver : public SolverBase, MGSolverCounter {
                 });
           }
         });
-    return TaskStatus::complete;
   }
 
   std::string GetTimeLabel(const std::string &name, int level) {
@@ -340,7 +378,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
                             bool input_is_zero) {
     using namespace utils;
 
-    auto &md_base = pmesh->mesh_data.Add(container_base, partition);
+    auto &md_base = pmesh->mesh_data.Add(
+        container_base, partition, pmesh->mesh_data.GetCreationFields(container_base));
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
     auto &md_diag = pmesh->mesh_data.Add(container_diag, partition, sol_fields);
     auto &md_ax = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
@@ -418,7 +457,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
     const int level = partition->grid.multigrid_level();
     const auto [min_level, max_level] = GetMinMaxLevel(pmesh);
 
-    auto &md = pmesh->mesh_data.Add(container_base, partition);
+    auto &md = pmesh->mesh_data.Add(container_base, partition,
+                                    pmesh->mesh_data.GetCreationFields(container_base));
     auto &md_diag = pmesh->mesh_data.Add(container_diag, partition, sol_fields);
 
     auto task_out = dependence;
@@ -457,17 +497,19 @@ class MGSolver : public SolverBase, MGSolverCounter {
 
     bool do_FAS = params_.do_FAS;
 
-    auto &md = pmesh->mesh_data.Add(container_base, partition);
+    auto &md = pmesh->mesh_data.Add(container_base, partition,
+                                    pmesh->mesh_data.GetCreationFields(container_base));
     auto &md_u = pmesh->mesh_data.Add(container_u, partition, sol_fields);
     auto &md_rhs = pmesh->mesh_data.Add(container_rhs, partition, sol_fields);
     auto &md_res_err = pmesh->mesh_data.Add(container_res_err, partition, sol_fields);
     auto &md_temp = pmesh->mesh_data.Add(container_temp, partition, sol_fields);
     auto &md_u0 = pmesh->mesh_data.Add(container_u0, partition, sol_fields);
-    auto &md_diag = pmesh->mesh_data.Add(container_diag, partition, sol_fields);
-    md_res_err->SetBoundBufferId(BoundaryType::gmg_restrict_send,
-                                 1); // Use a separate set of communication buffers
-    md_res_err->SetBoundBufferId(BoundaryType::gmg_restrict_recv,
-                                 1); // Use a separate set of communication buffers
+    pmesh->mesh_data.Add(container_diag, partition, sol_fields);
+    // Use a separate comm lane (i.e. set of communication buffers). This requires
+    // gmg_restrict_* to have at least two lanes, which the Mesh constructor sets up
+    // when multigrid is enabled (see SetNumberOfCommLanes in mesh.cpp)
+    md_res_err->SetCommLane(BoundaryType::gmg_restrict_send, 1);
+    md_res_err->SetCommLane(BoundaryType::gmg_restrict_recv, 1);
     auto timer_guard_total = TimingAccumulatorGuard(
         solver_timings.GetOrAddAndRegister(GetTimeLabel("Total", partition), tl));
 
@@ -554,7 +596,8 @@ class MGSolver : public SolverBase, MGSolverCounter {
         communicate_to_coarse =
             restrictor_.template Restrict<FieldTL>(tl, communicate_to_coarse, md_u);
         communicate_to_coarse = tl.AddTask(
-            residual, TF(SendBoundBufsNoRestrict<BoundaryType::gmg_restrict_send>), md_u);
+            communicate_to_coarse,
+            TF(SendBoundBufsNoRestrict<BoundaryType::gmg_restrict_send>), md_u);
         communicate_to_coarse =
             restrictor_.template Restrict<FieldTL>(tl, communicate_to_coarse, md_res_err);
         communicate_to_coarse = tl.AddTask(

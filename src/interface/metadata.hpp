@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <cstddef>
 #include <exception>
 #include <initializer_list>
 #include <iostream>
@@ -500,6 +501,7 @@ class Metadata {
   // get the dims of the 6D array
   std::array<int, MAX_VARIABLE_DIMENSION> GetArrayDims(std::weak_ptr<MeshBlock> wpmb,
                                                        bool coarse) const;
+  std::array<int, MAX_VARIABLE_DIMENSION> GetArrayDims(MeshBlock *pmb, bool coarse) const;
 
   /// Returns the attribute flags as a string of 1/0
   std::string MaskAsString() const {
@@ -554,7 +556,8 @@ class Metadata {
 
   /// returns true if bit is set, false otherwise
   bool IsSet(MetadataFlag bit) const {
-    return bit.flag_ < bits_.size() && bits_[bit.flag_];
+    const auto index = static_cast<std::size_t>(bit.flag_);
+    return index < bits_.size() && bits_[index];
   }
 
   // Refinement stuff
@@ -633,10 +636,11 @@ class Metadata {
 
   /// if flag is true set bit, clears otherwise
   void DoBit(MetadataFlag bit, bool flag) {
-    if (bit.flag_ >= bits_.size()) {
-      bits_.resize(bit.flag_ + 1);
+    const auto index = static_cast<std::size_t>(bit.flag_);
+    if (index >= bits_.size()) {
+      bits_.resize(index + 1);
     }
-    bits_[bit.flag_] = flag;
+    bits_[index] = flag;
   }
 
   /// count the number of set flags from the given list

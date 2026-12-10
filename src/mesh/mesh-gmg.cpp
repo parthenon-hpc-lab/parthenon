@@ -1,9 +1,9 @@
 //========================================================================================
 // Parthenon performance portable AMR framework
-// Copyright(C) 2020-2024 The Parthenon collaboration
+// Copyright(C) 2020-2026 The Parthenon collaboration
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
-// (C) (or copyright) 2020-2024. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2020-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -14,12 +14,16 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
+
 //! \file mesh_amr.cpp
 //  \brief implementation of Mesh::AdaptiveMeshRefinement() and related utilities
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -91,7 +95,7 @@ void SetMeshBlockNeighbors(Mesh *pmesh, GridIdentifier grid_id, BlockList_t &blo
       auto neighbor_neighbors = forest.FindNeighbors(nloc.global_loc, grid_id);
 
       nb.ownership =
-          DetermineOwnership(nloc.global_loc, neighbor_neighbors, newly_refined);
+          DetermineOwnership(nloc.global_loc, neighbor_neighbors, true, newly_refined);
       nb.ownership.initialized = true;
 
       // Set logical coordinate transformation from this block to the neighbor
@@ -104,6 +108,10 @@ void SetMeshBlockNeighbors(Mesh *pmesh, GridIdentifier grid_id, BlockList_t &blo
       for (const auto &n : all_neighbors) {
         if (n.loc.level() < pmb->loc.level()) pmb->has_coarser_neighbors_ = true;
       }
+      // Store this block's own ownership of shared topological elements (in its own
+      // logical frame), computed exactly as for a neighbor but for the block itself.
+      pmb->ownership = DetermineOwnership(loc, neighbors, false, newly_refined);
+      pmb->ownership.initialized = true;
     } else if (grid_id.type() == GridType::two_level_composite &&
                pmb->loc.level() == grid_id.logical_level()) {
       pmb->gmg_same_neighbors = all_neighbors;
@@ -266,8 +274,6 @@ void Mesh::BuildGMGBlockLists(ParameterInput *pin, ApplicationInput *app_in) {
   for (auto &b : block_list)
     all_blocks[{b->loc, b->block_coarsenings}] = b;
 
-  const std::size_t nnodes =
-      forest.CountLeafMeshBlock() + forest.CountInternalMeshBlock();
   for (int gmg_level = GetGMGMaxLevel(); gmg_level >= GetGMGMinLevel(); --gmg_level) {
     auto grid = gmg_grids_[gmg_level];
     auto &cur_block_list = gmg_block_lists_[gmg_level];
@@ -345,7 +351,6 @@ void Mesh::SetGMGNeighbors() {
            std::to_string(in.block_coarsenings) + "}";
   };
   if (!multigrid) return;
-  const int gmg_min_level = GetGMGMinLevel();
   // Sort the gmg block lists by gid and find neighbors
   for (auto &[gmg_level, bl] : gmg_block_lists_) {
     auto cur_grid = gmg_grids_[gmg_level];
@@ -453,7 +458,7 @@ void Mesh::SetGMGNeighbors() {
           neighbor_locs.emplace_back(n.loc, n.loc,
                                      forest::LogicalCoordinateTransformation());
         for (auto &n : pmb->gmg_finer_neighbors)
-          n.ownership = DetermineOwnership(n.loc, neighbor_locs);
+          n.ownership = DetermineOwnership(n.loc, neighbor_locs, false);
       }
     }
   }

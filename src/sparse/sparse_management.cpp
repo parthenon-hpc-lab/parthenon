@@ -10,9 +10,12 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+// This file was made in part with generative AI
 
+#include <cstddef>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "sparse/sparse_management.hpp"
 
@@ -79,9 +82,12 @@ TaskStatus InitNewlyAllocatedVars(T *rc) {
   // This has to be done even in the case where no blocks have been allocated
   // since the boundaries of allocated blocks could have received default data
   // In any case
-  auto pm = rc->GetParentPointer();
-  for (const auto &pkg : pm->packages.AllPackages()) {
-    pkg.second->InitNewlyAllocatedVars(rc);
+  const Packages_t &packages = rc->GetParentPointer()->packages;
+  for (const auto &init_newly_allocated_vars :
+       packages
+           .Callbacks<MeshOrBlock<T>(&StateDescriptor::InitNewlyAllocatedVarsMesh,
+                                     &StateDescriptor::InitNewlyAllocatedVarsBlock)>()) {
+    init_newly_allocated_vars(rc);
   }
 
   // Don't worry about flagging variables as initialized
@@ -100,10 +106,6 @@ void SparseDeallocOnCount(T *rc, std::size_t count,
   auto pack = desc.GetPack(rc);
   auto packIdx = desc.GetMap();
   if (pack.GetNBlocks() < 1) return;
-
-  const IndexRange ib = rc->GetBoundsI(IndexDomain::entire);
-  const IndexRange jb = rc->GetBoundsJ(IndexDomain::entire);
-  const IndexRange kb = rc->GetBoundsK(IndexDomain::entire);
 
   ParArray2D<bool> is_zero("IsZero", pack.GetNBlocks(), pack.GetMaxNumberOfVars());
   Kokkos::parallel_for(
@@ -154,7 +156,7 @@ void SparseDeallocOnCount(T *rc, std::size_t count,
         } else {
           counter = 0;
         }
-        if (counter > count) {
+        if (std::cmp_greater(counter, count)) {
           // this variable has been flagged for deallocation deallocation_count times in
           // a row, now deallocate it
           counter = 0;

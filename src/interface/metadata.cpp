@@ -1,5 +1,5 @@
 //========================================================================================
-// (C) (or copyright) 2020-2024. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2020-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -11,9 +11,12 @@
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
 
+// This file was made in part with generative AI.
+
 #include "interface/metadata.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -153,7 +156,8 @@ Metadata::Metadata(const std::vector<MetadataFlag> &bits,
     }
 
     PARTHENON_REQUIRE_THROWS(component_labels.size() == 0 ||
-                                 (component_labels.size() == num_comp),
+                                 component_labels.size() ==
+                                     static_cast<std::size_t>(num_comp),
                              "Must provide either 0 component labels or the same "
                              "number as the number of components");
   }
@@ -347,9 +351,19 @@ bool Metadata::HasSameFlags(const Metadata &b) const {
   }
   return true;
 }
-
 std::array<int, MAX_VARIABLE_DIMENSION>
 Metadata::GetArrayDims(std::weak_ptr<MeshBlock> wpmb, bool coarse) const {
+  if (IsMeshTied()) {
+    PARTHENON_REQUIRE_THROWS(!wpmb.expired(),
+                             "Cannot determine array dimensions for mesh-tied entity "
+                             "without a valid meshblock");
+    return GetArrayDims(wpmb.lock().get(), coarse);
+  } else {
+    return GetArrayDims(nullptr, coarse);
+  }
+}
+std::array<int, MAX_VARIABLE_DIMENSION> Metadata::GetArrayDims(MeshBlock *pmb,
+                                                               bool coarse) const {
   std::array<int, MAX_VARIABLE_DIMENSION> arrDims;
   const auto &shape = shape_;
   const std::size_t N = shape.size();
@@ -360,10 +374,7 @@ Metadata::GetArrayDims(std::weak_ptr<MeshBlock> wpmb, bool coarse) const {
     // these dimensions to be the number of cells in each
     // direction, NOT the size of the arrays
     assert(N <= 3);
-    PARTHENON_REQUIRE_THROWS(!wpmb.expired(),
-                             "Cannot determine array dimensions for mesh-tied entity "
-                             "without a valid meshblock");
-    auto pmb = wpmb.lock();
+
     auto bnds = coarse ? pmb->c_cellbounds : pmb->cellbounds;
     if (IsSet(Fine)) bnds = coarse ? pmb->cellbounds : pmb->f_cellbounds;
     arrDims[0] = bnds.ncellsi(IndexDomain::entire);
@@ -388,9 +399,9 @@ Metadata::GetArrayDims(std::weak_ptr<MeshBlock> wpmb, bool coarse) const {
   } else if (IsSet(Particle)) {
     assert(N <= MAX_VARIABLE_DIMENSION - 1);
     arrDims[0] = 1; // To be updated by swarm based on pool size before allocation
-    for (int i = 0; i < N; i++)
+    for (std::size_t i = 0; i < N; i++)
       arrDims[i + 1] = shape[i];
-    for (int i = N; i < MAX_VARIABLE_DIMENSION - 1; i++)
+    for (std::size_t i = N; i < MAX_VARIABLE_DIMENSION - 1; i++)
       arrDims[i + 1] = 1;
   } else if (IsSet(Swarm)) {
     // No dimensions

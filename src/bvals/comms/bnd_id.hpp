@@ -3,7 +3,7 @@
 // Copyright(C) 2024-2025 The Parthenon collaboration
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
-// (C) (or copyright) 2020-2025. Triad National Security, LLC. All rights reserved.
+// (C) (or copyright) 2020-2026. Triad National Security, LLC. All rights reserved.
 //
 // This program was produced under U.S. Government contract 89233218CNA000001 for Los
 // Alamos National Laboratory (LANL), which is operated by Triad National Security, LLC
@@ -15,9 +15,12 @@
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
 
+// This file was made in part with generative AI.
+
 #ifndef BVALS_COMMS_BND_ID_HPP_
 #define BVALS_COMMS_BND_ID_HPP_
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -62,10 +65,10 @@ struct BndId {
   int &rank_recv() { return data[6]; }
   BoundaryType bound_type;
 
-  // MeshData partition id of the *sender*
+  // Coalesced comms tag of the *sender's* partition (unique per sending rank)
   // not set by constructors and only necessary for coalesced comms
   KOKKOS_FORCEINLINE_FUNCTION
-  int &partition() { return data[7]; }
+  int &partition_tag() { return data[7]; }
   KOKKOS_FORCEINLINE_FUNCTION
   int &size() { return data[8]; }
   KOKKOS_FORCEINLINE_FUNCTION
@@ -85,20 +88,20 @@ struct BndId {
   ~BndId() = default;
 
   explicit BndId(const int *const data_in) {
-    for (int i = 0; i < NDAT; ++i) {
+    for (std::size_t i = 0; i < NDAT; ++i) {
       data[i] = data_in[i];
     }
   }
 
   void Serialize(int *data_out) {
-    for (int i = 0; i < NDAT; ++i) {
+    for (std::size_t i = 0; i < NDAT; ++i) {
       data_out[i] = data[i];
     }
   }
 
   bool SameBVChannel(const BndId &other) {
     // Don't want to compare start_idx, so -1
-    for (int i = 0; i < NDAT - 1; ++i) {
+    for (std::size_t i = 0; i < NDAT - 1; ++i) {
       if (data[i] != other.data[i]) return false;
     }
     return true;
@@ -106,7 +109,7 @@ struct BndId {
 
   static BndId GetSend(MeshBlock *pmb, const NeighborBlock &nb,
                        std::shared_ptr<Variable<Real>> v, BoundaryType b_type,
-                       int partition, int start_idx);
+                       int partition_tag, int start_idx, int lane);
 };
 } // namespace parthenon
 

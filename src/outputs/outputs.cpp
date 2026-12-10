@@ -93,7 +93,7 @@ OutputType::OutputType(OutputParameters oparams) : output_params(oparams), num_v
 //----------------------------------------------------------------------------------------
 // Outputs constructor
 
-Outputs::Outputs(Mesh *pm, ParameterInput *pin, SimTime *tm) {
+Outputs::Outputs(Mesh *pm, ParameterInput *pin, ApplicationInput *papp_in, SimTime *tm) {
   std::stringstream msg;
   // We should only have at most one each of these output types. Count
   // them so we can raise an error.
@@ -500,10 +500,20 @@ Outputs::Outputs(Mesh *pm, ParameterInput *pin, SimTime *tm) {
       PARTHENON_FAIL(msg);
 #endif // ifdef ENABLE_HDF5
     } else {
-      msg << "### FATAL ERROR in Outputs constructor" << std::endl
-          << "Unrecognized file format = '" << op.file_type << "' in output block '"
-          << op.block_name << "'" << std::endl;
-      PARTHENON_FAIL(msg);
+      // Finally, check if block is an enrolled user output.
+      const auto user_output_factory = papp_in->GetUserOutputFactory(op.file_type);
+      if (user_output_factory) {
+        // Create a new user output object for this block
+        pnew_type = user_output_factory(op, pin);
+        PARTHENON_REQUIRE_THROWS(pnew_type != nullptr,
+                                 "Factory for user output '" + op.file_type +
+                                     "' returned nullptr in block " + op.block_name);
+      } else {
+        msg << "### FATAL ERROR in Outputs constructor" << std::endl
+            << "Unrecognized file format = '" << op.file_type << "' in output block '"
+            << op.block_name << "'" << std::endl;
+        PARTHENON_FAIL(msg);
+      }
     }
 
     // Append type
@@ -568,15 +578,18 @@ void Outputs::MakeOutputs(Mesh *pm, ParameterInput *pin, SimTime *tm,
            ptype->output_params.analysis_flag)))) {
       if (first && ptype->output_params.file_type != "hst") {
         pm->ApplyUserWorkBeforeOutput(pm, pin, *tm);
-        for (const auto &pkg : pm->packages.AllPackages()) {
-          pkg.second->UserWorkBeforeOutput(pm, pin, *tm);
+        for (const auto &user_work_before_output_mesh :
+             pm->packages.Callbacks<&StateDescriptor::UserWorkBeforeOutputMesh>()) {
+          user_work_before_output_mesh(pm, pin, *tm);
         }
         first = false;
       }
       if (ptype->output_params.mode == DumpOutputMode::Restart) {
         pm->ApplyUserWorkBeforeRestartOutput(pm, pin, *tm, &(ptype->output_params));
-        for (const auto &pkg : pm->packages.AllPackages()) {
-          pkg.second->UserWorkBeforeRestartOutput(pm, pin, *tm, &(ptype->output_params));
+        for (const auto &user_work_before_restart_output_mesh :
+             pm->packages
+                 .Callbacks<&StateDescriptor::UserWorkBeforeRestartOutputMesh>()) {
+          user_work_before_restart_output_mesh(pm, pin, *tm, &(ptype->output_params));
         }
       }
       // Poke the dog before each output to not trigger an accidental kill for many
