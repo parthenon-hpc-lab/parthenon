@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -54,9 +55,12 @@ struct SparseMatrixAccessor {
         nstencil(n) {
     PARTHENON_REQUIRE_THROWS(off.size() == 3,
                              "Offset array must have dimensions off[3][*]");
-    PARTHENON_REQUIRE_THROWS(off[0].size() >= n, "Offset array off[0][*] too small");
-    PARTHENON_REQUIRE_THROWS(off[1].size() >= n, "Offset array off[1][*] too small");
-    PARTHENON_REQUIRE_THROWS(off[2].size() >= n, "Offset array off[2][*] too small");
+    PARTHENON_REQUIRE_THROWS(n >= 0 && off[0].size() >= static_cast<std::size_t>(n),
+                             "Offset array off[0][*] too small");
+    PARTHENON_REQUIRE_THROWS(n >= 0 && off[1].size() >= static_cast<std::size_t>(n),
+                             "Offset array off[1][*] too small");
+    PARTHENON_REQUIRE_THROWS(n >= 0 && off[2].size() >= static_cast<std::size_t>(n),
+                             "Offset array off[2][*] too small");
     auto ioff_h = Kokkos::create_mirror_view(Kokkos::HostSpace(), ioff);
     auto joff_h = Kokkos::create_mirror_view(Kokkos::HostSpace(), joff);
     auto koff_h = Kokkos::create_mirror_view(Kokkos::HostSpace(), koff);
@@ -112,10 +116,14 @@ struct Stencil {
         koff(label + "_koff", n), nstencil(n) {
     PARTHENON_REQUIRE_THROWS(off.size() == 3,
                              "Offset array must have dimensions off[3][*]");
-    PARTHENON_REQUIRE_THROWS(wgt.size() >= n, "Weight array too small");
-    PARTHENON_REQUIRE_THROWS(off[0].size() >= n, "Offset array off[0][*] too small");
-    PARTHENON_REQUIRE_THROWS(off[1].size() >= n, "Offset array off[1][*] too small");
-    PARTHENON_REQUIRE_THROWS(off[2].size() >= n, "Offset array off[2][*] too small");
+    PARTHENON_REQUIRE_THROWS(n >= 0 && wgt.size() >= static_cast<std::size_t>(n),
+                             "Weight array too small");
+    PARTHENON_REQUIRE_THROWS(n >= 0 && off[0].size() >= static_cast<std::size_t>(n),
+                             "Offset array off[0][*] too small");
+    PARTHENON_REQUIRE_THROWS(n >= 0 && off[1].size() >= static_cast<std::size_t>(n),
+                             "Offset array off[1][*] too small");
+    PARTHENON_REQUIRE_THROWS(n >= 0 && off[2].size() >= static_cast<std::size_t>(n),
+                             "Offset array off[2][*] too small");
     auto w_h = Kokkos::create_mirror_view(Kokkos::HostSpace(), w);
     auto ioff_h = Kokkos::create_mirror_view(Kokkos::HostSpace(), ioff);
     auto joff_h = Kokkos::create_mirror_view(Kokkos::HostSpace(), joff);

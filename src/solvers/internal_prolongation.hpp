@@ -127,8 +127,6 @@ class ProlongationBlockInteriorZeroDirichlet {
     IndexRange cjb = md->GetBoundsJ(CellLevel::coarse, IndexDomain::interior);
     IndexRange ckb = md->GetBoundsK(CellLevel::coarse, IndexDomain::interior);
 
-    using TE = parthenon::TopologicalElement;
-
     const auto desc = parthenon::MakePackDescriptorFromTypeList<VarTL>(md.get());
     const auto desc_coarse = parthenon::MakePackDescriptorFromTypeList<VarTL>(
         md.get(), std::vector<MetadataFlag>{}, std::set<PDOpt>{PDOpt::Coarse});
