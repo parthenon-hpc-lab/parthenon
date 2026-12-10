@@ -5,6 +5,7 @@
 ## Current develop
 
 ### Added (new features/APIs/variables/...)
+- [[PR 1459]](https://github.com/parthenon-hpc-lab/parthenon/pull/1459) Add core tensor-train types and operations
 - [[PR 1508]](https://github.com/parthenon-hpc-lab/parthenon/pull/1508) Add quadratic prolongation
 - [[PR 1507]](https://github.com/parthenon-hpc-lab/parthenon/pull/1507) Support face and edge fields in the linear solvers, add `RestrictionFullWeighting` and face, edge and node solves to the `poisson_gmg` example, and an all-direction `make_flux_pack_view(idx_range, pack)` indexed by topological element
 
