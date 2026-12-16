@@ -222,13 +222,22 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
     initialize = tl.AddTask(
         TaskQualifier::once_per_region | TaskQualifier::local_sync,
         initialize | copy_p | copy_rhat0 | get_rhs2_rhat0r_init | get_n, "zero factors",
-        [](BiCGSTABSolver *solver, Mesh *pm) {
+        [](BiCGSTABSolver *solver, Mesh *pm, std::shared_ptr<Real> abs_res_tol,
+           bool use_stop_norm) {
           solver->iter_counter = -1;
           solver->rhs2 = solver->res_rhat0r.val[0];
           solver->initial_residual = std::sqrt(solver->rhs2 / solver->nelements.val);
+          // A zero initial residual (e.g. a zero rhs with a zero initial guess) would
+          // make the first alpha 0 / 0, so the iteration then makes no update and
+          // completes. So does an initial residual already below the absolute tolerance,
+          // unless a separate stopping norm replaces the residual in that test.
+          solver->converged_at_start =
+              (solver->rhs2 <= 0.0) ||
+              (!use_stop_norm && solver->initial_residual < *abs_res_tol);
           return TaskStatus::complete;
         },
-        this, pmesh);
+        this, pmesh, params_.absolute_residual_tolerance,
+        static_cast<bool>(params_.stop_norm_tasks));
     tl.AddTask(
         TaskQualifier::once_per_region, initialize, "print to screen",
         [&](BiCGSTABSolver *solver, std::shared_ptr<Real> abs_res_tol,
@@ -296,7 +305,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_rhat0v, "h <- x + alpha u",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_x,
            std::shared_ptr<MeshData<Real>> &md_u, std::shared_ptr<MeshData<Real>> &md_h) {
-          Real alpha = solver->rhat0r_old / solver->rhat0v.val;
+          Real alpha = solver->Alpha();
           return AddFieldsAndStore<FieldTL>(md_x, md_u, md_h, 1.0, alpha);
         },
         this, md_x, md_u, md_h);
@@ -306,7 +315,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_rhat0v, "s <- r - alpha v",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_r,
            std::shared_ptr<MeshData<Real>> &md_v, std::shared_ptr<MeshData<Real>> &md_s) {
-          Real alpha = solver->rhat0r_old / solver->rhat0v.val;
+          Real alpha = solver->Alpha();
           return AddFieldsAndStore<FieldTL>(md_r, md_v, md_s, 1.0, -alpha);
         },
         this, md_r, md_v, md_s);
@@ -364,7 +373,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_tt_ts, "x <- h + omega u",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_h,
            std::shared_ptr<MeshData<Real>> &md_u, std::shared_ptr<MeshData<Real>> &md_x) {
-          Real omega = robust::ratio(solver->tt_ts.val[1], solver->tt_ts.val[0]);
+          Real omega = solver->Omega();
           return AddFieldsAndStore<FieldTL>(md_h, md_u, md_x, 1.0, omega);
         },
         this, md_h, md_u, md_x);
@@ -374,7 +383,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_tt_ts, "r <- s - omega t",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_s,
            std::shared_ptr<MeshData<Real>> &md_t, std::shared_ptr<MeshData<Real>> &md_r) {
-          Real omega = robust::ratio(solver->tt_ts.val[1], solver->tt_ts.val[0]);
+          Real omega = solver->Omega();
           return AddFieldsAndStore<FieldTL>(md_s, md_t, md_r, 1.0, -omega);
         },
         this, md_s, md_t, md_r);
@@ -404,9 +413,12 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_res2_rhat0r, "p <- r + beta * (p - omega * v)",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_p,
            std::shared_ptr<MeshData<Real>> &md_v, std::shared_ptr<MeshData<Real>> &md_r) {
-          Real alpha = solver->rhat0r_old / solver->rhat0v.val;
-          Real omega = robust::ratio(solver->tt_ts.val[1], solver->tt_ts.val[0]);
-          Real beta = solver->res_rhat0r.val[1] / solver->rhat0r_old * alpha / omega;
+          Real alpha = solver->Alpha();
+          Real omega = solver->Omega();
+          Real beta = solver->converged_at_start
+                          ? 0.0
+                          : robust::ratio(solver->res_rhat0r.val[1], solver->rhat0r_old) *
+                                robust::ratio(alpha, omega);
           AddFieldsAndStore<FieldTL>(md_p, md_v, md_p, 1.0, -omega);
           return AddFieldsAndStore<FieldTL>(md_r, md_p, md_p, 1.0, beta);
         },
@@ -423,8 +435,8 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
           solver->final_iteration = solver->iter_counter;
           Real rel_tol = *rel_res_tol * std::sqrt(solver->rhs2 / solver->nelements.val);
           const Real abs_test = use_stop_norm ? *stop_norm : rms_res;
-          if ((rms_res < rel_tol) || (abs_test < *abs_res_tol) ||
-              (solver->iter_counter >= max_iter)) {
+          if (solver->converged_at_start || (rms_res < rel_tol) ||
+              (abs_test < *abs_res_tol) || (solver->iter_counter >= max_iter)) {
             solver->final_residual = rms_res;
             solver->final_iteration = solver->iter_counter;
             return TaskStatus::complete;
@@ -439,6 +451,15 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
   }
 
   Real GetSquaredResidualSum() const { return res_rhat0r.val[0]; }
+
+  // The step factors, zero (no update) if the initial residual already converged, with
+  // the denominators guarded against a vanishing (rhat0, v) or (t, t)
+  Real Alpha() const {
+    return converged_at_start ? 0.0 : robust::ratio(rhat0r_old, rhat0v.val);
+  }
+  Real Omega() const {
+    return converged_at_start ? 0.0 : robust::ratio(tt_ts.val[1], tt_ts.val[0]);
+  }
   int GetCurrentIterations() const { return iter_counter; }
 
   BiCGSTABParams &GetParams() { return params_; }
@@ -452,6 +473,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
   AllReduce<Real> nelements;
   AllReduce<summable_array_t<Real, 2>> tt_ts, res_rhat0r;
   Real rhat0r_old, rhs2;
+  bool converged_at_start = false;
   equations_t eqs_;
   std::string container_;
 };
