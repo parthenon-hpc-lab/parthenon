@@ -504,7 +504,9 @@ with the following parameters
 
 Note, weighting by volume and variable simultaneously might seem counterintuitive, but
 easily allows for, e.g., mass-weighted profiles, by enabling weighting by volume and
-using a mass density field as additional weight variable.
+using a mass density field as additional weight variable. Note that this requires each
+variable to exist on the same block, e.g., a sparse variable can only be weighted by a
+sparse variable that exists on every block it does.
 
 In practice, a 1D histogram in the astrophysical context may look like (top panel from
 Fig 4 in `Curtis et al 2023 ApJL 945 L13 <https://dx.doi.org/10.3847/2041-8213/acba16>`_):
