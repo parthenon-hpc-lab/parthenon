@@ -149,48 +149,22 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
 
   auto &real_container = meshblock_data.Add("base", shared_from_this());
 
-  // TODO(jdolence): Should these loops be moved to Variable creation
-  // TODO(JMM): What variables should be in vars_cc_? They are used
-  // for counting load-balance cost. Should it be different than the
-  // variables used for refinement?
-  // Should we even have both of these arrays? Are they both necessary?
-
-  // TODO(JMM): In principal this should be `Metadata::Independent`
-  // only. However, I am making it `Metadata::Independent` OR
-  // `Metadata::FillGhost` to work around the old Athena++
-  // `bvals_refine` machinery. When this machinery is completely
-  // removed, which can happen after dense-on-block for sparse
-  // variables is in place and after we write "prolongate-in-one,"
-  // this should be only for `Metadata::Independent`.
-
-  // TODO(LFR): vars_cc_ sets what variables are communicated across
-  // ranks during remeshing, so we want to be able to explicitly flag
-  // variables that need to be communicated using `Metadata::ForceRemeshComm`.
-  // In the future, this needs to be cleaned up since `vars_cc_` is
-  // potentially used in the load balancing calculation, but not all
-  // variables that we may want to communicate are necessarily relevant
-  // to the cost per meshblock.
+  // vars_cc_ holds the variables carried through a remesh (restricted, prolongated,
+  // and communicated across ranks). Independent variables are state and are always
+  // carried. Derived variables are rebuilt by FillDerived after the remesh, unless
+  // they set Metadata::ForceRemeshComm.
   using FC_t = Metadata::FlagCollection;
-  // union of Independent and FillGhost
-  FC_t flags({Metadata::Independent, Metadata::FillGhost}, true);
-  // Toss in RemeshComm for this one
   const auto vars =
       real_container
-          ->GetVariablesByFlag(flags + FC_t({Metadata::ForceRemeshComm}, true), {},
-                               FluxRequest::Any)
+          ->GetVariablesByFlag(FC_t({Metadata::Independent, Metadata::ForceRemeshComm},
+                                    true),
+                               {}, FluxRequest::Any)
           .vars();
   for (const auto &v : vars)
     vars_cc_.push_back(v);
 
-  // No RemeshComm
   if (pm->multilevel) {
-    const auto refine_vars = real_container->GetVariablesByFlag(flags).vars();
     pmr = std::make_unique<MeshRefinement>(shared_from_this(), pin);
-    // This is very redundant, I think, but necessary for now
-    for (const auto &v : refine_vars) {
-      // These are used for doing refinement
-      pmr->AddToRefinement(v);
-    }
   }
 
   // Create user mesh data
