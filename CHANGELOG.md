@@ -9,6 +9,7 @@
 - [[PR 1507]](https://github.com/parthenon-hpc-lab/parthenon/pull/1507) Support face and edge fields in the linear solvers, add `RestrictionFullWeighting` and face, edge and node solves to the `poisson_gmg` example, and an all-direction `make_flux_pack_view(idx_range, pack)` indexed by topological element
 
 ### Changed (changing behavior/API/variables/...)
+- [[PR 1512]](https://github.com/parthenon-hpc-lab/parthenon/pull/1512) Stop remeshing `FillGhost`-only fields
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
 - [[PR 1481]](https://github.com/parthenon-hpc-lab/parthenon/pull/1481) Show warning for non standard compliant characters field labels and support internal replacement on output
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Rename boundary buffer ids/comm channels to comm lanes (`MeshData::SetBoundBufferId` -> `MeshData::SetCommLane`, `Mesh::SetNumberOfCommChannels` -> `Mesh::SetNumberOfCommLanes`, old names are removed) and make `MeshData::partition` a pointer to the `BlockListPartition` the `MeshData` was built from

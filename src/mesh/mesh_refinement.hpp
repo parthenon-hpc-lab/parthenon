@@ -55,9 +55,6 @@ class MeshRefinement {
 
   void SetRefinement(AmrTag flag);
 
-  // setter functions for "enrolling" variable arrays in refinement via Mesh::AMR()
-  int AddToRefinement(std::shared_ptr<Variable<Real>> pvar);
-
   // TODO(JMM): coarse-coords maybe should move out of this code, or
   // be made public
   Coordinates_t GetCoarseCoords() const { return coarse_coords; }
@@ -70,9 +67,6 @@ class MeshRefinement {
   Coordinates_t coarse_coords;
 
   int refine_flag_, neighbor_rflag_, deref_count_, deref_threshold_;
-
-  // tuples of references to AMR-enrolled arrays (quantity, coarse_quantity)
-  VariableSet<Real> pvars_cc_;
 
   // Returns shared pointer to a block
   std::shared_ptr<MeshBlock> GetBlockPointer() {

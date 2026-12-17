@@ -186,10 +186,10 @@ classes may be allocated. The behaviours are the following:
 
 -  If ``Metadata::ForceRemeshComm`` is set, the variable is communicated
    between ranks during remeshing. Variables with
-   ``Metadata::Independent`` and/or ``Metadata::FillGhost`` are also
-   automatically communicated when a block is communicated from one
-   process to another. Other variables **are not** communicated across
-   ranks, since the Parthenon model assumes that all fields are either
+   ``Metadata::Independent`` are also automatically communicated when a
+   block is communicated from one process to another. Other variables,
+   including ``Derived`` variables with ``Metadata::FillGhost``, **are
+   not** communicated across ranks, since the Parthenon model assumes that all fields are either
    ``Independent`` or ``Derived`` and that the ``Derived`` fields can be
    reconstructed from only the ``Independent`` fields by calling
    ``FillDerived``. Nevertheless, it is sometimes useful to pass certain

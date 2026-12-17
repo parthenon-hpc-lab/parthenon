@@ -953,11 +953,17 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
       }
     }
 
-    // Find the non-cell centered fields that are communicated
+    // Find the non-cell centered fields that are carried through the remesh and
+    // communicated
     Metadata::FlagCollection fc;
     fc.TakeUnion(Metadata::Face, Metadata::Edge, Metadata::Node);
     fc.TakeIntersection(Metadata::FillGhost);
-    std::vector<std::string> noncc_names = GetVariableNames(fc);
+    std::vector<std::string> noncc_names;
+    for (const auto &name : GetVariableNames(fc)) {
+      const auto &m = resolved_packages->GetFieldMetadata(name);
+      if (m.IsSet(Metadata::Independent) || m.IsSet(Metadata::ForceRemeshComm))
+        noncc_names.push_back(name);
+    }
 
     if (noncc_names.size() > 0) {
       // A block newly refined and prolongated may have neighbors which were
