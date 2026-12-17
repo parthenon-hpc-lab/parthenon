@@ -126,6 +126,13 @@ struct MGSolverCounter {
 //
 // With symmetric_couplings, the solver then stores and exchanges only the upper
 // couplings (see smoothers.hpp).
+//
+// An equations class can add tasks to the setup of each multigrid level, after the
+// fields of md are restricted from the finer level and before the diagonal is set, for
+// example to exchange the ghosts of restricted coefficients that Ax reads, with a method
+//
+//  TaskID AddSetupTasks(TaskList &tl, TaskID dependence,
+//                       std::shared_ptr<MeshData<Real>> &md)
 template <class equations_t, class prolongator_t = ProlongationBlockInteriorDefault,
           class restrictor_t = RestrictionDefault>
 class MGSolver : public SolverBase, MGSolverCounter {
@@ -628,6 +635,9 @@ class MGSolver : public SolverBase, MGSolverCounter {
       task_out =
           tl.AddTask(task_out, TF(ReceiveBoundBufs<BoundaryType::gmg_restrict_recv>), md);
       task_out = tl.AddTask(task_out, TF(SetBounds<BoundaryType::gmg_restrict_recv>), md);
+    }
+    if constexpr (requires { eqs_.AddSetupTasks(tl, task_out, md); }) {
+      task_out = eqs_.AddSetupTasks(tl, task_out, md);
     }
     auto timer = solver_timings.GetOrAddAndRegister(
         GetTimeLabel("Setup restrict send", partition), tl);
