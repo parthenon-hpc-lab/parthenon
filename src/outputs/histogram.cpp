@@ -281,6 +281,31 @@ void Histogram::CalcHist(Mesh *pm) {
                                             : std::vector<std::string>{weight_var_name_};
     const auto weight_var = md->PackVariables(weight_var_pack_string);
 
+    // Sparse variables are allocated only on some blocks. Warn if a block
+    // without the variable might crash the kernel
+    const auto binned_status = binned_var_component == -1
+                                   ? std::vector<bool>{}
+                                   : md->AllocationStatus(binned_var_name_);
+    const auto weight_status = weight_var_component == -1
+                                   ? std::vector<bool>{}
+                                   : md->AllocationStatus(weight_var_name_);
+    bool binned_warned = binned_var_component == -1;
+    bool weight_warned = weight_var_component == -1;
+    for (int b = 0; b < md->NumBlocks() && !(binned_warned && weight_warned); ++b) {
+      if (!binned_warned && !binned_status[b]) {
+        PARTHENON_WARN("For histogram '" + name_ + "' binned variable '" +
+                       binned_var_name_ + "' is not allocated on every block.");
+        std::fflush(stdout);
+        binned_warned = true;
+      }
+      if (!weight_warned && !weight_status[b]) {
+        PARTHENON_WARN("For histogram '" + name_ + "' weight variable '" +
+                       weight_var_name_ + "' is not allocated on every block.");
+        std::fflush(stdout);
+        weight_warned = true;
+      }
+    }
+
     const auto ib = md->GetBoundsI(IndexDomain::interior);
     const auto jb = md->GetBoundsJ(IndexDomain::interior);
     const auto kb = md->GetBoundsK(IndexDomain::interior);
