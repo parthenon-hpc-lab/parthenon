@@ -156,9 +156,9 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
   using FC_t = Metadata::FlagCollection;
   const auto vars =
       real_container
-          ->GetVariablesByFlag(FC_t({Metadata::Independent, Metadata::ForceRemeshComm},
-                                    true),
-                               {}, FluxRequest::Any)
+          ->GetVariablesByFlag(
+              FC_t({Metadata::Independent, Metadata::ForceRemeshComm}, true), {},
+              FluxRequest::Any)
           .vars();
   for (const auto &v : vars)
     vars_cc_.push_back(v);
