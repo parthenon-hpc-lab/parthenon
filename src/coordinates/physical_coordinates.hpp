@@ -10,6 +10,8 @@
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 
+#include <string>
+
 #include "coordinates/simplex_geometry.hpp"
 #include "interface/variable_state.hpp"
 #include "parthenon_arrays.hpp"
@@ -25,6 +27,7 @@ namespace geometry {
 
 inline constexpr char physical_coordinates_field[] = "px";
 inline constexpr char rezone_corner_mass_field[] = "parthenon_rezone_corner_mass";
+inline constexpr char physical_amr_nodal_param[] = "physical_amr_nodal";
 inline constexpr char physical_amr_density_param[] = "physical_amr_density";
 inline constexpr char physical_coordinates_package[] = "ParthenonPhysicalCoordinates";
 
@@ -39,14 +42,20 @@ struct PhysicalCoordinatesView {
   }
 
   template <int Dim>
+  KOKKOS_INLINE_FUNCTION int InheritedCorner(int k, int j, int i) const {
+    if (!inherited_fan) return -1;
+    int corner = (i - interior_start[0]) & 1;
+    if constexpr (Dim >= 2) corner |= ((j - interior_start[1]) & 1) << 1;
+    if constexpr (Dim == 3) corner |= ((k - interior_start[2]) & 1) << 2;
+    return corner;
+  }
+
+  template <int Dim>
   KOKKOS_INLINE_FUNCTION CellGeometry Cell(int k, int j, int i) const {
     const auto cell = LoadCell<Dim>(*this, k, j, i);
-    if (inherited_fan) {
-      int corner = ((i - interior_start[0]) & 1) | (((j - interior_start[1]) & 1) << 1);
-      if constexpr (Dim == 3) corner |= ((k - interior_start[2]) & 1) << 2;
-      return MeasureRefinedCell(cell, corner, handedness);
-    }
-    return MeasureCell(cell, handedness);
+    const int corner = InheritedCorner<Dim>(k, j, i);
+    return corner < 0 ? MeasureCell(cell, handedness)
+                      : MeasureRefinedCell(cell, corner, handedness);
   }
 };
 
@@ -61,6 +70,11 @@ struct PhysicalPeriodicImage {
   }
 };
 
+inline std::string NodalCornerField(const std::string &node) {
+  return "parthenon_amr_corner." + node;
+}
+
+void TransferNodalAMR(Mesh &mesh, bool gather);
 Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *pin,
                                    bool multilevel, bool multigrid);
 PhysicalCoordinatesView GetPhysicalCoordinates(MeshBlock &block);

@@ -73,6 +73,40 @@ struct ProlongatePhysicalVertex {
   }
 };
 
+template <bool Shared>
+struct ProlongateNodalGhost {
+  static constexpr bool OperationRequired(TopologicalElement fine,
+                                          TopologicalElement coarse) {
+    if constexpr (Shared) return fine == TE::NN && coarse == TE::NN;
+    return fine == TE::NN && IsSubmanifold(fine, coarse);
+  }
+
+  template <int Dim, TopologicalElement Fine, TopologicalElement Coarse>
+  KOKKOS_INLINE_FUNCTION static void
+  Do(int l, int m, int n, int k, int j, int i, const IndexRange &ckb,
+     const IndexRange &cjb, const IndexRange &cib, const IndexRange &kb,
+     const IndexRange &jb, const IndexRange &ib, const Coordinates_t &coords,
+     const Coordinates_t &coarse_coords, const ParArrayND<Real, VariableState> *coarse,
+     const ParArrayND<Real, VariableState> *fine) {
+    const int fi = (i - cib.s) * 2 + ib.s + !TopologicalOffsetI(Coarse);
+    const int fj = Dim >= 2 ? (j - cjb.s) * 2 + jb.s + !TopologicalOffsetJ(Coarse) : jb.s;
+    const int fk = Dim == 3 ? (k - ckb.s) * 2 + kb.s + !TopologicalOffsetK(Coarse) : kb.s;
+    const bool outside = fi < ib.s || fi > ib.e + 1 ||
+                         (Dim >= 2 && (fj < jb.s || fj > jb.e + 1)) ||
+                         (Dim == 3 && (fk < kb.s || fk > kb.e + 1));
+    if (!outside) return;
+    if constexpr (Shared) {
+      CopyCoincidentVertex<false>::template Do<Dim, Fine, Coarse>(
+          l, m, n, k, j, i, ckb, cjb, cib, kb, jb, ib, coords, coarse_coords, coarse,
+          fine);
+    } else {
+      ProlongatePhysicalVertex::template Do<Dim, Fine, Coarse>(
+          l, m, n, k, j, i, ckb, cjb, cib, kb, jb, ib, coords, coarse_coords, coarse,
+          fine);
+    }
+  }
+};
+
 } // namespace parthenon::geometry::detail
 
 #endif // PARTHENON_ENABLE_PHYSICAL_COORDINATES

@@ -732,6 +732,15 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
   int nbs = nslist[Globals::my_rank];
   int nbe = nbs + nblist[Globals::my_rank] - 1;
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  const bool remap_nodes =
+      resolved_packages->AllParams().hasKey(geometry::physical_amr_nodal_param) &&
+      !resolved_packages->Param<std::vector<std::string>>(geometry::physical_amr_nodal_param)
+           .empty() &&
+      newloc != loclist;
+  if (remap_nodes) geometry::TransferNodalAMR(*this, false);
+#endif
+
   // Restrict fine to coarse buffers
   if (block_list.size() > 0) {
     ProResCache_t restriction_cache;
@@ -1061,6 +1070,9 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     // Ownership does not impact anything about the buffers, so we don't need to
     // rebuild them if they were built above
     if (noncc_names.empty() && !geometry_amr) BuildTagMapAndBoundaryBuffers();
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (remap_nodes) geometry::TransferNodalAMR(*this, true);
+#endif
     if (geometry_amr) initialize_block_data();
 
     // Call to fill ghosts with real data and fill derived quantities

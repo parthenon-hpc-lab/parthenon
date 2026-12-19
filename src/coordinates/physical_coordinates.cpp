@@ -57,7 +57,7 @@ Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *p
       save_corner_mass |= md.AllFlagsSet(Metadata::Node, Metadata::RemapMassWeighted);
     }
   }
-  if (save_corner_mass) {
+  if (save_corner_mass && !multilevel) {
     pkg->AddField(rezone_corner_mass_field,
                   Metadata({Metadata::Cell, Metadata::Fine, Metadata::Derived,
                             Metadata::OneCopy, Metadata::Restart}));
@@ -287,8 +287,10 @@ void StateDescriptor::ConfigurePhysicalCellAMR() {
            .AllFlagsSet(Metadata::PhysicalCoordinates, Metadata::FillGhost))
     return;
   std::string density;
+  std::vector<std::string> nodal;
   bool needs_density = false;
   bool needs_density_ghosts = false;
+  bool needs_corner_mass = false;
   for (auto &[id, md] : metadataMap_) {
     const int policies =
         md.IsSet(Metadata::RemapExtensive) + md.IsSet(Metadata::RemapVolumeWeighted) +
@@ -296,10 +298,37 @@ void StateDescriptor::ConfigurePhysicalCellAMR() {
     if (policies == 0) continue;
     const auto label = id.label();
     PARTHENON_REQUIRE_THROWS(
-        policies == 1 && md.IsSet(Metadata::Cell) && md.IsSet(Metadata::Real) &&
-            !md.AnyFlagsSet(Metadata::Fine, Metadata::Sparse),
-        "Physical AMR requires one remap policy on a dense base-resolution cell field: " +
-            label);
+        policies == 1 && md.IsSet(Metadata::Real) && !md.IsSet(Metadata::Sparse),
+        "Physical AMR requires one remap policy on a dense real field: " + label);
+    if (md.IsSet(Metadata::Node)) {
+      PARTHENON_REQUIRE_THROWS(
+          !md.AnyFlagsSet(Metadata::Fine, Metadata::CellMemAligned,
+                          Metadata::RemapDensity),
+          "Physical AMR requires a complete base-resolution nodal field: " + label);
+      if (md.IsSet(Metadata::RemapMassWeighted)) {
+        needs_density = needs_corner_mass = true;
+      }
+      nodal.push_back(label);
+      md.Set(Metadata::ForceRemeshComm);
+      md.RegisterRefinementOps<geometry::detail::ProlongateNodalGhost<true>,
+                               geometry::detail::CopyCoincidentVertex<true>,
+                               geometry::detail::ProlongateNodalGhost<false>>(false);
+      refinementFuncMaps_.Register(md, label);
+      continue;
+    }
+    PARTHENON_REQUIRE_THROWS(md.IsSet(Metadata::Cell),
+                             "Physical AMR requires a cell or nodal field: " + label);
+    if (md.IsSet(Metadata::Fine)) {
+      PARTHENON_REQUIRE_THROWS(
+          md.IsSet(Metadata::RemapExtensive) && !md.IsSet(Metadata::FillGhost),
+          "Physical AMR supports extensive Fine corner fields without FillGhost: " +
+              label);
+      md.Set(Metadata::ForceRemeshComm);
+      md.RegisterRefinementOps<geometry::detail::TransferPhysicalCell<false, true>,
+                               geometry::detail::TransferPhysicalCell<true, true>>(false);
+      refinementFuncMaps_.Register(md, label);
+      continue;
+    }
     if (md.IsSet(Metadata::RemapDensity)) {
       PARTHENON_REQUIRE_THROWS(
           density.empty() && std::all_of(md.Shape().begin(), md.Shape().end(),
@@ -321,6 +350,24 @@ void StateDescriptor::ConfigurePhysicalCellAMR() {
   PARTHENON_REQUIRE_THROWS(
       !needs_density_ghosts || GetFieldMetadata(density).IsSet(Metadata::FillGhost),
       "Mass-weighted AMR ghost exchange requires FillGhost on the tagged density");
+  auto add_corner_field = [&](const std::string &label, const auto &shape, bool restart) {
+    Metadata md({Metadata::Cell, Metadata::Fine, Metadata::Derived, Metadata::OneCopy,
+                 Metadata::ForceRemeshComm, Metadata::RemapExtensive},
+                shape);
+    if (restart) md.Set(Metadata::Restart);
+    md.RegisterRefinementOps<geometry::detail::TransferPhysicalCell<false, true>,
+                             geometry::detail::TransferPhysicalCell<true, true>>();
+    PARTHENON_REQUIRE_THROWS(AddField(label, md),
+                             "Duplicate physical AMR corner field: " + label);
+  };
+  std::sort(nodal.begin(), nodal.end());
+  for (const auto &label : nodal) {
+    const auto shape = GetFieldMetadata(label).Shape();
+    add_corner_field(geometry::NodalCornerField(label), shape, false);
+  }
+  if (needs_corner_mass)
+    add_corner_field(geometry::rezone_corner_mass_field, std::vector<int>{1}, true);
+  AddParam(geometry::physical_amr_nodal_param, nodal);
   AddParam(geometry::physical_amr_density_param, density);
 }
 

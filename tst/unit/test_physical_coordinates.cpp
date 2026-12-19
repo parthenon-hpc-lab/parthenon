@@ -15,6 +15,7 @@
 #include "mesh/mesh.hpp"
 #include "mesh/mesh_refinement.hpp"
 #include "mesh/mesh_rezone.hpp"
+#include "mesh/mesh_rezone_corners.hpp"
 #include "mesh/mesh_rezone_exchange.hpp"
 #include "parameter_input.hpp"
 
@@ -594,6 +595,16 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   for (int f = 0; f < fields.size(); ++f)
     fluid->AddField(fields[f], Metadata({Metadata::Cell, Metadata::Independent,
                                          Metadata::FillGhost, policies[f]}));
+  fluid->AddField("corner_mass",
+                  Metadata({Metadata::Cell, Metadata::Fine, Metadata::RemapExtensive}));
+  const std::array<std::string, 3> nodal_fields{"node_integral", "node_average",
+                                                "node_tracer"};
+  const std::array<MetadataFlag, 3> nodal_policies{Metadata::RemapExtensive,
+                                                   Metadata::RemapVolumeWeighted,
+                                                   Metadata::RemapMassWeighted};
+  for (int f = 0; f < nodal_fields.size(); ++f)
+    fluid->AddField(nodal_fields[f], Metadata({Metadata::Node, Metadata::Independent,
+                                               Metadata::FillGhost, nodal_policies[f]}));
   packages.Add(fluid);
   ApplicationInput app;
   Mesh mesh(&pin, &app, packages, 0);
@@ -634,7 +645,61 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
       }
     }
   };
+  auto corner_mass = [&](bool initialize) {
+    Real total = 0;
+    for (const auto &block : mesh.block_list) {
+      const auto state = block->meshblock_data.Get();
+      const auto mass = state->GetVarPtr("corner_mass")->data;
+      const auto view = GetPhysicalCoordinates(*block);
+      const auto &fine = block->GetCellBounds(CellLevel::fine);
+      const parthenon::geometry::detail::CornerIndex map(block->cellbounds, fine);
+      const auto ib = fine.GetBoundsI(IndexDomain::interior);
+      const auto jb = fine.GetBoundsJ(IndexDomain::interior);
+      const auto kb = fine.GetBoundsK(IndexDomain::interior);
+      Real error = 0;
+      Kokkos::parallel_reduce(
+          "Check transferred physical corner masses",
+          Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
+                                                 {kb.e + 1, jb.e + 1, ib.e + 1}),
+          KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
+            const auto xyz = map.Parent({k, j, i});
+            const int child = map.ChildBits({k, j, i});
+            const auto parent = LoadCell<3>(view, xyz[0], xyz[1], xyz[2]);
+            const int corner = view.InheritedCorner<3>(xyz[0], xyz[1], xyz[2]);
+            const auto cell = CornerCell(parent, child, corner);
+            const Real exact =
+                6 * MeasureRefinedCell(cell, child, view.handedness).measure;
+            if (initialize) {
+              mass(k, j, i) = exact;
+            } else {
+              sum += Kokkos::abs(mass(k, j, i) - exact);
+            }
+          },
+          error);
+      total += error;
+    }
+    return total;
+  };
+  corner_mass(true);
   set_fields(false);
+  for (const auto &block : mesh.block_list) {
+    const auto state = block->meshblock_data.Get();
+    const auto coords = block->coords;
+    const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior, TE::NN);
+    const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
+    const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
+    for (int f = 0; f < nodal_fields.size(); ++f) {
+      const auto data = state->GetVarPtr(nodal_fields[f])->data;
+      Kokkos::parallel_for(
+          "Initialize nodal AMR test field",
+          Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
+                                                 {kb.e + 1, jb.e + 1, ib.e + 1}),
+          KOKKOS_LAMBDA(int k, int j, int i) {
+            data(k, j, i) =
+                1 + f + coords.Xf<X1DIR>(i) + coords.Xf<X2DIR>(j) + coords.Xf<X3DIR>(k);
+          });
+    }
+  }
   mesh.Initialize(false, &pin, &app);
 
   auto expected = [&](Real x, Real y, Real z) {
@@ -737,15 +802,94 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
       CHECK(after[f] == Approx(before[f]).epsilon(2e-6));
   };
 
+  auto nodal_totals = [&](bool saved_mass) {
+    using Exchange = parthenon::geometry::detail::RezoneExchange;
+    using parthenon::geometry::detail::FieldArray;
+    std::vector<FieldArray> copies;
+    for (const auto &block : mesh.block_list) {
+      const auto node = block->meshblock_data.Get()->GetVarPtr("node_integral")->data;
+      auto &count = copies.emplace_back("Duplicate nodal copies", node.GetDim(3),
+                                        node.GetDim(2), node.GetDim(1));
+      Kokkos::deep_copy(count.KokkosView(), Real{1});
+    }
+    Exchange(mesh, Exchange::Interfaces::shared_nodes).SumSharedNodes(copies);
+    std::array<Real, 3> totals{};
+    for (int b = 0; b < mesh.block_list.size(); ++b) {
+      auto &block = *mesh.block_list[b];
+      const auto state = block.meshblock_data.Get();
+      const auto num_copies = copies[b];
+      const auto field = state->GetVarPtr("node_integral")->data;
+      const auto ib = block.cellbounds.GetBoundsI(IndexDomain::interior, TE::NN);
+      const auto jb = block.cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
+      const auto kb = block.cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
+      Real nodal_integral = 0;
+      Kokkos::parallel_reduce(
+          "Sum unique physical AMR nodal integrals",
+          Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
+                                                 {kb.e + 1, jb.e + 1, ib.e + 1}),
+          KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
+            sum += field(k, j, i) / num_copies(k, j, i);
+          },
+          nodal_integral);
+      totals[0] += nodal_integral;
+
+      const auto rho = state->GetVarPtr("rho")->data;
+      const auto mass = state->GetVarPtr(rezone_corner_mass_field)->data;
+      const auto &fine = block.GetCellBounds(CellLevel::fine);
+      const parthenon::geometry::detail::CornerIndex map(block.cellbounds, fine);
+      const auto view = GetPhysicalCoordinates(block);
+      const auto fi = fine.GetBoundsI(IndexDomain::interior);
+      const auto fj = fine.GetBoundsJ(IndexDomain::interior);
+      const auto fk = fine.GetBoundsK(IndexDomain::interior);
+      for (int f = 1; f < nodal_fields.size(); ++f) {
+        const auto average = state->GetVarPtr(nodal_fields[f])->data;
+        Real integral = 0;
+        Kokkos::parallel_reduce(
+            "Integrate physical AMR nodal average",
+            Kokkos::MDRangePolicy<Kokkos::Rank<3>>({fk.s, fj.s, fi.s},
+                                                   {fk.e + 1, fj.e + 1, fi.e + 1}),
+            KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
+              const auto cell = map.Parent({k, j, i});
+              const auto node = map.Node({k, j, i});
+              const int c = map.ChildBits({k, j, i});
+              const auto parent = LoadCell<3>(view, cell[0], cell[1], cell[2]);
+              const auto inherited = view.InheritedCorner<3>(cell[0], cell[1], cell[2]);
+              const auto geometry =
+                  MeasureRefinedCell(CornerCell(parent, c, inherited), c, 1);
+              Real weight = geometry.measure;
+              if (f == 2) {
+                weight =
+                    saved_mass ? mass(k, j, i) : weight * rho(cell[0], cell[1], cell[2]);
+              }
+              sum += average(node[0], node[1], node[2]) * weight;
+            },
+            integral);
+        totals[f] += integral;
+      }
+    }
+#ifdef MPI_PARALLEL
+    PARTHENON_MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, totals.data(), 3, MPI_PARTHENON_REAL,
+                                      MPI_SUM, MPI_COMM_WORLD));
+#endif
+    return totals;
+  };
+  auto check_nodal = [&](const auto &before) {
+    const auto after = nodal_totals(true);
+    for (int f = 0; f < nodal_fields.size(); ++f)
+      CHECK(after[f] == Approx(before[f]).epsilon(2e-6));
+  };
   const Real initial_volume = verify();
   const auto initial_totals = field_totals(true);
+  const auto initial_nodal = nodal_totals(false);
   for (auto &block : mesh.block_list)
     block->pmr->SetRefinement(block->block_size.xmin(X1DIR) < Real{1.5} ? AmrTag::refine
                                                                         : AmrTag::same);
   mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
   REQUIRE(mesh.nbtotal == 9);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+  CHECK(corner_mass(false) == Approx(0).margin(2e-6));
   check_totals(initial_totals, true);
+  check_nodal(initial_nodal);
 
   for (const auto &block : mesh.block_list) {
     const bool coarse = block->loc.level() == mesh.GetRootLevel();
@@ -777,10 +921,18 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
   REQUIRE(mesh.nbtotal == 16);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+  CHECK(corner_mass(false) == Approx(0).margin(2e-6));
   check_totals(initial_totals, true);
+  check_nodal(initial_nodal);
 
   set_fields(true);
   const auto varied_totals = field_totals(false);
+  for (const auto &block : mesh.block_list) {
+    const auto mass =
+        block->meshblock_data.Get()->GetVarPtr(rezone_corner_mass_field)->data;
+    Kokkos::deep_copy(mass.KokkosView(), Real{0});
+  }
+  const auto varied_nodal = nodal_totals(false);
   for (auto &block : mesh.block_list) {
     const bool deepest = block->loc.level() == mesh.GetRootLevel() + 2;
     block->pmr->SetRefinement(deepest ? AmrTag::derefine : AmrTag::same);
@@ -788,7 +940,9 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
   REQUIRE(mesh.nbtotal == 9);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+  CHECK(corner_mass(false) == Approx(0).margin(2e-6));
   check_totals(varied_totals, false);
+  check_nodal(varied_nodal);
 
   auto displace_hanging_vertex = [&](Real displacement) {
     for (const auto &block : mesh.block_list) {
@@ -815,7 +969,9 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
   REQUIRE(mesh.nbtotal == 2);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+  CHECK(corner_mass(false) == Approx(0).margin(2e-6));
   check_totals(varied_totals, false);
+  check_nodal(varied_nodal);
 }
 
 TEST_CASE("Nodal sums include only coincident vertices across AMR interfaces",

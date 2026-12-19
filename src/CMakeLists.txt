@@ -222,6 +222,7 @@ add_library(parthenon
   mesh/forest/logical_location.hpp
   mesh/mesh_refinement.cpp
   mesh/mesh_refinement.hpp
+  mesh/mesh_nodal_amr.cpp
   mesh/mesh_rezone.cpp
   mesh/mesh_rezone.hpp
   mesh/mesh_rezone_corners.hpp

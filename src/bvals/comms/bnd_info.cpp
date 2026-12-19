@@ -232,7 +232,8 @@ void ProResInfo::SetPhysicalCellTransfer(MeshBlock *block,
     return;
   extensive = md.IsSet(Metadata::RemapExtensive);
   physical_coords = geometry::GetPhysicalCoordinates(*block);
-  if (refinement_op == RefinementOp_t::Prolongation && extensive) {
+  if (refinement_op == RefinementOp_t::Prolongation && extensive &&
+      !md.IsSet(Metadata::Fine)) {
     coarse_positions = block->meshblock_data.Get()
                            ->GetVarPtr(geometry::physical_coordinates_field)
                            ->coarse_s;

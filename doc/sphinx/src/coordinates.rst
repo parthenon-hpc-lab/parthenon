@@ -110,8 +110,16 @@ cell volume. ``RemapMassWeighted`` restricts by child mass using the single scal
 field tagged ``RemapDensity``. Intensive fields and density use piecewise constant
 prolongation. A mass-weighted field with ``FillGhost`` requires ``FillGhost`` on
 the density in the same stage. These transfers use the inherited geometry on
-coarse/fine interfaces. Nodal transfer, moving coarse/fine interfaces, and
-multigrid geometry are pending.
+coarse/fine interfaces. A ``Fine`` cell field can carry extensive corner integrals
+through remeshing with ``RemapExtensive`` and no ``FillGhost``.
+
+Nodal fields use the same extensive, volume-weighted, and mass-weighted policies.
+AMR distributes each node's quantity into the incident Fine corners, transfers
+the corner integrals, and sums the results at coincident nodes on the new mesh.
+Intensive values are normalized with the new nodal volume or mass. A nodal
+mass-weighted field uses the tagged cell density and carries the corner masses
+through AMR and restart. The tagged density is synchronized with the transferred
+corner masses. Moving coarse/fine interfaces and multigrid geometry are pending.
 
 To rezone vertices inside a
 3D block on a single mesh level, include ``mesh/mesh_rezone.hpp`` and pass the current

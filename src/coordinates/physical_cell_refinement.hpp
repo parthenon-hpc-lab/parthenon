@@ -11,7 +11,7 @@
 
 namespace parthenon::geometry::detail {
 
-template <bool Restrict>
+template <bool Restrict, bool FineGrid = false>
 struct TransferPhysicalCell {
   static constexpr bool uses_region = true;
   static constexpr bool OperationRequired(TopologicalElement fine,
@@ -51,19 +51,28 @@ struct TransferPhysicalCell {
       Real measures[count];
       Real total = 0;
       if (info.extensive) {
-        // Use the parent position buffer, which is ready before field prolongation.
-        // This also works for halo cells whose fine hanging nodes are filled later.
-        const auto &positions = info.coarse_positions;
-        const auto parent = LoadCell<Dim>(
-            [&](int z, int y, int x) {
-              return Point{positions(0, z, y, x), positions(1, z, y, x),
-                           positions(2, z, y, x)};
-            },
-            k, j, i);
-        const int parity =
-            ((i - cib.s) & 1) | (((j - cjb.s) & 1) << 1) | (((k - ckb.s) & 1) << 2);
-        const int origin = positions.coordinate_parent_corner;
-        const int inherited_corner = origin < 0 ? -1 : origin ^ parity;
+        CellVertices<Dim> parent;
+        int inherited_corner;
+        if constexpr (FineGrid) {
+          // A parent Fine cell coincides with one newly refined base cell. Its
+          // already-prolongated vertices describe the donor for the next split.
+          parent = LoadCell<Dim>(info.physical_coords, k, j, i);
+          inherited_corner = info.physical_coords.template InheritedCorner<Dim>(k, j, i);
+        } else {
+          // The coarse position buffer is ready even for halos whose fine hanging
+          // vertices are filled after shared field prolongation.
+          const auto &positions = info.coarse_positions;
+          parent = LoadCell<Dim>(
+              [&](int z, int y, int x) {
+                return Point{positions(0, z, y, x), positions(1, z, y, x),
+                             positions(2, z, y, x)};
+              },
+              k, j, i);
+          const int parity =
+              ((i - cib.s) & 1) | (((j - cjb.s) & 1) << 1) | (((k - ckb.s) & 1) << 2);
+          const int origin = positions.coordinate_parent_corner;
+          inherited_corner = origin < 0 ? -1 : origin ^ parity;
+        }
         for (int c = 0; c < count; ++c) {
           const auto child = CornerCell(parent, c, inherited_corner);
           measures[c] =
