@@ -10,30 +10,10 @@
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 
+#include "coordinates/simplex_geometry.hpp"
 #include "prolong_restrict/pr_ops.hpp"
 
 namespace parthenon::geometry::detail {
-
-template <typename Vertex>
-KOKKOS_INLINE_FUNCTION auto SubdivisionVertex(const Vertex &vertex, int varying,
-                                              int parent_corner, int local) {
-  if (parent_corner >= 0) {
-    // Previously refined cells inherit fan centers on their diagonals. A shared
-    // face uses only tangential bits so both sides select the same diagonal.
-    const int first = (parent_corner ^ local) & varying;
-    const int second = first ^ varying;
-    const auto lo = vertex(Kokkos::min(first, second));
-    return lo + Real{0.5} * (vertex(Kokkos::max(first, second)) - lo);
-  }
-  const auto origin = vertex(0);
-  auto offset = origin - origin;
-  int count = 1;
-  for (int b = varying; b != 0; b = (b - 1) & varying) {
-    offset = offset + (vertex(b) - origin);
-    ++count;
-  }
-  return origin + (Real{1} / count) * offset;
-}
 
 template <bool Restrict>
 struct CopyCoincidentVertex {

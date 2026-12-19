@@ -7,7 +7,7 @@
 #define COORDINATES_PHYSICAL_CELL_REFINEMENT_HPP_
 
 #include "bvals/comms/bnd_info.hpp"
-#include "coordinates/physical_coordinate_refinement.hpp"
+#include "coordinates/simplex_geometry.hpp"
 
 namespace parthenon::geometry::detail {
 
@@ -54,21 +54,18 @@ struct TransferPhysicalCell {
         // Use the parent position buffer, which is ready before field prolongation.
         // This also works for halo cells whose fine hanging nodes are filled later.
         const auto &positions = info.coarse_positions;
-        const auto parent_node = [&](int b) {
-          const int x = i + (b & 1), y = j + ((b >> 1) & 1), z = k + (b >> 2);
-          return Point{positions(0, z, y, x), positions(1, z, y, x),
-                       positions(2, z, y, x)};
-        };
+        const auto parent = LoadCell<Dim>(
+            [&](int z, int y, int x) {
+              return Point{positions(0, z, y, x), positions(1, z, y, x),
+                           positions(2, z, y, x)};
+            },
+            k, j, i);
         const int parity =
             ((i - cib.s) & 1) | (((j - cjb.s) & 1) << 1) | (((k - ckb.s) & 1) << 2);
+        const int origin = positions.coordinate_parent_corner;
+        const int inherited_corner = origin < 0 ? -1 : origin ^ parity;
         for (int c = 0; c < count; ++c) {
-          CellVertices<Dim> child;
-          for (int v = 0; v < count; ++v) {
-            const int fixed_upper = c & v;
-            const auto vertex = [&](int b) { return parent_node(fixed_upper | b); };
-            child.vertices[v] = SubdivisionVertex(
-                vertex, c ^ v, positions.coordinate_parent_corner, parity);
-          }
+          const auto child = CornerCell(parent, c, inherited_corner);
           measures[c] =
               MeasureRefinedCell(child, c, info.physical_coords.handedness).measure;
           total += measures[c];

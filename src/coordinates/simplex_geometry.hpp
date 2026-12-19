@@ -151,24 +151,41 @@ KOKKOS_INLINE_FUNCTION Point MapCellPoint(const CellVertices<Dim> &cell,
   }
 }
 
+namespace detail {
+
+template <typename Vertex>
+KOKKOS_INLINE_FUNCTION auto SubdivisionVertex(const Vertex &vertex, int varying,
+                                              int parent_corner, int local) {
+  if (parent_corner >= 0) {
+    // Previously refined cells inherit fan centers on their diagonals. A shared
+    // face uses only tangential bits so both sides select the same diagonal.
+    const int first = (parent_corner ^ local) & varying;
+    const int second = first ^ varying;
+    const auto lo = vertex(Kokkos::min(first, second));
+    return lo + Real{0.5} * (vertex(Kokkos::max(first, second)) - lo);
+  }
+  const auto origin = vertex(0);
+  auto offset = origin - origin;
+  int count = 1;
+  for (int b = varying; b != 0; b = (b - 1) & varying) {
+    offset = offset + (vertex(b) - origin);
+    ++count;
+  }
+  return origin + (Real{1} / count) * offset;
+}
+
+} // namespace detail
+
 // The doubled logical lattice contains parent vertices, edge midpoints, face centers,
-// and the cell center. All of these are vertices of the parent's simplex map or lie on
-// its edges. With the child fan centers below, every child simplex lies in one parent
-// simplex even when the parent faces are warped.
-KOKKOS_INLINE_FUNCTION CellVertices<3> CornerCell(const CellVertices<3> &parent,
-                                                  int corner) {
-  CellVertices<3> child;
-  for (int v = 0; v < 8; ++v) {
+// and the cell center. Supply the parent corner when splitting an inherited fan.
+template <int Dim>
+KOKKOS_INLINE_FUNCTION CellVertices<Dim> CornerCell(const CellVertices<Dim> &parent,
+                                                    int corner, int parent_corner = -1) {
+  CellVertices<Dim> child;
+  for (int v = 0; v < (1 << Dim); ++v) {
     const int fixed_upper = corner & v;
-    const int split = corner ^ v;
-    const Point origin = parent.vertices[fixed_upper];
-    Point offset{};
-    int count = 1;
-    for (int bits = split; bits != 0; bits = (bits - 1) & split) {
-      offset = offset + (parent.vertices[fixed_upper | bits] - origin);
-      ++count;
-    }
-    child.vertices[v] = origin + (Real{1} / count) * offset;
+    const auto vertex = [&](int b) { return parent.vertices[fixed_upper | b]; };
+    child.vertices[v] = detail::SubdivisionVertex(vertex, corner ^ v, parent_corner, 0);
   }
   return child;
 }

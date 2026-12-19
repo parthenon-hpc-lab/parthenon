@@ -9,6 +9,9 @@
 #include "coordinates/simplex_geometry.hpp"
 #include "coordinates/swept_geometry.hpp"
 #include "kokkos_abstraction.hpp"
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+#include "mesh/mesh_rezone_corners.hpp"
+#endif
 
 using parthenon::Real;
 using namespace parthenon::geometry;
@@ -155,3 +158,65 @@ TEST_CASE("Corner simplices partition a warped hex and carry its first moment",
   for (int d = 0; d < 3; ++d)
     CHECK(moment[d] == Approx(parent_geometry.measure * parent_geometry.centroid[d]));
 }
+
+TEST_CASE("Nested physical corners preserve measures and first moments", "[geometry]") {
+  const auto check = []<int Dim>() {
+    auto root = LoadCell<Dim>(AffineNode, 0, 0, 0);
+    root.vertices[(1 << Dim) - 1] =
+        root.vertices[(1 << Dim) - 1] + Point{0.5, -0.25, 0.375};
+    for (int corner = 0; corner < (1 << Dim); ++corner) {
+      const auto parent = CornerCell(root, corner);
+      const auto geometry = MeasureRefinedCell(parent, corner, 1);
+      Real measure = 0;
+      Point moment{};
+      for (int c = 0; c < (1 << Dim); ++c) {
+        const auto child = MeasureRefinedCell(CornerCell(parent, c, corner), c, 1);
+        CHECK(child.min_signed_simplex_measure > 0);
+        measure += child.measure;
+        moment = moment + child.measure * child.centroid;
+      }
+      CHECK(measure == Approx(geometry.measure));
+      for (int d = 0; d < 3; ++d)
+        CHECK(moment[d] == Approx(measure * geometry.centroid[d]));
+    }
+  };
+  check.template operator()<1>();
+  check.template operator()<2>();
+  check.template operator()<3>();
+}
+
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+TEST_CASE("Fine corners gather to cells and nodes in active dimensions", "[geometry]") {
+  using parthenon::IndexShape;
+  using parthenon::geometry::detail::CornerIndex;
+  const int ndim = GENERATE(1, 2, 3);
+  const IndexShape base(ndim == 3 ? 3 : 0, ndim >= 2 ? 3 : 0, 3, 2);
+  const IndexShape fine(ndim == 3 ? 6 : 0, ndim >= 2 ? 6 : 0, 6, 4);
+  const CornerIndex map(base, fine);
+  const CornerIndex::Indices first{ndim == 3 ? 2 : 0, ndim >= 2 ? 2 : 0, 2};
+  const CornerIndex::Indices middle{ndim == 3 ? 3 : 0, ndim >= 2 ? 3 : 0, 3};
+  auto check_gather = [&](const CornerIndex::Indices &index, bool nodal, int expected) {
+    int count = 0;
+    int mask = 0;
+    map.ForEachCorner(index, nodal, [&](int k, int j, int i) {
+      const CornerIndex::Indices corner{k, j, i};
+      const auto owner = nodal ? map.Node(corner) : map.Parent(corner);
+      for (int d = 0; d < 3; ++d)
+        CHECK(owner[d] == index[d]);
+      const int bit = 1 << map.ChildBits(corner);
+      CHECK((mask & bit) == 0);
+      mask |= bit;
+      ++count;
+    });
+    CHECK(count == expected);
+  };
+  check_gather(first, false, 1 << ndim);
+  check_gather(first, true, 1);
+  check_gather(middle, true, 1 << ndim);
+
+  auto ghost = map.fine_start;
+  --ghost[2];
+  CHECK(map.Parent(ghost)[2] == first[2] - 1);
+  CHECK(map.Node(ghost)[2] == first[2]);
+}
+#endif
