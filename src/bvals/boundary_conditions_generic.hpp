@@ -214,6 +214,9 @@ void GenericBC(std::shared_ptr<MeshBlockData<Real>> &rc, bool coarse,
     pmb->par_for_bndry(
         PARTHENON_AUTO_LABEL, nb, domain, el, coarse, fine,
         KOKKOS_LAMBDA(const int &l, const int &k, const int &j, const int &i) {
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+          if (q(b, el, l).physical_coordinates) return;
+#endif
           if (TYPE == BCType::Reflect) {
             const bool reflect = (q(b, el, l).vector_component == DIR);
             q(b, el, l, k, j, i) =
@@ -258,6 +261,9 @@ void GenericBC(std::shared_ptr<MeshBlockData<Real>> &rc, bool coarse,
       pmb->par_for(
           PARTHENON_AUTO_LABEL, nb, kb, jb, ib,
           KOKKOS_LAMBDA(const int &l, const int &k, const int &j, const int &i) {
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+            if (q(b, el, l).physical_coordinates) return;
+#endif
             if (TYPE == BCType::FixedFace) {
               q(b, el, l, k, j, i) = val;
             } else if (q(b, el, l).vector_component == DIR) {

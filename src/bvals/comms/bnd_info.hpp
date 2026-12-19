@@ -25,6 +25,7 @@
 #include "basic_types.hpp"
 #include "bvals/neighbor_block.hpp"
 #include "coordinates/coordinates.hpp"
+#include "coordinates/physical_coordinates.hpp"
 #include "interface/variable_state.hpp"
 #include "kokkos_abstraction.hpp"
 #include "mesh/domain.hpp"
@@ -55,6 +56,9 @@ struct BndInfo {
   TE topo_idx[3]{TE::CC, TE::CC, TE::CC};
   SpatiallyMaskedIndexer6D idxer[3];
   forest::LogicalCoordinateTransformation lcoord_trans;
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  geometry::PhysicalPeriodicImage physical_image;
+#endif
 
   // Number of points contained in this boundary region
   KOKKOS_FORCEINLINE_FUNCTION

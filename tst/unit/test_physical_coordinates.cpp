@@ -13,6 +13,7 @@
 #include "application_input.hpp"
 #include "coordinates/physical_coordinates.hpp"
 #include "mesh/mesh.hpp"
+#include "mesh/mesh_refinement.hpp"
 #include "mesh/mesh_rezone.hpp"
 #include "parameter_input.hpp"
 
@@ -568,5 +569,207 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
     const auto remapped = totals();
     for (int n = 0; n < initial.size(); ++n)
       CHECK(remapped[n] == Approx(initial[n]).epsilon(1e-6));
+  }
+}
+
+TEST_CASE("AMR transfers and synchronizes warped physical vertices",
+          "[geometry][px-amr][MPI]") {
+  if (Globals::nranks > 2 || !IsCoord<UniformCartesian>()) return;
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true, {2, 1, 1});
+  pin.SetString("parthenon/mesh", "refinement", "adaptive");
+  pin.SetInteger("parthenon/mesh", "numlevel", 3);
+  pin.SetInteger("parthenon/mesh", "derefine_count", 1);
+  // The second-level block starts on an odd parent-cell index in x2.
+  pin.SetInteger("parthenon/mesh", "nx2", 6);
+  pin.SetInteger("parthenon/meshblock", "nx2", 6);
+  Packages_t packages;
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+  auto warp = KOKKOS_LAMBDA(Real x, Real y, Real z) {
+    return Point{x + Real{0.25} * y * z, y + Real{0.125} * x * z,
+                 z + Real{0.125} * x * y};
+  };
+  for (const auto &block : mesh.block_list) {
+    auto px = GetPhysicalCoordinates(*block).nodes;
+    const auto coords = block->coords;
+    const Kokkos::MDRangePolicy<Kokkos::Rank<3>> vertices(
+        {0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)});
+    Kokkos::parallel_for(
+        "Set warped root AMR vertices", vertices, KOKKOS_LAMBDA(int k, int j, int i) {
+          const auto p =
+              warp(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j), coords.Xf<X3DIR>(k));
+          for (int d = 0; d < 3; ++d)
+            px(d, k, j, i) = p[d];
+        });
+  }
+  mesh.Initialize(false, &pin, &app);
+
+  auto expected = [&](Real x, Real y, Real z) {
+    const Point reference{8 * (x - 1), 12 * (y - Real{0.25}), 4 * (z - Real{0.5})};
+    const Point base{std::floor(reference[0]), std::floor(reference[1]),
+                     std::floor(reference[2])};
+    const auto parent = LoadCell<3>(
+        [&](int k, int j, int i) {
+          return warp(1 + Real{0.125} * (base[0] + i), Real{0.25} + (base[1] + j) / 12,
+                      Real{0.5} + Real{0.25} * (base[2] + k));
+        },
+        0, 0, 0);
+    return MapCellPoint(parent, reference - base);
+  };
+
+  auto verify = [&]() {
+    Real volume = 0;
+    for (const auto &block : mesh.block_list) {
+      auto view = GetPhysicalCoordinates(*block);
+      const auto px = view.nodes.GetHostMirrorAndCopy();
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+      // Include the first x ghost plane on both sides as well as shared and hanging
+      // nodes.
+      for (int k = kb.s; k <= kb.e + 1; ++k) {
+        for (int j = jb.s; j <= jb.e + 1; ++j) {
+          for (int i = ib.s - 1; i <= ib.e + 2; ++i) {
+            const auto point =
+                expected(block->coords.Xf<X1DIR>(i), block->coords.Xf<X2DIR>(j),
+                         block->coords.Xf<X3DIR>(k));
+            // The physical boundary extension is linear from the last interior segment.
+            // In the warped chart these particular boundary x segments are straight.
+            for (int d = 0; d < 3; ++d)
+              CHECK(px(d, k, j, i) == Approx(point[d]).margin(2e-6));
+          }
+        }
+      }
+
+      Kokkos::View<Real, DevMemSpace> block_volume("AMR physical volume");
+      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
+                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+      Kokkos::parallel_reduce(
+          "Measure px AMR volume", cells,
+          KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
+            sum += view.Cell<3>(k, j, i).measure;
+          },
+          block_volume);
+      volume += Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), block_volume)();
+    }
+#ifdef MPI_PARALLEL
+    PARTHENON_MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, &volume, 1, MPI_PARTHENON_REAL,
+                                      MPI_SUM, MPI_COMM_WORLD));
+#endif
+    return volume;
+  };
+
+  const Real initial_volume = verify();
+  for (auto &block : mesh.block_list)
+    block->pmr->SetRefinement(block->block_size.xmin(X1DIR) < Real{1.5} ? AmrTag::refine
+                                                                        : AmrTag::same);
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  REQUIRE(mesh.nbtotal == 9);
+  CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+
+  for (auto &block : mesh.block_list) {
+    const auto [x, y, z] = block->loc.GetLocationInParent();
+    const bool selected =
+        block->loc.level() > mesh.GetRootLevel() && x == 0 && y == 1 && z == 0;
+    block->pmr->SetRefinement(selected ? AmrTag::refine : AmrTag::same);
+  }
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  REQUIRE(mesh.nbtotal == 16);
+  CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+
+  for (auto &block : mesh.block_list) {
+    const bool deepest = block->loc.level() == mesh.GetRootLevel() + 2;
+    block->pmr->SetRefinement(deepest ? AmrTag::derefine : AmrTag::same);
+  }
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  REQUIRE(mesh.nbtotal == 9);
+  CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+
+  for (auto &block : mesh.block_list)
+    block->pmr->SetRefinement(AmrTag::derefine);
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  REQUIRE(mesh.nbtotal == 2);
+  CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+}
+
+TEST_CASE("Static px refinement preserves root simplex geometry",
+          "[geometry][px-amr][MPI]") {
+  if (Globals::nranks > 2) return;
+  const GhostCells ghosts;
+  const int ndim = GENERATE(1, 2, 3);
+  ParameterInput base_pin, fine_pin;
+  for (auto *pin : {&base_pin, &fine_pin}) {
+    LoadInput(*pin, true, {2, 1, 1});
+    for (int d = ndim + 1; d <= 3; ++d) {
+      pin->SetInteger("parthenon/mesh", "nx" + std::to_string(d), 1);
+      pin->SetInteger("parthenon/meshblock", "nx" + std::to_string(d), 1);
+    }
+    if constexpr (IsCoord<UniformCartesian>()) {
+      pin->SetString("parthenon/mesh", "ix1_bc", "periodic");
+      pin->SetString("parthenon/mesh", "ox1_bc", "periodic");
+    } else if (ndim == 3) {
+      pin->SetString("parthenon/mesh", "ix3_bc", "periodic");
+      pin->SetString("parthenon/mesh", "ox3_bc", "periodic");
+    }
+  }
+  fine_pin.SetString("parthenon/mesh", "refinement", "static");
+  constexpr char region[] = "parthenon/static_refinement0";
+  fine_pin.SetInteger(region, "level", 1);
+  fine_pin.SetReal(region, "x1min", 1.01);
+  fine_pin.SetReal(region, "x1max", 1.49);
+  fine_pin.SetReal(region, "x2min", 0.25);
+  fine_pin.SetReal(region, "x2max", 0.75);
+  fine_pin.SetReal(region, "x3min", 0.5);
+  fine_pin.SetReal(region, "x3max", 1.5);
+
+  Packages_t packages;
+  ApplicationInput app;
+  Mesh root(&base_pin, &app, packages, 0);
+  Mesh refined(&fine_pin, &app, packages, 0);
+  REQUIRE(refined.nbtotal > root.nbtotal);
+  refined.Initialize(false, &fine_pin, &app);
+
+  auto measure = [ndim](const Mesh &mesh) {
+    Real result = 0;
+    for (const auto &block : mesh.block_list) {
+      const auto view = GetPhysicalCoordinates(*block);
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+      Real block_measure = 0;
+      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
+                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+      Kokkos::parallel_reduce(
+          "Measure static px cells", cells,
+          KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
+            if (ndim == 3)
+              sum += view.Cell<3>(k, j, i).measure;
+            else if (ndim == 2)
+              sum += view.Cell<2>(k, j, i).measure;
+            else
+              sum += view.Cell<1>(k, j, i).measure;
+          },
+          block_measure);
+      result += block_measure;
+    }
+#ifdef MPI_PARALLEL
+    PARTHENON_MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, &result, 1, MPI_PARTHENON_REAL,
+                                      MPI_SUM, MPI_COMM_WORLD));
+#endif
+    return result;
+  };
+  CHECK(measure(refined) == Approx(measure(root)).epsilon(1e-6));
+  if constexpr (IsCoord<UniformCartesian>()) {
+    for (const auto &block : refined.block_list) {
+      auto view = GetPhysicalCoordinates(*block);
+      const auto px = view.nodes.GetHostMirrorAndCopy();
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::entire, TE::NN);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
+      for (int i = ib.s; i <= ib.e; ++i)
+        CHECK(px(0, kb.s, jb.s, i) == Approx(block->coords.Xf<X1DIR>(i)).margin(2e-6));
+    }
   }
 }

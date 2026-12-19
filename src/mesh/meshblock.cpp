@@ -151,7 +151,7 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
   auto &real_container = meshblock_data.Add("base", shared_from_this());
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
   if (packages.AllPackages().count(geometry::physical_coordinates_package) != 0) {
-    geometry::InitializePhysicalCoordinates(*this);
+    geometry::InitializePhysicalCoordinates(*this, pin);
   }
 #endif
 

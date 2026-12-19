@@ -17,6 +17,7 @@
 #include "bvals/boundary_conditions.hpp"
 #include "bvals/boundary_conditions_generic.hpp"
 #include "bvals/neighbor_block.hpp"
+#include "coordinates/physical_coordinates.hpp"
 #include "defs.hpp"
 #include "interface/meshblock_data.hpp"
 #include "mesh/domain.hpp"
@@ -50,6 +51,14 @@ TaskStatus ApplyBoundaryConditionsOnCoarseOrFine(std::shared_ptr<MeshBlockData<R
       pmesh->forest.GetTreePtr(pmb->loc.tree())->UserBoundaryFunctions;
   for (int i = 0; i < BOUNDARY_NFACES; i++) {
     if (DoPhysicalBoundary_(pmb->boundary_flag[i], static_cast<BoundaryFace>(i), ndim)) {
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+      if (pmesh->multilevel &&
+          pmesh->packages.AllPackages().count(geometry::physical_coordinates_package) &&
+          rc->HasVariable(geometry::physical_coordinates_field)) {
+        geometry::FillPhysicalCoordinateBoundary(*pmb, static_cast<BoundaryFace>(i),
+                                                 coarse);
+      }
+#endif
       PARTHENON_DEBUG_REQUIRE(tree_bnd_func[i] != nullptr,
                               "boundary function must not be null");
       tree_bnd_func[i](rc, coarse);

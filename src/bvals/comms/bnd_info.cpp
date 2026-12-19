@@ -175,7 +175,12 @@ BndInfo BndInfo::GetSendBndInfo(MeshBlock *pmb, const NeighborBlock &nb,
   // parent or daughter block of pmb), and change the IndexRangeType
   // accordingly
   if (nb.offsets.IsCell()) idx_range_type = IndexRangeType::InteriorSend;
-  return BndInfo(pmb, nb, v, buf, idx_range_type);
+  BndInfo out(pmb, nb, v, buf, idx_range_type);
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  if (v->IsSet(Metadata::PhysicalCoordinates))
+    out.physical_image = geometry::GetPhysicalPeriodicImage(*pmb, nb);
+#endif
+  return out;
 }
 
 BndInfo BndInfo::GetSetBndInfo(MeshBlock *pmb, const NeighborBlock &nb,

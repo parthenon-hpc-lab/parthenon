@@ -7,15 +7,20 @@
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 
+#include <cmath>
+#include <cstdint>
 #include <memory>
 #include <type_traits>
 #include <vector>
 
 #include <Kokkos_MathematicalFunctions.hpp>
 
+#include "bvals/neighbor_block.hpp"
 #include "coordinates/coordinates.hpp"
+#include "coordinates/physical_coordinate_refinement.hpp"
 #include "interface/packages.hpp"
 #include "interface/state_descriptor.hpp"
+#include "mesh/mesh.hpp"
 #include "mesh/meshblock.hpp"
 #include "parameter_input.hpp"
 #include "utils/error_checking.hpp"
@@ -23,23 +28,34 @@
 namespace parthenon::geometry {
 
 Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *pin,
-                                   bool multilevel) {
+                                   bool multilevel, bool multigrid) {
   constexpr char block[] = "parthenon/mesh";
   constexpr char parameter[] = "physical_coordinates";
   if (!pin->DoesParameterExist(block, parameter) || !pin->GetBoolean(block, parameter))
     return packages;
 
-  PARTHENON_REQUIRE_THROWS(!multilevel,
-                           "physical_coordinates currently requires a single mesh level");
+  PARTHENON_REQUIRE_THROWS(
+      !multigrid, "Multigrid geometry transfer for physical coordinates is pending");
   auto pkg = std::make_shared<StateDescriptor>(physical_coordinates_package);
-  pkg->AddField(
-      physical_coordinates_field,
-      Metadata({Metadata::Node, Metadata::Derived, Metadata::OneCopy, Metadata::Restart,
-                Metadata::CoordinatesVec, Metadata::ForceRemeshComm},
-               std::vector<int>{3}));
+  Metadata position({Metadata::Node, Metadata::Derived, Metadata::OneCopy,
+                     Metadata::Restart, Metadata::CoordinatesVec,
+                     Metadata::ForceRemeshComm, Metadata::PhysicalCoordinates},
+                    std::vector<int>{3});
+  if (multilevel) {
+    position.Set(Metadata::FillGhost);
+    position.RegisterRefinementOps<detail::CopyCoincidentVertex<false>,
+                                   detail::CopyCoincidentVertex<true>,
+                                   detail::ProlongatePhysicalVertex>();
+  }
+  pkg->AddField(physical_coordinates_field, position);
   bool save_corner_mass = false;
   for (const auto &[name, package] : packages.AllPackages()) {
     for (const auto &[id, md] : package->AllFields()) {
+      PARTHENON_REQUIRE_THROWS(
+          !multilevel ||
+              !md.AnyFlagsSet(Metadata::RemapExtensive, Metadata::RemapVolumeWeighted,
+                              Metadata::RemapMassWeighted, Metadata::RemapDensity),
+          "AMR transfer for geometry-weighted remap fields is pending");
       save_corner_mass |= md.AllFlagsSet(Metadata::Node, Metadata::RemapMassWeighted);
     }
   }
@@ -56,8 +72,13 @@ Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *p
 PhysicalCoordinatesView GetPhysicalCoordinates(MeshBlock &block) {
   // The cylindrical chart orders its axes (r, z, phi).
   constexpr Real handedness = IsCoord<UniformCylindrical>() ? -1 : 1;
+  const auto &bounds = block.cellbounds;
   return {block.meshblock_data.Get()->GetVarPtr(physical_coordinates_field)->data,
-          handedness};
+          handedness,
+          {bounds.GetBoundsI(IndexDomain::interior).s,
+           bounds.GetBoundsJ(IndexDomain::interior).s,
+           bounds.GetBoundsK(IndexDomain::interior).s},
+          block.loc.level() > block.pmy_mesh->GetRootLevel()};
 }
 
 namespace {
@@ -79,9 +100,35 @@ KOKKOS_INLINE_FUNCTION Point CartesianNode(const Coordinates &coords, int k, int
 }
 } // namespace
 
-void InitializePhysicalCoordinates(MeshBlock &block) {
-  const auto px = GetPhysicalCoordinates(block).nodes;
-  const auto coords = block.coords;
+void InitializePhysicalCoordinates(MeshBlock &block, ParameterInput *pin) {
+  auto &position = *block.meshblock_data.Get()->GetVarPtr(physical_coordinates_field);
+  const auto px = position.data;
+  const auto &mesh = *block.pmy_mesh;
+  const int level = block.loc.level() - mesh.GetRootLevel();
+  if (level > 1) {
+    int corner = 0;
+    for (int d = 0; d < mesh.ndim; ++d) {
+      const auto dir = static_cast<CoordinateDirection>(d + 1);
+      const int offset = (block.loc.l(d) & 1) * (block.block_size.nx(dir) / 2);
+      corner |= (offset & 1) << d;
+    }
+    position.coarse_s.coordinate_parent_corner = corner;
+  }
+  const auto ancestor = level > 0 ? block.loc.GetParent(level) : block.loc;
+  const Coordinates_t coords =
+      level > 0 ? Coordinates_t(mesh.GetBlockSize(ancestor), pin) : block.coords;
+  const int ndim = mesh.ndim;
+  // A static fine leaf starts in the same piecewise-affine chart it would inherit
+  // if its root-level ancestor were refined during a run.
+  const Real scale = std::ldexp(Real{1}, -level);
+  const auto bits = level < 64 ? (std::uint64_t{1} << level) - 1 : ~std::uint64_t{0};
+  Point offset{};
+  for (int d = 0; d < ndim; ++d) {
+    const auto dir = static_cast<CoordinateDirection>(d + 1);
+    const auto child = static_cast<std::uint64_t>(block.loc.l(d)) & bits;
+    offset[d] = scale * static_cast<Real>(child) * block.block_size.nx(dir);
+  }
+  const auto start = block.coords.GetStartIndex();
   const auto ib =
       block.cellbounds.GetBoundsI(IndexDomain::entire, TopologicalElement::NN);
   const auto jb =
@@ -91,11 +138,93 @@ void InitializePhysicalCoordinates(MeshBlock &block) {
   par_for(
       DEFAULT_LOOP_PATTERN, "Initialize physical vertices", DevExecSpace(), kb.s, kb.e,
       jb.s, jb.e, ib.s, ib.e, KOKKOS_LAMBDA(int k, int j, int i) {
-        const auto point = CartesianNode(coords, k, j, i);
+        Point point;
+        if (level == 0) {
+          point = CartesianNode(coords, k, j, i);
+        } else {
+          const int idx[]{i, j, k};
+          int base[3]{};
+          Point local{};
+          for (int d = 0; d < ndim; ++d) {
+            const Real x = offset[d] + scale * (idx[d] - start[d]);
+            const Real whole = Kokkos::floor(x);
+            base[d] = start[d] + static_cast<int>(whole);
+            local[d] = x - whole;
+          }
+          auto node = [&](int ak, int aj, int ai) {
+            return CartesianNode(coords, ak, aj, ai);
+          };
+          if (ndim == 3) {
+            point = MapCellPoint(LoadCell<3>(node, base[2], base[1], base[0]), local);
+          } else if (ndim == 2) {
+            point = MapCellPoint(LoadCell<2>(node, base[2], base[1], base[0]), local);
+          } else {
+            point = MapCellPoint(LoadCell<1>(node, base[2], base[1], base[0]), local);
+          }
+        }
         for (int d = 0; d < 3; ++d)
           px(d, k, j, i) = point[d];
       });
   Kokkos::fence("Make physical vertices available to initialization callbacks");
+}
+
+PhysicalPeriodicImage GetPhysicalPeriodicImage(const MeshBlock &block,
+                                               const NeighborBlock &neighbor) {
+  PhysicalPeriodicImage image;
+  Point shift{};
+  const auto &domain = block.pmy_mesh->mesh_size;
+  const auto offsets = static_cast<std::array<int, 3>>(neighbor.offsets);
+  for (int d = 0; d < 3; ++d) {
+    if (offsets[d] == 0 ||
+        block.boundary_flag[2 * d + (offsets[d] > 0)] != BoundaryFlag::periodic)
+      continue;
+    const auto dir = static_cast<CoordinateDirection>(d + 1);
+    shift[d] = -offsets[d] * (domain.xmax(dir) - domain.xmin(dir));
+    image.wrapped = true;
+  }
+  if constexpr (IsCoord<UniformCartesian>()) {
+    image.shift = shift;
+  } else {
+    PARTHENON_REQUIRE_THROWS(shift[0] == 0,
+                             "The radial chart direction has no periodic image");
+    if constexpr (IsCoord<UniformCylindrical>()) {
+      image.shift[2] = shift[1];
+    } else {
+      PARTHENON_REQUIRE_THROWS(shift[1] == 0,
+                               "The spherical polar direction has no periodic image");
+    }
+    image.cosine = std::cos(shift[2]);
+    image.sine = std::sin(shift[2]);
+  }
+  return image;
+}
+
+void FillPhysicalCoordinateBoundary(MeshBlock &block, BoundaryFace face, bool coarse) {
+  const auto var = block.meshblock_data.Get()->GetVarPtr(physical_coordinates_field);
+  const auto px = coarse ? var->coarse_s : var->data;
+  const auto &bounds = coarse ? block.c_cellbounds : block.cellbounds;
+  constexpr auto node = TopologicalElement::NN;
+  const int axis = static_cast<int>(face) / 2;
+  const bool upper = static_cast<int>(face) % 2 != 0;
+  const int inward = upper ? -1 : 1;
+  const auto interior = axis == 0   ? bounds.GetBoundsI(IndexDomain::interior, node)
+                        : axis == 1 ? bounds.GetBoundsJ(IndexDomain::interior, node)
+                                    : bounds.GetBoundsK(IndexDomain::interior, node);
+  const int wall = upper ? interior.e : interior.s;
+  const IndexDomain domain =
+      axis == 0   ? (upper ? IndexDomain::outer_x1 : IndexDomain::inner_x1)
+      : axis == 1 ? (upper ? IndexDomain::outer_x2 : IndexDomain::inner_x2)
+                  : (upper ? IndexDomain::outer_x3 : IndexDomain::inner_x3);
+  block.par_for_bndry(
+      "Extend the physical mesh boundary", IndexRange{0, 2}, domain, node, coarse, false,
+      KOKKOS_LAMBDA(int n, int k, int j, int i) {
+        const int di = axis == 0, dj = axis == 1, dk = axis == 2;
+        const int offset = di * i + dj * j + dk * k - wall;
+        const int wk = k - dk * offset, wj = j - dj * offset, wi = i - di * offset;
+        const Real at_wall = px(n, wk, wj, wi);
+        const Real inside = px(n, wk + dk * inward, wj + dj * inward, wi + di * inward);
+        px(n, k, j, i) = at_wall + (offset * inward) * (inside - at_wall);
+      });
 }
 
 } // namespace parthenon::geometry

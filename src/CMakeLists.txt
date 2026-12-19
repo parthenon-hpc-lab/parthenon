@@ -137,6 +137,7 @@ add_library(parthenon
   coordinates/coordinates.hpp
   coordinates/physical_coordinates.cpp
   coordinates/physical_coordinates.hpp
+  coordinates/physical_coordinate_refinement.hpp
   coordinates/simplex_geometry.hpp
   coordinates/swept_geometry.hpp
   coordinates/uniform_cartesian.hpp

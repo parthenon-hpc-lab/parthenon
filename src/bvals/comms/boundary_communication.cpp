@@ -155,8 +155,24 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
                 Real *var = &bnd_info(b).var(iel, t, u, v, k, j, i);
                 Real *buf = &bnd_info(b).buf(idx * Ni + idx_offset);
 
-                Kokkos::parallel_for(Kokkos::ThreadVectorRange<>(team_member, Ni),
-                                     [&](int m) { buf[m] = var[m]; });
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+                const auto &image = bnd_info(b).physical_image;
+                if (image.wrapped) {
+                  const auto &positions = bnd_info(b).var;
+                  const int kk = k, jj = j, ii = i, component = v;
+                  Kokkos::parallel_for(
+                      Kokkos::ThreadVectorRange<>(team_member, Ni), [&](int m) {
+                        const geometry::Point point{positions(0, kk, jj, ii + m),
+                                                    positions(1, kk, jj, ii + m),
+                                                    positions(2, kk, jj, ii + m)};
+                        buf[m] = image(point)[component];
+                      });
+                } else
+#endif
+                {
+                  Kokkos::parallel_for(Kokkos::ThreadVectorRange<>(team_member, Ni),
+                                       [&](int m) { buf[m] = var[m]; });
+                }
 
                 bool mnon_zero = false;
                 Kokkos::parallel_reduce(

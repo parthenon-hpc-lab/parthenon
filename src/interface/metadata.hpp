@@ -44,7 +44,9 @@
   /** remap the variable's mass-weighted average */                                      \
   PARTHENON_INTERNAL_FOR_FLAG(RemapMassWeighted)                                         \
   /** remap a mass density and use it as the weight for mass-weighted variables */        \
-  PARTHENON_INTERNAL_FOR_FLAG(RemapDensity)
+  PARTHENON_INTERNAL_FOR_FLAG(RemapDensity)                                              \
+  /** mesh-owned positions with geometric boundary conditions */                         \
+  PARTHENON_INTERNAL_FOR_FLAG(PhysicalCoordinates)
 #else
 #define PARTHENON_INTERNAL_FOREACH_REMAP_FLAG
 #endif

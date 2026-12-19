@@ -63,6 +63,11 @@ struct VariableState : public empty_state_t {
   int sparse_id;
   int vector_component = NODIR;
   bool initialized = true;
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  bool physical_coordinates = false;
+  // First-cell corner parity for a px coarse buffer with inherited fan centers.
+  int coordinate_parent_corner = -1;
+#endif
 
   int t{-1};
   int u{-1};

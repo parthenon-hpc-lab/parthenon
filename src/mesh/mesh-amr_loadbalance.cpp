@@ -39,6 +39,7 @@
 #include "parthenon_mpi.hpp"
 
 #include "bvals/boundary_conditions.hpp"
+#include "coordinates/physical_coordinates.hpp"
 #include "defs.hpp"
 #include "globals.hpp"
 #include "interface/update.hpp"
@@ -896,20 +897,48 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
 
     // Prolongate blocks that had a coarse buffer filled (i.e. c2f blocks)
     ProResCache_t prolongation_cache;
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    const bool geometry_amr = multilevel &&
+                              packages.AllPackages().count(geometry::physical_coordinates_package);
+    ProResCache_t physical_prolongation_cache;
+    int nphysical = 0;
+#else
+    constexpr bool geometry_amr = false;
+#endif
     int nprolong = 0;
     for (int nn = nbs; nn <= nbe; nn++) {
       int on = newtoold[nn];
       auto pmb = FindMeshBlock(nn);
-      if (newloc[nn].level() > loclist[on].level()) nprolong += pmb->vars_cc_.size();
+      if (newloc[nn].level() > loclist[on].level()) {
+        nprolong += pmb->vars_cc_.size();
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+        if (geometry_amr) ++nphysical;
+#endif
+      }
     }
-    if (nprolong > 0) {
-      prolongation_cache.Initialize(nprolong, resolved_packages.get());
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    nprolong -= nphysical;
+    if (nphysical > 0)
+      physical_prolongation_cache.Initialize(nphysical, resolved_packages.get());
+    int iphysical = 0;
+#endif
+    if (nprolong > 0) prolongation_cache.Initialize(nprolong, resolved_packages.get());
+    if (nprolong > 0 || geometry_amr) {
       int iprolong = 0;
       for (int nn = nbs; nn <= nbe; nn++) {
         int on = newtoold[nn];
         if (newloc[nn].level() > loclist[on].level()) {
           auto pmb = FindMeshBlock(nn);
           for (auto &var : pmb->vars_cc_) {
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+            if (var->IsSet(Metadata::PhysicalCoordinates)) {
+              physical_prolongation_cache.RegisterRegionHost(
+                  iphysical++,
+                  ProResInfo::GetInteriorProlongate(pmb.get(), NeighborBlock(), var),
+                  var.get(), resolved_packages.get());
+              continue;
+            }
+#endif
             prolongation_cache.RegisterRegionHost(
                 iprolong++,
                 ProResInfo::GetInteriorProlongate(pmb.get(), NeighborBlock(), var),
@@ -918,6 +947,21 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
         }
         prolongation_cache.CopyToDevice();
       }
+    }
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (nphysical > 0) {
+      // Finish the new geometry before sending any of its shared vertices. Later
+      // exchange gives ownership to existing fine blocks at old/new interfaces.
+      physical_prolongation_cache.CopyToDevice();
+      refinement::ProlongateShared(resolved_packages.get(), physical_prolongation_cache,
+                                   block_list[0]->cellbounds,
+                                   block_list[0]->c_cellbounds);
+      refinement::ProlongateInternal(resolved_packages.get(), physical_prolongation_cache,
+                                     block_list[0]->cellbounds,
+                                     block_list[0]->c_cellbounds);
+    }
+#endif
+    if (nprolong > 0) {
       refinement::ProlongateShared(resolved_packages.get(), prolongation_cache,
                                    block_list[0]->cellbounds,
                                    block_list[0]->c_cellbounds);
@@ -947,19 +991,25 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
           MPI_Waitall(send_reqs.size(), send_reqs.data(), MPI_STATUSES_IGNORE));
 #endif
     // init meshblock data
-    for (auto &pmb : block_list) {
-      if (pmb->InitMeshBlockUserData != nullptr) {
-        pmb->InitMeshBlockUserData(pmb.get(), pin);
+    auto initialize_block_data = [&]() {
+      for (auto &pmb : block_list) {
+        if (pmb->InitMeshBlockUserData != nullptr) {
+          pmb->InitMeshBlockUserData(pmb.get(), pin);
+        }
       }
-    }
+    };
+    if (!geometry_amr) initialize_block_data();
 
     // Find the non-cell centered fields that are communicated
     Metadata::FlagCollection fc;
     fc.TakeUnion(Metadata::Face, Metadata::Edge, Metadata::Node);
     fc.TakeIntersection(Metadata::FillGhost);
     std::vector<std::string> noncc_names = GetVariableNames(fc);
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (geometry_amr) std::erase(noncc_names, geometry::physical_coordinates_field);
+#endif
 
-    if (noncc_names.size() > 0) {
+    if (!noncc_names.empty() || geometry_amr) {
       // A block newly refined and prolongated may have neighbors which were
       // already refined to the new level.
       // If so, the prolongated versions of shared elements will not reflect
@@ -972,6 +1022,11 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
                             newly_refined);
       SetGMGNeighbors();
       BuildTagMapAndBoundaryBuffers();
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+      if (geometry_amr) CommunicatePhysicalCoordinates();
+#endif
+    }
+    if (!noncc_names.empty()) {
       std::string noncc = "mesh_internal_noncc";
       for (auto &partition : GetDefaultBlockPartitions()) {
         auto &md = mesh_data.Add("base", partition);
@@ -996,7 +1051,8 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     SetGMGNeighbors();
     // Ownership does not impact anything about the buffers, so we don't need to
     // rebuild them if they were built above
-    if (noncc_names.size() == 0) BuildTagMapAndBoundaryBuffers();
+    if (noncc_names.empty() && !geometry_amr) BuildTagMapAndBoundaryBuffers();
+    if (geometry_amr) initialize_block_data();
 
     // Call to fill ghosts with real data and fill derived quantities
     PreCommFillDerived();

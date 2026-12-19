@@ -87,6 +87,10 @@ if (PARTHENON_ENABLE_PHYSICAL_COORDINATES AND ENABLE_MPI)
     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
       $<TARGET_FILE:unit_tests> ${MPIEXEC_POSTFLAGS} "[remap-seam],[remap-nodal]")
   set_tests_properties(mesh_rezone_two_ranks PROPERTIES LABELS "unit" PROCESSORS 2)
+  add_test(NAME mesh_px_amr_two_ranks
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+      $<TARGET_FILE:unit_tests> ${MPIEXEC_POSTFLAGS} "[px-amr]")
+  set_tests_properties(mesh_px_amr_two_ranks PROPERTIES LABELS "unit" PROCESSORS 2)
 endif()
 if (PARTHENON_ENABLE_RAW_OPENMP)
   catch_discover_tests(

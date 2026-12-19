@@ -87,7 +87,7 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
           "parthenon/mesh", "do_coalesced_comms", false,
           "Use coalesced MPI messages for inter-block communication")},
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
-      packages(geometry::WithPhysicalCoordinates(packages, pin, multilevel)),
+      packages(geometry::WithPhysicalCoordinates(packages, pin, multilevel, multigrid)),
       resolved_packages(ResolvePackages(this->packages)),
 #else
       packages(packages), resolved_packages(ResolvePackages(packages)),
@@ -250,6 +250,21 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
   SetBCNames_(pin);
   mesh_bcs = GetBCsFromNames_(mesh_bc_names);
   ndim = (mesh_size.nx(X3DIR) > 1) ? 3 : ((mesh_size.nx(X2DIR) > 1) ? 2 : 1);
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  if (multilevel && this->packages.AllPackages().count(geometry::physical_coordinates_package)) {
+    const auto periodic = [&](BoundaryFace lo, BoundaryFace hi) {
+      return mesh_bcs[lo] == BoundaryFlag::periodic || mesh_bcs[hi] == BoundaryFlag::periodic;
+    };
+    if constexpr (!IsCoord<UniformCartesian>()) {
+      PARTHENON_REQUIRE_THROWS(!periodic(inner_x1, outer_x1),
+                               "The radial chart direction has no periodic image");
+    }
+    if constexpr (IsCoord<UniformSpherical>()) {
+      PARTHENON_REQUIRE_THROWS(ndim < 2 || !periodic(inner_x2, outer_x2),
+                               "The spherical polar direction has no periodic image");
+    }
+  }
+#endif
 
   // Load balancing flag and parameters
   forest = forest::Forest::HyperRectangular(mesh_size, base_block_size, mesh_bcs);
@@ -277,6 +292,12 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
 Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
            forest::ForestDefinition &forest_def)
     : Mesh(pin, app_in, packages, base_constructor_selector_t()) {
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  PARTHENON_REQUIRE_THROWS(
+      !multilevel ||
+          !this->packages.AllPackages().count(geometry::physical_coordinates_package),
+      "Physical coordinate AMR requires an aligned hyperrectangular forest");
+#endif
   mesh_size =
       RegionSize({0, 0, 0}, {1, 1, 0}, {1, 1, 1}, {1, 1, 1}, {false, false, true});
 
@@ -726,6 +747,41 @@ void Mesh::CommunicateBoundaries(std::string md_name,
                     "Boundary communication called internal by mesh failed.");
 }
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+void Mesh::CommunicatePhysicalCoordinates() {
+  if (block_list.empty()) return;
+  TaskCollection tc;
+  const auto partitions = GetDefaultBlockPartitions();
+  auto &region = tc.AddRegion(partitions.size());
+  const std::vector<std::string> fields{geometry::physical_coordinates_field};
+  const BValOnMDFunc_t fill_geometry = [](std::shared_ptr<MeshData<Real>> &md,
+                                          bool coarse) {
+    for (int b = 0; b < md->NumBlocks(); ++b) {
+      auto *block = md->GetBlockData(b)->GetBlockPointer();
+      if (coarse && !block->HasCoarserNeighbors()) continue;
+      for (int f = 0; f < 2 * block->pmy_mesh->ndim; ++f) {
+        const auto flag = block->boundary_flag[f];
+        if (flag != BoundaryFlag::block && flag != BoundaryFlag::periodic &&
+            flag != BoundaryFlag::undef) {
+          geometry::FillPhysicalCoordinateBoundary(*block, static_cast<BoundaryFace>(f),
+                                                   coarse);
+        }
+      }
+    }
+    return TaskStatus::complete;
+  };
+  for (int p = 0; p < partitions.size(); ++p) {
+    auto &base = mesh_data.Add("base", partitions[p]);
+    auto &coords =
+        mesh_data.AddShallow("mesh_internal_physical_coordinates", base, fields);
+    AddBoundaryExchangeTasks(TaskID(0), region[p], coords, multilevel, fill_geometry);
+  }
+  PARTHENON_REQUIRE(tc.Execute(task_collection_timeout_in_seconds) ==
+                        TaskListStatus::complete,
+                    "Physical coordinate boundary exchange failed");
+}
+#endif
+
 void Mesh::PreCommFillDerived() {
   const int nmb = GetNumMeshBlocksThisRank(Globals::my_rank);
   // Pre comm fill derived
@@ -777,6 +833,14 @@ void Mesh::Initialize(bool init_problem, ParameterInput *pin, ApplicationInput *
         pmb->InitMeshBlockUserData(pmb, pin);
       }
     }
+
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (multilevel &&
+        packages.AllPackages().count(geometry::physical_coordinates_package)) {
+      BuildTagMapAndBoundaryBuffers();
+      CommunicatePhysicalCoordinates();
+    }
+#endif
 
     // problem generator
     if (init_problem) {

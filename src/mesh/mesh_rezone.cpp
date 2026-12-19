@@ -661,8 +661,8 @@ void Commit(BlockRezone &block) {
 
 bool RezoneBlockInterior(MeshBlockData<Real> &state, const Array &proposed_nodes) {
   auto &block = *state.GetBlockPointer();
-  PARTHENON_REQUIRE_THROWS(block.pmy_mesh->ndim == 3,
-                           "Interior rezoning requires 3D cells");
+  PARTHENON_REQUIRE_THROWS(block.pmy_mesh->ndim == 3 && !block.pmy_mesh->multilevel,
+                           "Interior rezoning requires a single 3D mesh level");
   const auto old = GetPhysicalCoordinates(block);
   PARTHENON_REQUIRE_THROWS(IndependentLayout(old.nodes, proposed_nodes),
                            "Proposed vertices require independent storage matching px");

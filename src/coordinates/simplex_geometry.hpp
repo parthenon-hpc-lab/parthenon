@@ -109,6 +109,48 @@ KOKKOS_INLINE_FUNCTION CellVertices<Dim> LoadCell(const GetNode &node, int k, in
   return cell;
 }
 
+// Map a point in the unit logical cell through the segment, triangle, or tetrahedron
+// containing it. The largest centered logical component chooses the boundary face.
+template <int Dim>
+KOKKOS_INLINE_FUNCTION Point MapCellPoint(const CellVertices<Dim> &cell,
+                                          const Point &logical) {
+  if constexpr (Dim == 1) {
+    return cell.vertices[0] + logical[0] * (cell.vertices[1] - cell.vertices[0]);
+  } else {
+    const Point center = Mean(cell.vertices);
+    Point x{};
+    int face_axis = 0;
+    for (int d = 0; d < Dim; ++d) {
+      x[d] = 2 * logical[d] - 1;
+      if (Kokkos::abs(x[d]) > Kokkos::abs(x[face_axis])) face_axis = d;
+    }
+    const int side = x[face_axis] >= 0;
+    const int face_bit = side << face_axis;
+    const Real face_radius = Kokkos::abs(x[face_axis]);
+    int u = (face_axis + 1) % Dim;
+    if constexpr (Dim == 2) {
+      return center +
+             (Real{0.5} * (face_radius - x[u])) * (cell.vertices[face_bit] - center) +
+             (Real{0.5} * (face_radius + x[u])) *
+                 (cell.vertices[face_bit | (1 << u)] - center);
+    } else {
+      int v = (face_axis + 2) % Dim;
+      if (Kokkos::abs(x[v]) > Kokkos::abs(x[u])) {
+        const int previous_u = u;
+        u = v;
+        v = previous_u;
+      }
+      const int edge_bits = face_bit | ((x[u] >= 0) << u);
+      const Real edge_radius = Kokkos::abs(x[u]);
+      return center +
+             (face_radius - edge_radius) * (Mean(cell.Face(face_axis, side)) - center) +
+             (Real{0.5} * (edge_radius - x[v])) * (cell.vertices[edge_bits] - center) +
+             (Real{0.5} * (edge_radius + x[v])) *
+                 (cell.vertices[edge_bits | (1 << v)] - center);
+    }
+  }
+}
+
 // The doubled logical lattice contains parent vertices, edge midpoints, face centers,
 // and the cell center. All of these are vertices of the parent's simplex map or lie on
 // its edges. With the child fan centers below, every child simplex lies in one parent

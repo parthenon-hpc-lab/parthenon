@@ -505,6 +505,9 @@ class Mesh {
   void BuildTagMapAndBoundaryBuffers();
   void CommunicateBoundaries(std::string md_name = "base",
                              const std::vector<std::string> &fields = {});
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  void CommunicatePhysicalCoordinates();
+#endif
   void PreCommFillDerived();
   void FillDerived();
 
