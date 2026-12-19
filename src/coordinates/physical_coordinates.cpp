@@ -273,6 +273,15 @@ PhysicalPeriodicImage GetPhysicalPeriodicImage(const MeshBlock &block,
   return image;
 }
 
+bool ExtrapolateMultigridPhysicalHalo(const MeshBlock &block, const NeighborBlock &nb) {
+  if (nb.loc.level() == block.loc.level()) return false;
+  for (int d = 0; d < block.pmy_mesh->ndim; ++d) {
+    const auto dir = static_cast<CoordinateDirection>(d + 1);
+    if ((block.block_size.nx(dir) | nb.block_size.nx(dir)) & 1) return true;
+  }
+  return false;
+}
+
 void FillPhysicalCoordinateBoundary(MeshBlock &block, BoundaryFace face, bool coarse) {
   const auto var = block.meshblock_data.Get()->GetVarPtr(physical_coordinates_field);
   const auto px = coarse ? var->coarse_s : var->data;

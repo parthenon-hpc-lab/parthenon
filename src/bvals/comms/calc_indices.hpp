@@ -159,7 +159,39 @@ CalcIndices(const NeighborBlock &nb, const BlockInfo &binfo, const Field &v,
   const bool missing_last_face =
       (!v->IsSet(Metadata::Cell)) && v->IsSet(Metadata::CellMemAligned);
   std::array<int, 3> s, e;
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  const bool restrict_positions =
+      v->IsSet(Metadata::PhysicalCoordinates) && nb.loc.level() != loc.level() &&
+      nb.offsets.IsCell() &&
+      ((ir_type == IndexRangeType::InteriorSend && nb_is_coarser) ||
+       (ir_type == IndexRangeType::InteriorRecv && nb_is_finer));
+  std::array<int, 3> interior_vertex_edges{};
+#endif
   for (int dir = 0; dir < 3; ++dir) {
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (restrict_positions && not_symmetry[dir]) {
+      // A daughter with an odd cell count ends halfway across a parent cell.
+      // Restrict only vertices that coincide with the parent lattice.
+      const int ncell = binfo.block_size.nx(static_cast<CoordinateDirection>(dir + 1));
+      s[dir] = bounds[dir].s;
+      e[dir] = bounds[dir].e;
+      if (ir_type == IndexRangeType::InteriorSend) {
+        const int parity = (loc.l(dir) & 1) * (ncell & 1);
+        e[dir] = s[dir] + (ncell - parity) / 2;
+      } else {
+        const bool upper = nb.origin_loc.l(dir) & 1;
+        if (upper) {
+          s[dir] += (ncell + 1) / 2;
+        } else {
+          e[dir] = s[dir] + ncell / 2;
+        }
+        // The odd-count endpoint adjacent to a daughter boundary lies in the
+        // sender interior and belongs to that sender.
+        if (ncell & 1) interior_vertex_edges[dir] = upper ? 1 : -1;
+      }
+      continue;
+    }
+#endif
     if (block_offset[dir] == 0) {
       s[dir] = bounds[dir].s;
       e[dir] = bounds[dir].e;
@@ -248,7 +280,16 @@ CalcIndices(const NeighborBlock &nb, const BlockInfo &binfo, const Field &v,
   } else if (ir_type == IndexRangeType::InteriorRecv) {
     // Also need to set ownership when a parent block receives from a daughter
     // block during multigrid operations
-    owns = GetIndexRangeMaskFromOwnership(el, nb.ownership, 0, 0, 0);
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (restrict_positions) {
+      owns = GetIndexRangeMaskFromOwnership(el, nb.ownership, interior_vertex_edges[0],
+                                            interior_vertex_edges[1],
+                                            interior_vertex_edges[2]);
+    } else
+#endif
+    {
+      owns = GetIndexRangeMaskFromOwnership(el, nb.ownership, 0, 0, 0);
+    }
   }
   return SpatiallyMaskedIndexer6D(owns, {0, tensor_shape[0] - 1},
                                   {0, tensor_shape[1] - 1}, {0, tensor_shape[2] - 1},

@@ -764,8 +764,23 @@ TaskStatus FillPhysicalGeometryBoundaries(std::shared_ptr<MeshData<Real>> &md,
         continue;
       }
     }
+    std::array<bool, BOUNDARY_NFACES> extend{};
+    if (md->grid.IsMultigrid() && !coarse) {
+      const bool composite = md->grid.type() == GridType::two_level_composite;
+      const int level = md->grid.logical_level();
+      const auto &neighbors = !composite   ? block->GetNeighbors()
+                              : block->loc.level() == level
+                                  ? block->GetGMGSameNeighbors()
+                                  : block->GetGMGCompositeFinerNeighbors();
+      // With odd cell counts, a daughter boundary can cut a coarse cell in half.
+      // Extrapolate a geometry halo from the local vertices on that level.
+      for (const auto &nb : neighbors) {
+        if (nb.offsets.IsFace() && geometry::ExtrapolateMultigridPhysicalHalo(*block, nb))
+          extend[nb.offsets.Face()] = true;
+      }
+    }
     for (int f = 0; f < 2 * block->pmy_mesh->ndim; ++f) {
-      if (block->boundary_flag[f] == BoundaryFlag::user)
+      if (block->boundary_flag[f] == BoundaryFlag::user || extend[f])
         geometry::FillPhysicalCoordinateBoundary(*block, static_cast<BoundaryFace>(f),
                                                  coarse);
     }

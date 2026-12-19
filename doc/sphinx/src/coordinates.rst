@@ -107,7 +107,9 @@ With ``parthenon/mesh/multigrid = true``, Parthenon copies coincident vertices
 from each finer grid and exchanges geometry halos on the resulting coarse grids.
 This covers both in-block coarsening and coarsening across AMR blocks. Coarse
 cell, face, and edge measures come from the coarse vertices, so they describe
-the coarse mesh even when it approximates a curved fine surface. The hierarchy
+the coarse mesh even when it approximates a curved fine surface. On grids with
+odd block cell counts, Parthenon extrapolates geometry halos at coarse/fine
+interfaces from each block's current vertices. The hierarchy
 refreshes after initialization, AMR, and a successful rezone. Call
 ``Mesh::CommunicatePhysicalCoordinates()`` before solving after direct edits to
 ``px``.
@@ -123,7 +125,9 @@ apply the physical face measures and cell volumes through ``PhysicalFlux``.
 ``LogicalPoint<Dim>`` inverts that map for a point in a candidate cell.
 ``Swarm::GetPhysicalParticleLocator()`` provides a device-side lookup for Cartesian
 particle positions within the swarm's current block. Pass the particle's previous
-cell as a hint to avoid searching the block.
+cell as a hint to avoid searching the block. Use this lookup in custom kernels
+that take Cartesian positions. ``SwarmDeviceContext::Xtoijk`` takes logical
+coordinates.
 
 Set ``Metadata::PhysicalParticles`` on a swarm to store its ``x``, ``y``, and
 ``z`` positions in Cartesian physical space. The standard swarm tasks use the

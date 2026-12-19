@@ -138,18 +138,17 @@ inline void ForEachBoundary(std::shared_ptr<MD> &md, F func) {
         }
       } else if constexpr (bound == BoundaryType::gmg_same) {
         if (v->IsSet(Metadata::FillGhost)) {
-          if (md->grid.type() == GridType::two_level_composite) {
-            for (auto &nb : gmg_same) {
-              if (pmb->loc.level() == fine_level || nb.loc.level() == fine_level) {
-                if (func_caller(func, pmb, rc, nb, v) == LoopControl::break_out) {
-                  return;
-                }
-              }
-            }
-          } else {
-            for (auto &nb : pmb->GetNeighbors()) {
-              if (func_caller(func, pmb, rc, nb, v) == LoopControl::break_out) return;
-            }
+          const bool composite = md->grid.type() == GridType::two_level_composite;
+          for (auto &nb : composite ? gmg_same : pmb->GetNeighbors()) {
+            if (composite && pmb->loc.level() != fine_level &&
+                nb.loc.level() != fine_level)
+              continue;
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+            if (v->IsSet(Metadata::PhysicalCoordinates) &&
+                geometry::ExtrapolateMultigridPhysicalHalo(*pmb, nb))
+              continue;
+#endif
+            if (func_caller(func, pmb, rc, nb, v) == LoopControl::break_out) return;
           }
         }
       } else {

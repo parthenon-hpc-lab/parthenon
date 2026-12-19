@@ -256,6 +256,15 @@ ProResInfo ProResInfo::GetInteriorRestrict(MeshBlock *pmb, const NeighborBlock &
   if (!out.allocated) return out;
 
   if (NeighborIsCoarser(pmb, nb)) {
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (v->IsSet(Metadata::PhysicalCoordinates) && nb.loc.level() < pmb->loc.level()) {
+      for (int d = 0; d < pmb->pmy_mesh->ndim; ++d) {
+        const auto dir = static_cast<CoordinateDirection>(d + 1);
+        const int parity = (pmb->loc.l(d) & 1) * (pmb->block_size.nx(dir) & 1);
+        out.coarse.coordinate_restriction_offset |= parity << d;
+      }
+    }
+#endif
     for (auto el : v->GetTopologicalElements()) {
       out.IncludeTopoEl(el) = true;
       out.idxer[static_cast<int>(el)] =

@@ -67,6 +67,8 @@ struct VariableState : public empty_state_t {
   bool physical_coordinates = false;
   // First-cell corner parity for a px coarse buffer with inherited fan centers.
   int coordinate_parent_corner = -1;
+  // Fine vertex parity for coincident vertices during GMG tree restriction.
+  int coordinate_restriction_offset = 0;
 #endif
 
   int t{-1};

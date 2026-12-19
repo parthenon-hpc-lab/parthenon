@@ -69,7 +69,9 @@ struct CopyCoincidentVertex {
     const int fj = Dim >= 2 ? (j - cjb.s) * 2 + jb.s : jb.s;
     const int fk = Dim == 3 ? (k - ckb.s) * 2 + kb.s : kb.s;
     if constexpr (Restrict) {
-      (*coarse)(l, m, n, k, j, i) = (*fine)(l, m, n, fk, fj, fi);
+      const int offset = coarse->coordinate_restriction_offset;
+      (*coarse)(l, m, n, k, j, i) = (*fine)(l, m, n, fk + ((offset >> 2) & 1),
+                                            fj + ((offset >> 1) & 1), fi + (offset & 1));
     } else {
       (*fine)(l, m, n, fk, fj, fi) = (*coarse)(l, m, n, k, j, i);
     }

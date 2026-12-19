@@ -1513,7 +1513,7 @@ TEST_CASE("Multigrid inherits the current physical vertices from the leaf mesh",
   pin.SetBoolean("parthenon/mesh", "multigrid", true);
   pin.SetString("parthenon/mesh", "refinement", "static");
   pin.SetInteger("parthenon/mesh", "numlevel", 2);
-  pin.SetInteger("parthenon/mesh", "base_block_coarsenings", GENERATE(0, 1));
+  pin.SetInteger("parthenon/mesh", "base_block_coarsenings", GENERATE(0, 1, 2));
   pin.SetInteger("parthenon/static_refinement0", "level", 1);
   pin.SetReal("parthenon/static_refinement0", "x1min", 1.05);
   pin.SetReal("parthenon/static_refinement0", "x1max", 1.45);
@@ -1561,6 +1561,16 @@ TEST_CASE("Multigrid inherits the current physical vertices from the leaf mesh",
           const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior, TE::NN);
           const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
           const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
+          Kokkos::Array<bool, BOUNDARY_NFACES> extrapolated{};
+          const auto &neighbors = md->grid.type() == GridType::leaf
+                                      ? block->GetNeighbors()
+                                  : block->loc.level() == md->grid.logical_level()
+                                      ? block->GetGMGSameNeighbors()
+                                      : block->GetGMGCompositeFinerNeighbors();
+          for (const auto &nb : neighbors) {
+            if (nb.offsets.IsFace() && ExtrapolateMultigridPhysicalHalo(*block, nb))
+              extrapolated[nb.offsets.Face()] = true;
+          }
           Real error = 0;
           Kokkos::parallel_reduce(
               "Check current physical coordinates on a multigrid level",
@@ -1570,6 +1580,21 @@ TEST_CASE("Multigrid inherits the current physical vertices from the leaf mesh",
                 const auto expected = chart(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j),
                                             coords.Xf<X3DIR>(k), shear);
                 max_error = Kokkos::max(max_error, Norm(geom(k, j, i) - expected));
+                const int index[] = {i, j, k};
+                const IndexRange nodes[] = {ib, jb, kb};
+                for (int d = 0; d < 3; ++d) {
+                  for (int upper = 0; upper < 2; ++upper) {
+                    const int wall = upper ? nodes[d].e : nodes[d].s;
+                    if (!extrapolated[2 * d + upper] || index[d] != wall) continue;
+                    const int offset = upper ? 1 : -1;
+                    const int gi = i + (d == 0) * offset;
+                    const int gj = j + (d == 1) * offset;
+                    const int gk = k + (d == 2) * offset;
+                    const auto ghost = chart(coords.Xf<X1DIR>(gi), coords.Xf<X2DIR>(gj),
+                                             coords.Xf<X3DIR>(gk), shear);
+                    max_error = Kokkos::max(max_error, Norm(geom(gk, gj, gi) - ghost));
+                  }
+                }
                 if (i < ib.e && j < jb.e && k < kb.e) {
                   const Real volume =
                       coords.Dx<X1DIR>() * coords.Dx<X2DIR>() * coords.Dx<X3DIR>();
@@ -1588,15 +1613,18 @@ TEST_CASE("Multigrid inherits the current physical vertices from the leaf mesh",
 
 TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
           "[geometry][px-amr][MPI]") {
-  if (Globals::nranks > 2 || !IsCoord<UniformCartesian>()) return;
+  if (Globals::nranks > 2) return;
   const GhostCells ghosts;
   ParameterInput pin;
   LoadInput(pin, true, {2, 1, 1});
   pin.SetString("parthenon/mesh", "refinement", "adaptive");
   pin.SetInteger("parthenon/mesh", "numlevel", 2);
   pin.SetInteger("parthenon/mesh", "derefine_count", 1);
-  pin.SetString("parthenon/mesh", "ix1_bc", "periodic");
-  pin.SetString("parthenon/mesh", "ox1_bc", "periodic");
+  constexpr bool periodic = IsCoord<UniformCartesian>();
+  if constexpr (periodic) {
+    pin.SetString("parthenon/mesh", "ix1_bc", "periodic");
+    pin.SetString("parthenon/mesh", "ox1_bc", "periodic");
+  }
   Packages_t packages;
   auto pkg = std::make_shared<StateDescriptor>("physical_swarm_test");
   pkg->AddSwarm("tracers", Metadata({Metadata::Swarm, Metadata::PhysicalParticles}));
@@ -1606,6 +1634,10 @@ TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
   Mesh mesh(&pin, &app, packages, 0);
   mesh.Initialize(false, &pin, &app);
   constexpr Real shear = Real{0.75};
+  auto chart = KOKKOS_LAMBDA(Real x, Real y, Real z) {
+    if constexpr (IsCoord<UniformCylindrical>()) return Point{x + shear * y, z, y};
+    return Point{x + shear * y, y, z};
+  };
   for (auto &block : mesh.block_list) {
     const auto coords = block->coords;
     const auto px = GetPhysicalCoordinates(*block).nodes;
@@ -1614,9 +1646,10 @@ TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
         Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
             {0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)}),
         KOKKOS_LAMBDA(int k, int j, int i) {
-          px(0, k, j, i) = coords.Xf<X1DIR>(i) + shear * coords.Xf<X2DIR>(j);
-          px(1, k, j, i) = coords.Xf<X2DIR>(j);
-          px(2, k, j, i) = coords.Xf<X3DIR>(k);
+          const auto p =
+              chart(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j), coords.Xf<X3DIR>(k));
+          for (int d = 0; d < 3; ++d)
+            px(d, k, j, i) = p[d];
         });
   }
   mesh.CommunicatePhysicalCoordinates();
@@ -1634,9 +1667,10 @@ TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
     Kokkos::parallel_for(
         "Add a test particle", 1, KOKKOS_LAMBDA(int) {
           const int n = slot.GetNewParticleIndex(0);
-          x(n) = x_logical + shear * y;
-          py(n) = y;
-          pz(n) = z;
+          const auto p = chart(x_logical, y, z);
+          x(n) = p[0];
+          py(n) = p[1];
+          pz(n) = p[2];
           marker(n) = marker_offset + id;
         });
     Kokkos::fence();
@@ -1666,7 +1700,9 @@ TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
       swarm->SortParticlesByCell();
       auto marker = swarm->Get<int>("marker").Get().GetHostMirrorAndCopy();
       auto x = swarm->Get<Real>(swarm_position::x::name()).Get().GetHostMirrorAndCopy();
-      auto y = swarm->Get<Real>(swarm_position::y::name()).Get().GetHostMirrorAndCopy();
+      const auto transverse = IsCoord<UniformCylindrical>() ? swarm_position::z::name()
+                                                            : swarm_position::y::name();
+      const auto y = swarm->Get<Real>(transverse).Get().GetHostMirrorAndCopy();
       const auto mask = swarm->GetMask().GetHostMirrorAndCopy();
       for (int n = 0; n <= swarm->GetMaxActiveIndex(); ++n) {
         if (!mask(n)) continue;
@@ -1689,7 +1725,7 @@ TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
     const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
     if (block->coords.Xf<X1DIR>(ib.s) == 1) {
       add(block, 0, final_x[0], Real{0.61}, Real{0.87});
-      add(block, 1, final_x[1] - 1, Real{0.44}, Real{0.79});
+      add(block, 1, final_x[1] - (periodic ? 1 : 0), Real{0.44}, Real{0.79});
       add(block, 4, Real{1.15}, Real{0.20}, Real{0.83});
     }
   }

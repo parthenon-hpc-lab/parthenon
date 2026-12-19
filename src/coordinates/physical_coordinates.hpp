@@ -116,6 +116,8 @@ bool CanCoarsenPhysicalCoordinates(MeshBlock &block);
 void InitializePhysicalCoordinates(MeshBlock &block, ParameterInput *pin);
 void SetPhysicalCoordinateParentCorner(MeshBlock &block);
 void FillPhysicalCoordinateBoundary(MeshBlock &block, BoundaryFace face, bool coarse);
+bool ExtrapolateMultigridPhysicalHalo(const MeshBlock &block,
+                                      const NeighborBlock &neighbor);
 PhysicalPeriodicImage GetPhysicalPeriodicImage(const MeshBlock &block,
                                                const NeighborBlock &neighbor);
 
