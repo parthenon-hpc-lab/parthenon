@@ -1242,6 +1242,50 @@ TEST_CASE("Nodal sums include only coincident vertices across AMR interfaces",
   }
 }
 
+TEST_CASE("AMR coarsens hanging vertices moved within a planar face",
+          "[geometry][px-amr][MPI]") {
+  if (Globals::nranks > 2 || !IsCoord<UniformCartesian>()) return;
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true, {2, 1, 1});
+  pin.SetString("parthenon/mesh", "refinement", "adaptive");
+  pin.SetInteger("parthenon/mesh", "numlevel", 2);
+  pin.SetInteger("parthenon/mesh", "derefine_count", 1);
+  Packages_t packages;
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+  mesh.Initialize(false, &pin, &app);
+  for (auto &block : mesh.block_list)
+    block->pmr->SetRefinement(block->block_size.xmin(X1DIR) < Real{1.5} ? AmrTag::refine
+                                                                        : AmrTag::same);
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  REQUIRE(mesh.nbtotal == 9);
+  for (auto &block : mesh.block_list) {
+    if (block->loc.level() == mesh.GetRootLevel() ||
+        block->loc.GetLocationInParent() != std::array{0, 0, 0})
+      continue;
+    const auto view = GetPhysicalCoordinates(*block);
+    const auto [i, j, k] = view.interior_start;
+    const auto px = view.nodes;
+    const auto move = [&](Real delta_x, Real delta_z) {
+      Kokkos::parallel_for(
+          "Move a vertex in the physical boundary fan", 1, KOKKOS_LAMBDA(int) {
+            px(0, k, j + 1, i + 1) += delta_x;
+            px(2, k, j + 1, i + 1) += delta_z;
+          });
+    };
+    move(Real{0.01}, 0);
+    CHECK(CanCoarsenPhysicalCoordinates(*block));
+    move(0, Real{0.01});
+    CHECK_FALSE(CanCoarsenPhysicalCoordinates(*block));
+    move(0, Real{-0.01});
+  }
+  for (auto &block : mesh.block_list)
+    block->pmr->SetRefinement(AmrTag::derefine);
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  CHECK(mesh.nbtotal == 2);
+}
+
 TEST_CASE("Static px refinement preserves root simplex geometry",
           "[geometry][px-amr][MPI]") {
   if (Globals::nranks > 2) return;

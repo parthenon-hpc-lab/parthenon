@@ -111,9 +111,10 @@ cell as a hint to avoid searching the block.
 
 Physical vertices can be carried through static and adaptive refinement on aligned
 blocks. A refined block inherits the parent simplex map, and derefinement injects
-coincident vertices. Derefinement is deferred if dropping a hanging vertex would
-change the inherited subdivision of a coarse cell surface or a lower-dimensional
-cell. The geometry exchange synchronizes shared vertices and fills
+coincident vertices. Derefinement allows tangential motion of hanging vertices
+within an unchanged planar face or straight edge. It is deferred when removing
+a hanging vertex would change the represented surface. The geometry exchange
+synchronizes shared vertices and fills
 coarse/fine ghosts before the derived-field update. Static refined meshes start
 from the root-level chart sampled through the same simplex map. Refined-cell
 geometry uses the inherited fan centers to preserve the parent's shape under
