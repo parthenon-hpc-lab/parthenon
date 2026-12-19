@@ -1,0 +1,199 @@
+//========================================================================================
+// Parthenon performance portable AMR framework
+// Copyright(C) 2026 The Parthenon collaboration
+// Licensed under the 3-clause BSD License, see LICENSE file for details
+//========================================================================================
+#ifndef COORDINATES_SIMPLEX_GEOMETRY_HPP_
+#define COORDINATES_SIMPLEX_GEOMETRY_HPP_
+
+#include <cstddef>
+
+#include <Kokkos_Array.hpp>
+#include <Kokkos_Macros.hpp>
+#include <Kokkos_MathematicalFunctions.hpp>
+
+#include "basic_types.hpp"
+
+namespace parthenon::geometry {
+
+using Point = Kokkos::Array<Real, 3>;
+
+KOKKOS_INLINE_FUNCTION Point operator+(const Point &a, const Point &b) {
+  return {a[0] + b[0], a[1] + b[1], a[2] + b[2]};
+}
+
+KOKKOS_INLINE_FUNCTION Point operator-(const Point &a, const Point &b) {
+  return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+KOKKOS_INLINE_FUNCTION Point operator*(Real scale, const Point &p) {
+  return {scale * p[0], scale * p[1], scale * p[2]};
+}
+
+KOKKOS_INLINE_FUNCTION Real Dot(const Point &a, const Point &b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+KOKKOS_INLINE_FUNCTION Point Cross(const Point &a, const Point &b) {
+  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+          a[0] * b[1] - a[1] * b[0]};
+}
+
+KOKKOS_INLINE_FUNCTION Real Norm(const Point &v) { return Kokkos::sqrt(Dot(v, v)); }
+
+template <std::size_t N>
+KOKKOS_INLINE_FUNCTION Point Mean(const Kokkos::Array<Point, N> &points) {
+  const Point origin = points[0];
+  Point offset{};
+  for (std::size_t n = 1; n < N; ++n)
+    offset = offset + (points[n] - origin);
+  return origin + (Real{1} / N) * offset;
+}
+
+struct ElementGeometry {
+  Real measure = 0;
+  Point centroid{};
+};
+
+struct CellGeometry : ElementGeometry {
+  // In 3D a negative simplex measure identifies a locally inverted fan.
+  // In 2D the orientation is relative to the cell's area vector.
+  Real min_signed_simplex_measure = 0;
+};
+
+struct FaceGeometry : ElementGeometry {
+  Point area_vector{};
+};
+
+KOKKOS_INLINE_FUNCTION ElementGeometry MeasureEdge(const Point &a, const Point &b) {
+  return {Norm(b - a), a + Real{0.5} * (b - a)};
+}
+
+// Vertex bits select the upper node in each logical direction, fastest direction first.
+template <int Dim>
+struct CellVertices {
+  static_assert(Dim >= 1 && Dim <= 3);
+  Kokkos::Array<Point, 1 << Dim> vertices{};
+
+  // In 3D the vertices are counterclockwise as seen from outside the cell.
+  // In 2D the edge runs counterclockwise around the cell.
+  KOKKOS_INLINE_FUNCTION Kokkos::Array<Point, 1 << (Dim - 1)> Face(int axis,
+                                                                   int side) const {
+    const int base = side << axis;
+    if constexpr (Dim == 1) {
+      return {vertices[base]};
+    } else if constexpr (Dim == 2) {
+      const int offset = 1 << (1 - axis);
+      if (side != axis) return {vertices[base], vertices[base | offset]};
+      return {vertices[base | offset], vertices[base]};
+    } else {
+      const int u = 1 << ((axis + 1) % 3);
+      const int v = 1 << ((axis + 2) % 3);
+      if (side) {
+        return {vertices[base], vertices[base | u], vertices[base | u | v],
+                vertices[base | v]};
+      }
+      return {vertices[base], vertices[base | v], vertices[base | u | v],
+              vertices[base | u]};
+    }
+  }
+};
+
+template <int Dim, typename GetNode>
+KOKKOS_INLINE_FUNCTION CellVertices<Dim> LoadCell(const GetNode &node, int k, int j,
+                                                  int i) {
+  CellVertices<Dim> cell;
+  for (int v = 0; v < (1 << Dim); ++v) {
+    cell.vertices[v] = node(k + ((v >> 2) & 1), j + ((v >> 1) & 1), i + (v & 1));
+  }
+  return cell;
+}
+
+template <typename Visit>
+KOKKOS_INLINE_FUNCTION void ForEachFaceTriangle(const Kokkos::Array<Point, 4> &face,
+                                                const Point &center, const Visit &visit) {
+  for (int e = 0; e < 4; ++e)
+    visit(center, face[e], face[(e + 1) % 4]);
+}
+
+KOKKOS_INLINE_FUNCTION FaceGeometry MeasureFace(const Kokkos::Array<Point, 4> &face,
+                                                const Point &center) {
+  FaceGeometry result;
+  Point moment{};
+  ForEachFaceTriangle(face, center, [&](const Point &c, const Point &a, const Point &b) {
+    const Point area = Real{0.5} * Cross(a - c, b - c);
+    const Real measure = Norm(area);
+    result.area_vector = result.area_vector + area;
+    result.measure += measure;
+    moment = moment + (measure / 3) * ((a - c) + (b - c));
+  });
+  result.centroid =
+      result.measure > 0 ? center + (Real{1} / result.measure) * moment : center;
+  return result;
+}
+
+// The fan points are supplied explicitly so a refined cell can inherit the
+// reference-space centers of the parent's piecewise-affine map.
+template <int Dim>
+KOKKOS_INLINE_FUNCTION CellGeometry
+MeasureCell(const CellVertices<Dim> &cell, const Point &center,
+            const Kokkos::Array<Point, 2 * Dim> &face_centers) {
+  if constexpr (Dim == 1) {
+    const auto edge = MeasureEdge(cell.vertices[0], cell.vertices[1]);
+    return {edge, edge.measure};
+  } else {
+    CellGeometry result;
+    Point moment{};
+    Point normal{};
+    if constexpr (Dim == 2) {
+      normal =
+          Cross(cell.vertices[3] - cell.vertices[0], cell.vertices[2] - cell.vertices[1]);
+    }
+    bool first = true;
+    auto add = [&](Real measure, const Point &simplex_centroid_offset) {
+      if (first || measure < result.min_signed_simplex_measure)
+        result.min_signed_simplex_measure = measure;
+      first = false;
+      result.measure += measure;
+      moment = moment + measure * simplex_centroid_offset;
+    };
+    for (int axis = 0; axis < Dim; ++axis) {
+      for (int side = 0; side < 2; ++side) {
+        const auto face = cell.Face(axis, side);
+        if constexpr (Dim == 2) {
+          const Point a = face[0] - center;
+          const Point b = face[1] - center;
+          const Point area = Real{0.5} * Cross(a, b);
+          const Real orientation = Dot(area, normal);
+          const Real measure = orientation == 0 ? 0 : Norm(area);
+          add(orientation < 0 ? -measure : measure, (Real{1} / 3) * (a + b));
+        } else {
+          ForEachFaceTriangle(
+              face, face_centers[2 * axis + side],
+              [&](const Point &c, const Point &a, const Point &b) {
+                const Real measure = Dot(c - center, Cross(a - c, b - c)) / 6;
+                add(measure, Real{0.25} * ((c - center) + (a - center) + (b - center)));
+              });
+        }
+      }
+    }
+    result.centroid =
+        result.measure > 0 ? center + (Real{1} / result.measure) * moment : center;
+    return result;
+  }
+}
+
+template <int Dim>
+KOKKOS_INLINE_FUNCTION CellGeometry MeasureCell(const CellVertices<Dim> &cell) {
+  Kokkos::Array<Point, 2 * Dim> face_centers{};
+  if constexpr (Dim == 3) {
+    for (int axis = 0; axis < Dim; ++axis)
+      for (int side = 0; side < 2; ++side)
+        face_centers[2 * axis + side] = Mean(cell.Face(axis, side));
+  }
+  return MeasureCell(cell, Mean(cell.vertices), face_centers);
+}
+
+} // namespace parthenon::geometry
+
+#endif // COORDINATES_SIMPLEX_GEOMETRY_HPP_
