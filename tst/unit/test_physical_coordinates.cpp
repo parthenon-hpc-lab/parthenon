@@ -427,10 +427,22 @@ TEST_CASE("Mesh rezoning uses one owner at an eight-block corner",
 TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
           "[geometry][remap][MPI][remap-nodal]") {
   const int transverse_blocks = GENERATE(1, 2);
+  const bool refined = GENERATE(false, true);
   if (Globals::nranks > 2 * transverse_blocks * transverse_blocks) return;
   const GhostCells ghosts;
   ParameterInput pin;
   LoadInput(pin, true, {2, transverse_blocks, transverse_blocks});
+  if (refined) {
+    pin.SetString("parthenon/mesh", "refinement", "static");
+    constexpr char region[] = "parthenon/static_refinement0";
+    pin.SetInteger(region, "level", 1);
+    pin.SetReal(region, "x1min", 1);
+    pin.SetReal(region, "x1max", 2);
+    pin.SetReal(region, "x2min", 0.25);
+    pin.SetReal(region, "x2max", 0.75);
+    pin.SetReal(region, "x3min", 0.5);
+    pin.SetReal(region, "x3max", 1.5);
+  }
   Packages_t packages;
   auto pkg = std::make_shared<StateDescriptor>("nodal_remap_test");
   pkg->AddField("rho", Metadata({Metadata::Cell, Metadata::RemapDensity}));
@@ -442,6 +454,7 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
   packages.Add(pkg);
   ApplicationInput app;
   Mesh mesh(&pin, &app, packages, 0);
+  REQUIRE(mesh.nbtotal == (refined ? 8 : 1) * 2 * transverse_blocks * transverse_blocks);
 
   using Fields = Kokkos::Array<Real, 5>;
   std::vector<ParArrayND<Real, VariableState>> proposed;
@@ -513,12 +526,13 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
             }
             if (i > ib.e || j > jb.e || k > kb.e) continue;
             const auto cell = LoadCell<3>(node, k, j, i);
+            const int inherited = view.InheritedCorner<3>(k, j, i);
             Real cell_mass = 0;
             for (int b = 0; b < 8; ++b) {
               const int di = b & 1, dj = (b >> 1) & 1, dk = b >> 2;
               const Real weight = mass(fk + 2 * (k - kb.s) + dk, fj + 2 * (j - jb.s) + dj,
                                        fi + 2 * (i - ib.s) + di);
-              const auto child = CornerCell(cell, b);
+              const auto child = CornerCell(cell, b, inherited);
               const auto centers = CornerFanCenters(child, b);
               const Real volume =
                   MeasureCell(child, centers.cell, centers.faces, view.handedness)
@@ -527,9 +541,11 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
               local[2] += volume * volume_average(k + dk, j + dj, i + di);
               cell_mass += weight;
             }
-            CHECK(cell_mass ==
-                  Approx(MeasureCell(cell, view.handedness).measure * rho(k, j, i))
-                      .epsilon(1e-6));
+            const Real cell_volume =
+                inherited < 0
+                    ? MeasureCell(cell, view.handedness).measure
+                    : MeasureRefinedCell(cell, inherited, view.handedness).measure;
+            CHECK(cell_mass == Approx(cell_volume * rho(k, j, i)).epsilon(1e-6));
             local[3] += cell_mass;
             local[4] += cell_integral(k, j, i);
           }
@@ -558,6 +574,21 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
       const int seam = left ? ib.e + 1 : ib.s;
       const auto jb = bounds.GetBoundsJ(IndexDomain::interior);
       const auto kb = bounds.GetBoundsK(IndexDomain::interior);
+      if (refined) {
+        const auto coords = block.coords;
+        const auto moved = target;
+        Kokkos::parallel_for(
+            "Move refined nodal-remap seam",
+            Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
+                                                   {kb.e + 2, jb.e + 2, ib.e + 2}),
+            KOKKOS_LAMBDA(int k, int j, int i) {
+              if (coords.Xf<X1DIR>(i) == Real{1.5} && coords.Xf<X2DIR>(j) == Real{0.5} &&
+                  coords.Xf<X3DIR>(k) == Real{1}) {
+                moved(0, k, j, i) += shift;
+              }
+            });
+        continue;
+      }
       const int j = transverse_blocks == 1                                 ? jb.s + 1
                     : block.boundary_flag[outer_x2] == BoundaryFlag::block ? jb.e + 1
                                                                            : jb.s;

@@ -120,12 +120,24 @@ int RemapPolicyCount(const Metadata &md) {
          md.IsSet(Metadata::RemapMassWeighted) + md.IsSet(Metadata::RemapDensity);
 }
 
+bool IsAMRCornerStorage(const std::string &label, const Metadata &md) {
+  return md.IsSet(Metadata::Fine) &&
+         (label == rezone_corner_mass_field || label.starts_with(NodalCornerField("")));
+}
+
+PhysicalCoordinatesView WithPositions(PhysicalCoordinatesView view,
+                                      const Array &positions) {
+  view.nodes = positions;
+  return view;
+}
+
 std::vector<RemapField> GetRemapFields(const MeshBlockData<Real> &state, Array &density,
                                        bool allow_nodes) {
   std::vector<RemapField> fields;
   bool uses_mass = false;
   for (const auto &var : state.GetVariableVector()) {
     const auto &md = std::as_const(*var).metadata();
+    if (IsAMRCornerStorage(var->label(), md)) continue;
     const int policies = RemapPolicyCount(md);
     if (policies == 0) continue;
     PARTHENON_REQUIRE_THROWS(policies == 1, "A field must select one remap policy");
@@ -263,14 +275,17 @@ bool MeasureMotion(const PhysicalCoordinatesView &old,
           parent = mapping.Parent({k, j, i});
           corner = mapping.ChildBits({k, j, i});
         }
+        const int inherited = old.InheritedCorner<3>(parent[0], parent[1], parent[2]);
         auto a = LoadCell<3>(old, parent[0], parent[1], parent[2]);
         auto b = LoadCell<3>(proposed, parent[0], parent[1], parent[2]);
         if constexpr (Split) {
-          a = CornerCell(a, corner);
-          b = CornerCell(b, corner);
+          a = CornerCell(a, corner, inherited);
+          b = CornerCell(b, corner, inherited);
+        } else {
+          corner = inherited;
         }
-        const auto ca = Split ? CornerFanCenters(a, corner) : FanCenters(a);
-        const auto cb = Split ? CornerFanCenters(b, corner) : FanCenters(b);
+        const auto ca = corner < 0 ? FanCenters(a) : CornerFanCenters(a, corner);
+        const auto cb = corner < 0 ? FanCenters(b) : CornerFanCenters(b, corner);
         const auto before = MeasureCell(a, ca.cell, ca.faces, old.handedness);
         const auto after = MeasureCell(b, cb.cell, cb.faces, old.handedness);
         if (!(before.measure > 0 && after.measure > 0 &&
@@ -294,14 +309,14 @@ bool MeasureMotion(const PhysicalCoordinatesView &old,
             const auto f0 = PositiveFace(a, axis, 0);
             const auto f1 = PositiveFace(b, axis, 0);
             sweeps.positive_faces(axis, k - dk, j - dj, i - di) =
-                SweepFace(f0, f1, Split ? ca.faces[2 * axis] : Mean(f0),
-                          Split ? cb.faces[2 * axis] : Mean(f1), old.handedness);
+                SweepFace(f0, f1, corner >= 0 ? ca.faces[2 * axis] : Mean(f0),
+                          corner >= 0 ? cb.faces[2 * axis] : Mean(f1), old.handedness);
           }
           const auto f0 = PositiveFace(a, axis, 1);
           const auto f1 = PositiveFace(b, axis, 1);
           sweeps.positive_faces(axis, k, j, i) =
-              SweepFace(f0, f1, Split ? ca.faces[2 * axis + 1] : Mean(f0),
-                        Split ? cb.faces[2 * axis + 1] : Mean(f1), old.handedness);
+              SweepFace(f0, f1, corner >= 0 ? ca.faces[2 * axis + 1] : Mean(f0),
+                        corner >= 0 ? cb.faces[2 * axis + 1] : Mean(f1), old.handedness);
         }
       },
       invalid);
@@ -581,7 +596,7 @@ bool StageCornerRemap(const Mesh &mesh, detail::RezoneExchange &exchange,
     const auto &data = block.meshblock_data.Get();
     if (data->HasVariable(rezone_corner_mass_field))
       corner.saved_mass = data->GetVarPtr(rezone_corner_mass_field)->data;
-    const PhysicalCoordinatesView old{old_halo[b], base.old.handedness};
+    const auto old = WithPositions(base.old, old_halo[b]);
     accepted &= MeasureMotion<true>(old, base.proposed, corner.sweeps, corner.map);
   }
   if (!exchange.AllRanksAccept(accepted)) return false;
@@ -661,13 +676,13 @@ void Commit(BlockRezone &block) {
 
 bool RezoneBlockInterior(MeshBlockData<Real> &state, const Array &proposed_nodes) {
   auto &block = *state.GetBlockPointer();
-  PARTHENON_REQUIRE_THROWS(block.pmy_mesh->ndim == 3 && !block.pmy_mesh->multilevel,
-                           "Interior rezoning requires a single 3D mesh level");
+  PARTHENON_REQUIRE_THROWS(block.pmy_mesh->ndim == 3,
+                           "Interior rezoning requires a 3D leaf block");
   const auto old = GetPhysicalCoordinates(block);
   PARTHENON_REQUIRE_THROWS(IndependentLayout(old.nodes, proposed_nodes),
                            "Proposed vertices require independent storage matching px");
-  BlockRezone rezone{
-      old, {proposed_nodes, old.handedness}, AllocateSweeps(block.cellbounds, {})};
+  BlockRezone rezone{old, WithPositions(old, proposed_nodes),
+                     AllocateSweeps(block.cellbounds, {})};
   rezone.fields = GetRemapFields(state, rezone.density, false);
   if (!FixedVerticesValid(rezone.old, rezone.proposed, rezone.sweeps) ||
       !MeasureMotion(rezone.old, rezone.proposed, rezone.sweeps) ||
@@ -683,7 +698,7 @@ bool RezoneBlockInterior(MeshBlockData<Real> &state, const Array &proposed_nodes
 bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
                 const std::string &stage) {
   PARTHENON_REQUIRE_THROWS(
-      mesh.ndim == 3 && !mesh.multilevel && Globals::nghost >= 1 &&
+      mesh.ndim == 3 && Globals::nghost >= 1 &&
           mesh.packages.AllPackages().count(physical_coordinates_package) != 0,
       "Mesh rezoning requires px on a single 3D level with ghost cells");
   detail::RezoneExchange exchange(mesh);
@@ -695,7 +710,7 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
   std::vector<std::string> remap_labels;
   bool remap_nodes = false;
   for (const auto &[id, md] : mesh.resolved_packages->AllFields()) {
-    if (RemapPolicyCount(md) > 0) {
+    if (RemapPolicyCount(md) > 0 && !IsAMRCornerStorage(id.label(), md)) {
       remap_labels.push_back(id.label());
       remap_nodes |= md.IsSet(Metadata::Node);
     }
@@ -714,8 +729,7 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
     old_halo.push_back(Clone(old.nodes, "old rezone vertices"));
     new_halo.push_back(Clone(proposed_nodes[b], "proposed rezone vertices"));
     auto &rezone = blocks.emplace_back(
-        BlockRezone{old,
-                    {new_halo.back(), old.handedness},
+        BlockRezone{old, WithPositions(old, new_halo.back()),
                     AllocateSweeps(block.cellbounds, exchange.Faces(b))});
     try {
       rezone.fields =
@@ -743,7 +757,7 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
   std::vector<Array> volumes;
   for (int b = 0; b < blocks.size(); ++b) {
     auto &block = blocks[b];
-    const PhysicalCoordinatesView shared_old{old_halo[b], block.old.handedness};
+    const auto shared_old = WithPositions(block.old, old_halo[b]);
     accepted &= OldVerticesAgree(block.old, shared_old, block.sweeps);
     if (!remap_nodes) accepted &= MeasureMotion(shared_old, block.proposed, block.sweeps);
     volumes.push_back(block.sweeps.old_volume);
