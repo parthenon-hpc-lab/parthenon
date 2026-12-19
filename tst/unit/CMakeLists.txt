@@ -64,7 +64,7 @@ list(APPEND unit_tests_SOURCES
 )
 
 if (PARTHENON_ENABLE_PHYSICAL_COORDINATES)
-    list(APPEND unit_tests_SOURCES test_physical_coordinates.cpp)
+    list(APPEND unit_tests_SOURCES test_physical_coordinates.cpp test_physical_solver.cpp)
 endif()
 
 add_executable(unit_tests "${unit_tests_SOURCES}")

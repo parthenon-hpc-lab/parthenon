@@ -19,6 +19,8 @@
 namespace parthenon {
 class Mesh;
 class MeshBlock;
+template <typename T>
+class MeshData;
 class NeighborBlock;
 class Packages_t;
 class ParameterInput;
@@ -107,8 +109,12 @@ void TransferNodalAMR(Mesh &mesh, bool gather);
 Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *pin,
                                    bool multilevel, bool multigrid);
 PhysicalCoordinatesView GetPhysicalCoordinates(MeshBlock &block);
+// Device views indexed in the same block order as MeshData and its variable packs.
+ParArray1DRaw<PhysicalCoordinatesView>
+PackPhysicalCoordinates(const MeshData<Real> &mesh_data);
 bool CanCoarsenPhysicalCoordinates(MeshBlock &block);
 void InitializePhysicalCoordinates(MeshBlock &block, ParameterInput *pin);
+void SetPhysicalCoordinateParentCorner(MeshBlock &block);
 void FillPhysicalCoordinateBoundary(MeshBlock &block, BoundaryFace face, bool coarse);
 PhysicalPeriodicImage GetPhysicalPeriodicImage(const MeshBlock &block,
                                                const NeighborBlock &neighbor);

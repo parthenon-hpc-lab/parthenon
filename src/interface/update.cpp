@@ -109,12 +109,7 @@ void UpdatePhysicalFlux(MeshData<Real> *in, MeshData<Real> *out, Real gam0 = 0,
   if (vin.GetDim(4) == 0) return;
   const auto vout = out->PackVariables(flags);
   const int blocks = in->NumBlocks();
-  ParArray1DRaw<geometry::PhysicalCoordinatesView> coords(
-      ViewOfViewAlloc("flux geometry"), blocks);
-  auto host = create_view_of_view_mirror(coords);
-  for (int b = 0; b < blocks; ++b)
-    host(b) = geometry::GetPhysicalCoordinates(*in->GetBlockData(b)->GetBlockPointer());
-  Kokkos::deep_copy(coords, host);
+  const auto coords = geometry::PackPhysicalCoordinates(*in);
 
   constexpr auto interior = IndexDomain::interior;
   const auto ib = in->GetBoundsI(interior);

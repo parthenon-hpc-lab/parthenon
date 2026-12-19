@@ -39,6 +39,7 @@
 #include "parthenon_mpi.hpp"
 
 #include "bvals/boundary_conditions.hpp"
+#include "coordinates/physical_coordinates.hpp"
 #include "defs.hpp"
 #include "globals.hpp"
 #include "interface/update.hpp"
@@ -274,6 +275,22 @@ void Mesh::BuildGMGBlockLists(ParameterInput *pin, ApplicationInput *app_in) {
   for (auto &b : block_list)
     all_blocks[{b->loc, b->block_coarsenings}] = b;
 
+  auto make_block = [&](const LogicalLocation &loc, const GridIdentifier &grid) {
+    RegionSize block_size = GetDefaultBlockSize();
+    BoundaryFlag block_bcs[6];
+    SetBlockSizeAndBoundaries(loc, block_size, block_bcs, grid.block_coarsenings());
+    const int gid = forest.GetGid(loc, grid.block_coarsenings());
+    auto block = MeshBlock::Make(gid, -1, loc, block_size, block_bcs, this, pin, app_in,
+                                 packages, resolved_packages, gflag);
+    block->block_coarsenings = grid.block_coarsenings();
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (block->block_coarsenings > 0 &&
+        packages.AllPackages().count(geometry::physical_coordinates_package))
+      geometry::SetPhysicalCoordinateParentCorner(*block);
+#endif
+    return block;
+  };
+
   for (int gmg_level = GetGMGMaxLevel(); gmg_level >= GetGMGMinLevel(); --gmg_level) {
     auto grid = gmg_grids_[gmg_level];
     auto &cur_block_list = gmg_block_lists_[gmg_level];
@@ -298,15 +315,7 @@ void Mesh::BuildGMGBlockLists(ParameterInput *pin, ApplicationInput *app_in) {
               cur_block_list.push_back(all_blocks[{loc, grid.block_coarsenings()}]);
             } else {
               // Current block needs to be created
-              RegionSize block_size = GetDefaultBlockSize();
-              BoundaryFlag block_bcs[6];
-              SetBlockSizeAndBoundaries(loc, block_size, block_bcs,
-                                        grid.block_coarsenings());
-              const int gid = forest.GetGid(loc, grid.block_coarsenings());
-              auto new_block =
-                  MeshBlock::Make(gid, -1, loc, block_size, block_bcs, this, pin, app_in,
-                                  packages, resolved_packages, gflag);
-              new_block->block_coarsenings = grid.block_coarsenings();
+              auto new_block = make_block(loc, grid);
               cur_block_list.push_back(new_block);
               all_blocks[{loc, grid.block_coarsenings()}] = new_block;
             }
@@ -320,15 +329,7 @@ void Mesh::BuildGMGBlockLists(ParameterInput *pin, ApplicationInput *app_in) {
           cur_block_list.push_back(all_blocks[{plmb->loc, grid.block_coarsenings()}]);
         } else {
           // Current block needs to be created
-          RegionSize block_size = GetDefaultBlockSize();
-          BoundaryFlag block_bcs[6];
-          SetBlockSizeAndBoundaries(plmb->loc, block_size, block_bcs,
-                                    grid.block_coarsenings());
-          const int gid = forest.GetGid(plmb->loc, grid.block_coarsenings());
-          auto new_block =
-              MeshBlock::Make(gid, -1, plmb->loc, block_size, block_bcs, this, pin,
-                              app_in, packages, resolved_packages, gflag);
-          new_block->block_coarsenings = grid.block_coarsenings();
+          auto new_block = make_block(plmb->loc, grid);
           cur_block_list.push_back(new_block);
           all_blocks[{plmb->loc, grid.block_coarsenings()}] = new_block;
         }

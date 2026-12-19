@@ -140,7 +140,7 @@ class Mesh {
   int GetNumberOfMeshBlockCells() const;
   const RegionSize &GetDefaultBlockSize() const { return base_block_size; }
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
-  // Synchronize shared positions and update geometry halos on a multilevel px mesh.
+  // Synchronize px and refresh the geometry used by particles and multigrid solvers.
   void CommunicatePhysicalCoordinates();
   // Refresh the Cartesian particle locators after changes made directly to px.
   void RefreshPhysicalParticleNeighbors();
@@ -416,6 +416,9 @@ class Mesh {
   forest::Forest forest;
 
  private:
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  void CommunicateMultigridPhysicalCoordinates();
+#endif
   // data
   int root_level, max_level, current_level;
   int max_level_ref_; // the max level as interpreted by the input deck/user

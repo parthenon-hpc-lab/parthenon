@@ -103,6 +103,22 @@ use physical measures in the standard flux-divergence and flux-correction
 tasks when ``px`` is enabled. Flux correction averages the fine flux densities
 by the physical measures of the shared subfaces.
 
+With ``parthenon/mesh/multigrid = true``, Parthenon copies coincident vertices
+from each finer grid and exchanges geometry halos on the resulting coarse grids.
+This covers both in-block coarsening and coarsening across AMR blocks. Coarse
+cell, face, and edge measures come from the coarse vertices, so they describe
+the coarse mesh even when it approximates a curved fine surface. The hierarchy
+refreshes after initialization, AMR, and a successful rezone. Call
+``Mesh::CommunicatePhysicalCoordinates()`` before solving after direct edits to
+``px``.
+
+In a matrix-free solver's ``Ax`` and ``SetDiagonal`` implementations, use
+``geometry::PackPhysicalCoordinates(*md)`` to access the geometry of the current
+level in the same block order as the variable packs. The equations define the
+physical discretization and its boundary conditions. For a finite-volume
+operator, the application computes the face flux densities and Parthenon can
+apply the physical face measures and cell volumes through ``PhysicalFlux``.
+
 ``PhysicalPoint<Dim>`` maps unit-cell coordinates to Cartesian positions.
 ``LogicalPoint<Dim>`` inverts that map for a point in a candidate cell.
 ``Swarm::GetPhysicalParticleLocator()`` provides a device-side lookup for Cartesian

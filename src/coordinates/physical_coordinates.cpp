@@ -37,8 +37,6 @@ Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *p
   if (!pin->DoesParameterExist(block, parameter) || !pin->GetBoolean(block, parameter))
     return packages;
 
-  PARTHENON_REQUIRE_THROWS(
-      !multigrid, "Multigrid geometry transfer for physical coordinates is pending");
   auto pkg = std::make_shared<StateDescriptor>(physical_coordinates_package);
   Metadata position({Metadata::Node, Metadata::Derived, Metadata::OneCopy,
                      Metadata::Restart, Metadata::CoordinatesVec,
@@ -50,6 +48,7 @@ Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *p
                                    detail::CopyCoincidentVertex<true>,
                                    detail::ProlongatePhysicalVertex>();
   }
+  if (multigrid) position.Set(Metadata::GMGRestrict);
   pkg->AddField(physical_coordinates_field, position);
   bool save_corner_mass = false;
   for (const auto &[name, package] : packages.AllPackages()) {
@@ -71,12 +70,29 @@ PhysicalCoordinatesView GetPhysicalCoordinates(MeshBlock &block) {
   // The cylindrical chart orders its axes (r, z, phi).
   constexpr Real handedness = IsCoord<UniformCylindrical>() ? -1 : 1;
   const auto &bounds = block.cellbounds;
+  constexpr auto interior = IndexDomain::interior;
+  const IndexRange cells[] = {bounds.GetBoundsI(interior), bounds.GetBoundsJ(interior),
+                              bounds.GetBoundsK(interior)};
+  Kokkos::Array<int, 3> origin{};
+  for (int d = 0; d < 3; ++d) {
+    const int ncell = cells[d].e - cells[d].s + 1;
+    origin[d] = cells[d].s - ((block.loc.l(d) & 1) * (ncell & 1));
+  }
+  const auto level = block.loc.level() - static_cast<int>(block.block_coarsenings);
   return {block.meshblock_data.Get()->GetVarPtr(physical_coordinates_field)->data,
-          handedness,
-          {bounds.GetBoundsI(IndexDomain::interior).s,
-           bounds.GetBoundsJ(IndexDomain::interior).s,
-           bounds.GetBoundsK(IndexDomain::interior).s},
-          block.loc.level() > block.pmy_mesh->GetRootLevel()};
+          handedness, origin, level > block.pmy_mesh->GetRootLevel()};
+}
+
+ParArray1DRaw<PhysicalCoordinatesView>
+PackPhysicalCoordinates(const MeshData<Real> &mesh_data) {
+  const int blocks = mesh_data.NumBlocks();
+  ParArray1DRaw<PhysicalCoordinatesView> coords(ViewOfViewAlloc("Physical geometry"),
+                                                blocks);
+  auto host = create_view_of_view_mirror(coords);
+  for (int b = 0; b < blocks; ++b)
+    host(b) = GetPhysicalCoordinates(*mesh_data.GetBlockData(b)->GetBlockPointer());
+  Kokkos::deep_copy(coords, host);
+  return coords;
 }
 
 bool CanCoarsenPhysicalCoordinates(MeshBlock &block) {
@@ -150,20 +166,28 @@ KOKKOS_INLINE_FUNCTION Point CartesianNode(const Coordinates &coords, int k, int
 }
 } // namespace
 
-void InitializePhysicalCoordinates(MeshBlock &block, ParameterInput *pin) {
+void SetPhysicalCoordinateParentCorner(MeshBlock &block) {
   auto &position = *block.meshblock_data.Get()->GetVarPtr(physical_coordinates_field);
-  const auto px = position.data;
   const auto &mesh = *block.pmy_mesh;
-  const int level = block.loc.level() - mesh.GetRootLevel();
+  const int level =
+      block.loc.level() - mesh.GetRootLevel() - static_cast<int>(block.block_coarsenings);
+  int corner = -1;
   if (level > 1) {
-    int corner = 0;
+    corner = 0;
     for (int d = 0; d < mesh.ndim; ++d) {
       const auto dir = static_cast<CoordinateDirection>(d + 1);
       const int offset = (block.loc.l(d) & 1) * (block.block_size.nx(dir) / 2);
       corner |= (offset & 1) << d;
     }
-    position.coarse_s.coordinate_parent_corner = corner;
   }
+  position.coarse_s.coordinate_parent_corner = corner;
+}
+
+void InitializePhysicalCoordinates(MeshBlock &block, ParameterInput *pin) {
+  const auto px = block.meshblock_data.Get()->GetVarPtr(physical_coordinates_field)->data;
+  const auto &mesh = *block.pmy_mesh;
+  const int level = block.loc.level() - mesh.GetRootLevel();
+  SetPhysicalCoordinateParentCorner(block);
   const auto ancestor = level > 0 ? block.loc.GetParent(level) : block.loc;
   const Coordinates_t coords =
       level > 0 ? Coordinates_t(mesh.GetBlockSize(ancestor), pin) : block.coords;

@@ -748,6 +748,32 @@ void Mesh::CommunicateBoundaries(std::string md_name,
 }
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+namespace {
+TaskStatus FillPhysicalGeometryBoundaries(std::shared_ptr<MeshData<Real>> &md,
+                                          bool coarse) {
+  for (int b = 0; b < md->NumBlocks(); ++b) {
+    auto *block = md->GetBlockData(b)->GetBlockPointer();
+    if (coarse) {
+      if (md->grid.type() == GridType::two_level_composite) {
+        if (block->loc.level() != md->grid.logical_level() ||
+            std::none_of(
+                block->GetGMGSameNeighbors().begin(), block->GetGMGSameNeighbors().end(),
+                [&](const auto &nb) { return nb.loc.level() < block->loc.level(); }))
+          continue;
+      } else if (!block->HasCoarserNeighbors()) {
+        continue;
+      }
+    }
+    for (int f = 0; f < 2 * block->pmy_mesh->ndim; ++f) {
+      if (block->boundary_flag[f] == BoundaryFlag::user)
+        geometry::FillPhysicalCoordinateBoundary(*block, static_cast<BoundaryFace>(f),
+                                                 coarse);
+    }
+  }
+  return TaskStatus::complete;
+}
+} // namespace
+
 void Mesh::CommunicatePhysicalCoordinates() {
   if (block_list.empty() ||
       !packages.AllPackages().count(geometry::physical_coordinates_package))
@@ -760,32 +786,50 @@ void Mesh::CommunicatePhysicalCoordinates() {
   const auto partitions = GetDefaultBlockPartitions();
   auto &region = tc.AddRegion(partitions.size());
   const std::vector<std::string> fields{geometry::physical_coordinates_field};
-  const BValOnMDFunc_t fill_geometry = [](std::shared_ptr<MeshData<Real>> &md,
-                                          bool coarse) {
-    for (int b = 0; b < md->NumBlocks(); ++b) {
-      auto *block = md->GetBlockData(b)->GetBlockPointer();
-      if (coarse && !block->HasCoarserNeighbors()) continue;
-      for (int f = 0; f < 2 * block->pmy_mesh->ndim; ++f) {
-        const auto flag = block->boundary_flag[f];
-        if (flag != BoundaryFlag::block && flag != BoundaryFlag::periodic &&
-            flag != BoundaryFlag::undef) {
-          geometry::FillPhysicalCoordinateBoundary(*block, static_cast<BoundaryFace>(f),
-                                                   coarse);
-        }
-      }
-    }
-    return TaskStatus::complete;
-  };
   for (int p = 0; p < partitions.size(); ++p) {
     auto &base = mesh_data.Add("base", partitions[p]);
     auto &coords =
         mesh_data.AddShallow("mesh_internal_physical_coordinates", base, fields);
-    AddBoundaryExchangeTasks(TaskID(0), region[p], coords, multilevel, fill_geometry);
+    AddBoundaryExchangeTasks(TaskID(0), region[p], coords, multilevel,
+                             FillPhysicalGeometryBoundaries);
   }
   PARTHENON_REQUIRE(tc.Execute(task_collection_timeout_in_seconds) ==
                         TaskListStatus::complete,
                     "Physical coordinate boundary exchange failed");
+  if (multigrid) CommunicateMultigridPhysicalCoordinates();
   RefreshPhysicalParticleNeighbors();
+}
+
+void Mesh::CommunicateMultigridPhysicalCoordinates() {
+  TaskCollection tc;
+  const std::vector<std::string> fields{geometry::physical_coordinates_field};
+  const int finest = GetGMGMaxLevel();
+  const int coarsest = GetGMGMinLevel();
+  // Complete the previous level's sends before progressing to the next level.
+  for (int level = finest; level >= coarsest; --level) {
+    const auto partitions = GetMultigridBlockPartitions(level);
+    if (partitions.empty()) continue;
+    auto &region = tc.AddRegion(partitions.size());
+    for (int p = 0; p < partitions.size(); ++p) {
+      auto &base = mesh_data.Add("base", partitions[p]);
+      auto &px =
+          mesh_data.AddShallow("mesh_internal_gmg_physical_coordinates", base, fields);
+      auto &tl = region[p];
+      TaskID ready(0);
+      if (level < finest) {
+        auto recv =
+            tl.AddTask(ready, TF(ReceiveBoundBufs<BoundaryType::gmg_restrict_recv>), px);
+        ready = tl.AddTask(recv, TF(SetBounds<BoundaryType::gmg_restrict_recv>), px);
+      }
+      ready = AddBoundaryExchangeTasks<BoundaryType::gmg_same>(
+          ready, tl, px, true, FillPhysicalGeometryBoundaries);
+      if (level > coarsest)
+        tl.AddTask(ready, TF(SendBoundBufs<BoundaryType::gmg_restrict_send>), px);
+    }
+  }
+  PARTHENON_REQUIRE(tc.Execute(task_collection_timeout_in_seconds) ==
+                        TaskListStatus::complete,
+                    "Multigrid physical coordinate exchange failed");
 }
 #endif
 
@@ -933,6 +977,9 @@ void Mesh::Initialize(bool init_problem, ParameterInput *pin, ApplicationInput *
 
     CommunicateBoundaries();
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (multigrid && !block_list.empty() &&
+        packages.AllPackages().count(geometry::physical_coordinates_package))
+      CommunicateMultigridPhysicalCoordinates();
     RefreshPhysicalParticleNeighbors();
 #endif
 

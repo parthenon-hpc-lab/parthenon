@@ -1504,6 +1504,88 @@ TEST_CASE("Swarms can locate Cartesian particle positions on the physical mesh",
         Approx(0).margin(2e-6));
 }
 
+TEST_CASE("Multigrid inherits the current physical vertices from the leaf mesh",
+          "[geometry][px-amr][MPI]") {
+  if (Globals::nranks > 2 || !IsCoord<UniformCartesian>()) return;
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true, {2, 1, 1});
+  pin.SetBoolean("parthenon/mesh", "multigrid", true);
+  pin.SetString("parthenon/mesh", "refinement", "static");
+  pin.SetInteger("parthenon/mesh", "numlevel", 2);
+  pin.SetInteger("parthenon/mesh", "base_block_coarsenings", GENERATE(0, 1));
+  pin.SetInteger("parthenon/static_refinement0", "level", 1);
+  pin.SetReal("parthenon/static_refinement0", "x1min", 1.05);
+  pin.SetReal("parthenon/static_refinement0", "x1max", 1.45);
+  pin.SetReal("parthenon/static_refinement0", "x2min", 0.26);
+  pin.SetReal("parthenon/static_refinement0", "x2max", 0.74);
+  pin.SetReal("parthenon/static_refinement0", "x3min", 0.51);
+  pin.SetReal("parthenon/static_refinement0", "x3max", 1.49);
+  Packages_t packages;
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+  REQUIRE(mesh.nbtotal == 9);
+  auto chart = KOKKOS_LAMBDA(Real x, Real y, Real z, Real shear) {
+    return Point{x + shear * y, y + Real{0.125} * z, z};
+  };
+  for (const Real shear : {Real{0.15}, Real{0.32}}) {
+    for (auto &block : mesh.block_list) {
+      const auto coords = block->coords;
+      const auto px = GetPhysicalCoordinates(*block).nodes;
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior, TE::NN);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
+      Kokkos::parallel_for(
+          "Set the current leaf vertices for a multigrid solve",
+          Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
+                                                 {kb.e + 1, jb.e + 1, ib.e + 1}),
+          KOKKOS_LAMBDA(int k, int j, int i) {
+            const auto point = chart(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j),
+                                     coords.Xf<X3DIR>(k), shear);
+            for (int d = 0; d < 3; ++d)
+              px(d, k, j, i) = point[d];
+          });
+    }
+    if (shear == Real{0.15}) {
+      mesh.Initialize(false, &pin, &app);
+    } else {
+      mesh.CommunicatePhysicalCoordinates();
+    }
+    for (int l = mesh.GetGMGMaxLevel(); l >= mesh.GetGMGMinLevel(); --l) {
+      for (auto &partition : mesh.GetMultigridBlockPartitions(l)) {
+        auto &md = mesh.mesh_data.Add("base", partition);
+        for (int b = 0; b < md->NumBlocks(); ++b) {
+          auto *block = md->GetBlockData(b)->GetBlockPointer();
+          const auto geom = GetPhysicalCoordinates(*block);
+          const auto coords = block->coords;
+          const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior, TE::NN);
+          const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
+          const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
+          Real error = 0;
+          Kokkos::parallel_reduce(
+              "Check current physical coordinates on a multigrid level",
+              Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
+                                                     {kb.e + 1, jb.e + 1, ib.e + 1}),
+              KOKKOS_LAMBDA(int k, int j, int i, Real &max_error) {
+                const auto expected = chart(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j),
+                                            coords.Xf<X3DIR>(k), shear);
+                max_error = Kokkos::max(max_error, Norm(geom(k, j, i) - expected));
+                if (i < ib.e && j < jb.e && k < kb.e) {
+                  const Real volume =
+                      coords.Dx<X1DIR>() * coords.Dx<X2DIR>() * coords.Dx<X3DIR>();
+                  max_error = Kokkos::max(
+                      max_error, Kokkos::abs(geom.Cell<3>(k, j, i).measure - volume));
+                }
+              },
+              Kokkos::Max<Real>(error));
+          CAPTURE(l, block->gid, block->block_coarsenings);
+          CHECK(error == Approx(0).margin(3e-6));
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
           "[geometry][px-amr][MPI]") {
   if (Globals::nranks > 2 || !IsCoord<UniformCartesian>()) return;
