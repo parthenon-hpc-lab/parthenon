@@ -36,8 +36,9 @@ class RezoneExchange {
   void SumSharedNodes(const std::vector<FieldArray> &arrays);
   void ExchangeSweptDonors(const std::vector<FieldArray> &donors,
                            const std::vector<SweepArray> &sweeps, CellLevel level);
-  bool ValidAMRInterfaces(const std::vector<FieldArray> &positions,
-                          const std::vector<FieldArray> *previous = nullptr);
+  bool ValidAMRInterfaces(const std::vector<FieldArray> &positions);
+  bool AlignMovingAMRInterfaces(const std::vector<FieldArray> &positions,
+                                const std::vector<FieldArray> &previous);
 
  private:
   struct Link {
@@ -51,6 +52,8 @@ class RezoneExchange {
   std::vector<OpenFaces> faces_;
   std::vector<Link> links_;
   TagMap tags_;
+  bool CheckAMRInterfaces(const std::vector<FieldArray> &positions,
+                          const std::vector<FieldArray> *previous);
   enum class TransferOp { copy, sum, compare, share_sweeps };
   bool Transfer(const std::vector<FieldArray> &arrays, TopologicalElement element,
                 CellLevel level, TransferOp op,

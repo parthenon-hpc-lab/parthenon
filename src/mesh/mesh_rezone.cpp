@@ -201,9 +201,12 @@ BlockSweeps AllocateSweeps(const IndexShape &bounds, const OpenFaces &open) {
 
 bool FixedVerticesValid(const PhysicalCoordinatesView &old,
                         const PhysicalCoordinatesView &proposed,
-                        const BlockSweeps &sweeps) {
+                        const BlockSweeps &sweeps, bool check_ghosts = true) {
   const auto &px = proposed.nodes;
-  const auto nodes = BoxPolicy({0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)});
+  const auto nodes =
+      check_ghosts ? BoxPolicy({0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)})
+                   : BoxPolicy({sweeps.kb.s, sweeps.jb.s, sweeps.ib.s},
+                               {sweeps.kb.e + 2, sweeps.jb.e + 2, sweeps.ib.e + 2});
   int invalid = 0;
   Kokkos::parallel_reduce(
       "Check fixed rezone vertices", nodes,
@@ -783,7 +786,12 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
 
   exchange.Exchange(old_halo, TopologicalElement::NN);
   exchange.Exchange(new_halo, TopologicalElement::NN);
-  if (mesh.multilevel && !exchange.ValidAMRInterfaces(new_halo, &old_halo)) return false;
+  if (mesh.multilevel) {
+    if (!exchange.AlignMovingAMRInterfaces(new_halo, old_halo)) return false;
+    exchange.Exchange(new_halo, TopologicalElement::NN);
+    for (const auto &block : blocks)
+      accepted &= FixedVerticesValid(block.old, block.proposed, block.sweeps, false);
+  }
   std::vector<detail::SweepArray> sweeps;
   for (int b = 0; b < blocks.size(); ++b) {
     auto &block = blocks[b];

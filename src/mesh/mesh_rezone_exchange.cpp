@@ -234,7 +234,16 @@ void RezoneExchange::ExchangeSweptDonors(const std::vector<FieldArray> &donors,
   Transfer(donors, TopologicalElement::CC, level, TransferOp::copy, &sweeps);
 }
 
-bool RezoneExchange::ValidAMRInterfaces(const std::vector<FieldArray> &positions,
+bool RezoneExchange::ValidAMRInterfaces(const std::vector<FieldArray> &positions) {
+  return CheckAMRInterfaces(positions, nullptr);
+}
+
+bool RezoneExchange::AlignMovingAMRInterfaces(const std::vector<FieldArray> &positions,
+                                              const std::vector<FieldArray> &previous) {
+  return CheckAMRInterfaces(positions, &previous);
+}
+
+bool RezoneExchange::CheckAMRInterfaces(const std::vector<FieldArray> &positions,
                                         const std::vector<FieldArray> *previous) {
   if (!AllRanksAccept(Transfer(positions, TopologicalElement::NN, CellLevel::same,
                                TransferOp::compare)))
@@ -284,27 +293,35 @@ bool RezoneExchange::ValidAMRInterfaces(const std::vector<FieldArray> &positions
           if (varying == 0) return;
           const int parity = (((i - i0) / 2) & 1) | ((((j - j0) / 2) & 1) << 1) |
                              ((((k - k0) / 2) & 1) << 2);
-          auto check = [&](const FieldArray &vertices, bool allow_tangent) {
-            auto vertex = [&](int bits) {
-              const int x = i - di + 2 * (bits & 1);
-              const int y = j - dj + 2 * ((bits >> 1) & 1);
-              const int z = k - dk + 2 * (bits >> 2);
-              return Point{vertices(0, z, y, x), vertices(1, z, y, x),
-                           vertices(2, z, y, x)};
-            };
-            const auto expected = SubdivisionVertex(vertex, varying, inherited, parity);
-            const Point actual{vertices(0, k, j, i), vertices(1, k, j, i),
-                               vertices(2, k, j, i)};
-            Real scale = Norm(vertex(0));
-            for (int bits = varying; bits != 0; bits = (bits - 1) & varying)
-              scale = Kokkos::max(scale, Norm(vertex(bits)));
-            const Real tolerance = 64 * std::numeric_limits<Real>::epsilon() * scale;
-            return Norm(expected - actual) <= tolerance ||
-                   (allow_tangent &&
-                    SamePlanarSurface(vertex, varying, actual, tolerance));
+          auto vertex = [&](const FieldArray &vertices, int bits) {
+            const int x = i - di + 2 * (bits & 1);
+            const int y = j - dj + 2 * ((bits >> 1) & 1);
+            const int z = k - dk + 2 * (bits >> 2);
+            return Point{vertices(0, z, y, x), vertices(1, z, y, x),
+                         vertices(2, z, y, x)};
           };
-          // A moving interface uses the same spatial subdivision throughout the step.
-          if (!check(px, !strict) || (strict && !check(old, false))) ++count;
+          const auto &initial = strict ? old : px;
+          const auto from = [&](int b) { return vertex(initial, b); };
+          const auto expected = SubdivisionVertex(from, varying, inherited, parity);
+          const Point actual{initial(0, k, j, i), initial(1, k, j, i),
+                             initial(2, k, j, i)};
+          Real scale = Norm(from(0));
+          for (int bits = varying; bits != 0; bits = (bits - 1) & varying)
+            scale = Kokkos::max(scale, Norm(from(bits)));
+          const Real tolerance = 64 * std::numeric_limits<Real>::epsilon() * scale;
+          if (!(Norm(expected - actual) <= tolerance ||
+                (!strict && SamePlanarSurface(from, varying, actual, tolerance)))) {
+            ++count;
+            return;
+          }
+          if (strict) {
+            // Preserve the subdivision as the coarse vertices move. Work on the
+            // staged proposal so a later rejection leaves the current px intact.
+            const auto to = [&](int b) { return vertex(px, b); };
+            const auto aligned = SubdivisionVertex(to, varying, inherited, parity);
+            for (int d = 0; d < 3; ++d)
+              px(d, k, j, i) = aligned[d];
+          }
         },
         invalid);
     valid &= invalid == 0;

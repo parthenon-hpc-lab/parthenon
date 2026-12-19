@@ -724,6 +724,17 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
       const auto kb = bounds.GetBoundsK(IndexDomain::interior);
       if (normal_motion) {
         MoveMixedFace(block, target, transverse_blocks, shift);
+        const auto &box = block.block_size;
+        if (block.loc.level() > mesh.GetRootLevel() && box.xmax(X1DIR) == Real{1.5} &&
+            box.xmin(X2DIR) <= Real{0.5} && box.xmax(X2DIR) >= Real{0.5} &&
+            box.xmin(X3DIR) <= Real{1} && box.xmax(X3DIR) >= Real{1}) {
+          const auto moved = target;
+          Kokkos::parallel_for(
+              "Displace a proposed hanging vertex from the inherited face", 1,
+              KOKKOS_LAMBDA(int) {
+                moved(1, kb.s + 1, jb.s + 1, ib.e + 1) += Real{0.002};
+              });
+        }
         continue;
       }
       if (refined) {
@@ -773,6 +784,10 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
         const int component = normal_motion ? 0 : 1;
         CHECK(view.nodes.GetHostMirrorAndCopy()(component, k + 1, j + 1, face) ==
               Approx(proposed[b].GetHostMirrorAndCopy()(component, k + 1, j + 1, face)));
+        if (normal_motion) {
+          CHECK(view.nodes.GetHostMirrorAndCopy()(1, k + 1, j + 1, face) ==
+                Approx(block.coords.Xf<X2DIR>(j + 1)));
+        }
       }
     }
     const auto remapped = totals();

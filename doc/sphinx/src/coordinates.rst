@@ -150,8 +150,10 @@ Use the normal field boundary exchange before consuming the remapped ghosts.
 Use ``parthenon::geometry::RezoneMesh`` to move vertices across aligned block
 interfaces, including coarse/fine interfaces. Call it on every rank with
 proposals in local ``mesh.block_list`` order and the name of the field stage to
-remap. Coincident coarse/fine proposals must agree. Moving coarse/fine
-surfaces follow the inherited simplex subdivision. Hanging vertices can
+remap. Coincident coarse/fine proposals must agree. When a coarse surface
+moves, Parthenon projects the proposed hanging vertices onto its inherited
+simplex subdivision. The old surface must already match that subdivision.
+Hanging vertices can
 slide along an unchanged planar face or straight edge. Fine subfaces supply
 the swept volumes and donor contributions on both sides of the interface.
 This call updates geometry ghosts across
