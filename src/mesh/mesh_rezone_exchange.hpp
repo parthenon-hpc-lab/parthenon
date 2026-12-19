@@ -21,6 +21,10 @@ namespace parthenon::geometry::detail {
 using FieldArray = ParArrayND<Real, VariableState>;
 using OpenFaces = Kokkos::Array<bool, BOUNDARY_NFACES>;
 using NodeBounds = std::array<IndexRange, 3>; // i, j, k
+struct FixedInterfaceNodes {
+  NodeBounds bounds;
+  int stride;
+};
 
 class RezoneExchange {
  public:
@@ -29,12 +33,14 @@ class RezoneExchange {
 
   bool AllRanksAccept(bool accepted) const;
   const OpenFaces &Faces(int block) const { return faces_[block]; }
-  const std::vector<NodeBounds> &FixedNodes(int block) const {
+  const OpenFaces &MovableFaces(int block) const { return movable_faces_[block]; }
+  const std::vector<FixedInterfaceNodes> &FixedNodes(int block) const {
     return fixed_nodes_[block];
   }
   void Exchange(const std::vector<FieldArray> &arrays, TopologicalElement element,
                 CellLevel level = CellLevel::same);
   void SumSharedNodes(const std::vector<FieldArray> &arrays);
+  bool ValidAMRInterfaces(const std::vector<FieldArray> &positions);
 
  private:
   struct Link {
@@ -45,12 +51,13 @@ class RezoneExchange {
   };
   Mesh &mesh_;
   Interfaces interfaces_;
-  std::vector<OpenFaces> faces_;
-  std::vector<std::vector<NodeBounds>> fixed_nodes_;
+  std::vector<OpenFaces> faces_, movable_faces_;
+  std::vector<std::vector<FixedInterfaceNodes>> fixed_nodes_;
   std::vector<Link> links_;
   TagMap tags_;
-  void Transfer(const std::vector<FieldArray> &arrays, TopologicalElement element,
-                CellLevel level, bool sum);
+  enum class TransferOp { copy, sum, compare };
+  bool Transfer(const std::vector<FieldArray> &arrays, TopologicalElement element,
+                CellLevel level, TransferOp op);
 };
 
 } // namespace parthenon::geometry::detail

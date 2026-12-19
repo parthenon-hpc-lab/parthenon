@@ -15,6 +15,42 @@
 
 namespace parthenon::geometry::detail {
 
+// A hanging vertex can move tangentially without changing a parent segment or
+// planar fan. For a warped face, keep the inherited fan center to preserve its
+// triangles and the volume they enclose.
+template <typename Vertex>
+KOKKOS_INLINE_FUNCTION bool SamePlanarSurface(const Vertex &vertex, int varying,
+                                              const Point &p, Real tolerance) {
+  const auto a = vertex(0);
+  const auto ap = p - a;
+  const int first = varying & -varying;
+  const auto b = vertex(first);
+  if (first == varying) {
+    const auto ab = b - a;
+    const Real length = Norm(ab);
+    if (!(length > 0)) return false;
+    const auto tangent = (Real{1} / length) * ab;
+    const Real along = Dot(ap, tangent);
+    return along >= -tolerance && along <= length + tolerance &&
+           Norm(ap - along * tangent) <= tolerance;
+  }
+
+  const auto c = vertex(varying);
+  const auto d = vertex(varying ^ first);
+  const auto normal = Cross(b - a, d - a);
+  const Real area = Norm(normal);
+  if (!(area > 0)) return false;
+  const auto unit = (Real{1} / area) * normal;
+  if (!(Kokkos::abs(Dot(unit, c - a)) <= tolerance &&
+        Kokkos::abs(Dot(unit, ap)) <= tolerance))
+    return false;
+  const Kokkos::Array<Point, 4> face{a, b, c, d};
+  for (int e = 0; e < 4; ++e) {
+    const auto edge = face[(e + 1) % 4] - face[e];
+    if (!(Dot(Cross(edge, p - face[e]), unit) >= -tolerance * Norm(edge))) return false;
+  }
+  return true;
+}
 template <bool Restrict>
 struct CopyCoincidentVertex {
   static constexpr bool OperationRequired(TopologicalElement fine,

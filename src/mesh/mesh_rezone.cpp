@@ -201,7 +201,7 @@ BlockSweeps AllocateSweeps(const IndexShape &bounds, const OpenFaces &open) {
 
 bool FixedVerticesValid(const PhysicalCoordinatesView &old,
                         const PhysicalCoordinatesView &proposed,
-                        const BlockSweeps &sweeps) {
+                        const BlockSweeps &sweeps, const OpenFaces &movable = {}) {
   const auto &px = proposed.nodes;
   const auto nodes = BoxPolicy({0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)});
   int invalid = 0;
@@ -215,8 +215,8 @@ bool FixedVerticesValid(const PhysicalCoordinatesView &old,
           const int low = bounds[axis].s;
           const int high = bounds[axis].e + 1;
           fixed |= idx[axis] < low || idx[axis] > high ||
-                   (idx[axis] == low && !sweeps.open[2 * axis]) ||
-                   (idx[axis] == high && !sweeps.open[2 * axis + 1]);
+                   (idx[axis] == low && !movable[2 * axis]) ||
+                   (idx[axis] == high && !movable[2 * axis + 1]);
         }
         if (!fixed) return;
         const auto a = old(k, j, i);
@@ -230,13 +230,18 @@ bool FixedVerticesValid(const PhysicalCoordinatesView &old,
 
 bool FixedInterfacesValid(const PhysicalCoordinatesView &old,
                           const PhysicalCoordinatesView &proposed,
-                          const std::vector<detail::NodeBounds> &fixed) {
-  for (const auto &[ib, jb, kb] : fixed) {
+                          const std::vector<detail::FixedInterfaceNodes> &fixed) {
+  for (const auto &[bounds, stride] : fixed) {
+    const auto &[ib, jb, kb] = bounds;
     int changed = 0;
     Kokkos::parallel_reduce(
         "Check fixed coarse/fine interface vertices",
-        BoxPolicy({kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1}),
-        KOKKOS_LAMBDA(int k, int j, int i, int &count) {
+        BoxPolicy({0, 0, 0}, {(kb.e - kb.s) / stride + 1, (jb.e - jb.s) / stride + 1,
+                              (ib.e - ib.s) / stride + 1}),
+        KOKKOS_LAMBDA(int dk, int dj, int di, int &count) {
+          const int k = kb.s + stride * dk;
+          const int j = jb.s + stride * dj;
+          const int i = ib.s + stride * di;
           const auto a = old(k, j, i);
           const auto b = proposed(k, j, i);
           for (int d = 0; d < 3; ++d)
@@ -764,7 +769,8 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
     } catch (...) {
       invalid_schema = std::current_exception();
     }
-    accepted &= FixedVerticesValid(rezone.old, rezone.proposed, rezone.sweeps) &&
+    accepted &= FixedVerticesValid(rezone.old, rezone.proposed, rezone.sweeps,
+                                   exchange.MovableFaces(b)) &&
                 FixedInterfacesValid(rezone.old, rezone.proposed, exchange.FixedNodes(b));
   }
   if (!exchange.AllRanksAccept(!invalid_schema)) {
@@ -773,8 +779,11 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
   }
   if (!exchange.AllRanksAccept(accepted)) return false;
 
+  if (mesh.multilevel && !exchange.ValidAMRInterfaces(old_halo)) return false;
+
   exchange.Exchange(old_halo, TopologicalElement::NN);
   exchange.Exchange(new_halo, TopologicalElement::NN);
+  if (mesh.multilevel && !exchange.ValidAMRInterfaces(new_halo)) return false;
   std::vector<Array> volumes;
   for (int b = 0; b < blocks.size(); ++b) {
     auto &block = blocks[b];

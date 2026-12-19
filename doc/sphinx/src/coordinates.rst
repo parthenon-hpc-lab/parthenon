@@ -138,7 +138,8 @@ the corner integrals, and sums the results at coincident nodes on the new mesh.
 Intensive values are normalized with the new nodal volume or mass. A nodal
 mass-weighted field uses the tagged cell density and carries the corner masses
 through AMR and restart. The tagged density is synchronized with the transferred
-corner masses. Moving coarse/fine interfaces and multigrid geometry are pending.
+corner masses. Swept flux across moving coarse/fine surfaces and multigrid
+geometry are pending.
 
 To rezone vertices inside a 3D leaf block, include ``mesh/mesh_rezone.hpp`` and pass the current
 ``MeshBlockData`` and a separate copy of ``px`` with the proposed positions to
@@ -148,8 +149,9 @@ together. A rejected geometry or excessive donor outflow returns ``false``.
 Use the normal field boundary exchange before consuming the remapped ghosts.
 
 Use ``parthenon::geometry::RezoneMesh`` to move vertices across aligned,
-same-level interfaces, including on a mixed-level mesh. Keep coarse/fine
-interface vertices fixed. Call it on every rank with proposals in local
+same-level interfaces, including on a mixed-level mesh. Coarse/fine hanging
+vertices may slide along an unchanged planar face or straight edge. Keep
+coincident coarse/fine vertices fixed. Call it on every rank with proposals in local
 ``mesh.block_list`` order and the name of the field stage to remap. The owning
 block supplies each shared vertex, and both adjacent cells use the same
 oriented sweep and donor data. This call updates geometry ghosts across

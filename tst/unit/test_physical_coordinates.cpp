@@ -497,21 +497,32 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
         });
   }
 
-  if (mixed) {
+  auto move_coarse_face = [&](bool current, Real displacement) {
     for (int b = 0; b < mesh.block_list.size(); ++b) {
       const auto &block = *mesh.block_list[b];
       if (block.loc.level() > mesh.GetRootLevel()) continue;
       const auto ib = block.cellbounds.GetBoundsI(IndexDomain::interior);
       const auto jb = block.cellbounds.GetBoundsJ(IndexDomain::interior);
       const auto kb = block.cellbounds.GetBoundsK(IndexDomain::interior);
-      const auto moved = proposed[b];
+      const auto moved =
+          current ? GetPhysicalCoordinates(*mesh.block_list[b]).nodes : proposed[b];
       Kokkos::parallel_for(
           "Propose a displacement at a coarse/fine interface", 1,
-          KOKKOS_LAMBDA(int) { moved(0, kb.s + 1, jb.s + 1, ib.s) += Real{0.01}; });
+          KOKKOS_LAMBDA(int) { moved(0, kb.s + 1, jb.s + 1, ib.s) += displacement; });
     }
+  };
+  if (mixed) {
+    auto copy_positions = [&]() {
+      for (int b = 0; b < mesh.block_list.size(); ++b)
+        proposed[b].DeepCopy(GetPhysicalCoordinates(*mesh.block_list[b]).nodes);
+    };
+    move_coarse_face(false, Real{0.01});
     REQUIRE_FALSE(RezoneMesh(mesh, proposed));
-    for (int b = 0; b < mesh.block_list.size(); ++b)
-      proposed[b].DeepCopy(GetPhysicalCoordinates(*mesh.block_list[b]).nodes);
+    move_coarse_face(true, Real{0.01});
+    copy_positions();
+    REQUIRE_FALSE(RezoneMesh(mesh, proposed));
+    move_coarse_face(true, Real{-0.01});
+    copy_positions();
   }
 
   // Seed the corner masses and capture the integrated cell and dual-node state.
@@ -612,6 +623,13 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
                 moved(0, k, j, i) += shift;
               }
             });
+        if (mixed && IsCoord<UniformCartesian>() &&
+            block.loc.level() > mesh.GetRootLevel() &&
+            block.block_size.xmax(X1DIR) == Real{1.5}) {
+          Kokkos::parallel_for(
+              "Slide a hanging vertex along its planar coarse/fine face", 1,
+              KOKKOS_LAMBDA(int) { moved(1, kb.s + 1, jb.s + 1, ib.e + 1) += shift; });
+        }
         continue;
       }
       const int j = transverse_blocks == 1                                 ? jb.s + 1
@@ -626,6 +644,19 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
           KOKKOS_LAMBDA(int) { moved(0, k, j, seam) += shift; });
     }
     REQUIRE(RezoneMesh(mesh, proposed));
+    if (mixed && IsCoord<UniformCartesian>()) {
+      for (int b = 0; b < mesh.block_list.size(); ++b) {
+        auto &block = *mesh.block_list[b];
+        if (block.loc.level() == mesh.GetRootLevel() ||
+            block.block_size.xmax(X1DIR) != Real{1.5})
+          continue;
+        auto view = GetPhysicalCoordinates(block);
+        const auto [i, j, k] = view.interior_start;
+        const int face = i + block.block_size.nx(X1DIR);
+        CHECK(view.nodes.GetHostMirrorAndCopy()(1, k + 1, j + 1, face) ==
+              proposed[b].GetHostMirrorAndCopy()(1, k + 1, j + 1, face));
+      }
+    }
     const auto remapped = totals();
     for (int n = 0; n < initial.size(); ++n)
       CHECK(remapped[n] == Approx(initial[n]).epsilon(1e-6));
