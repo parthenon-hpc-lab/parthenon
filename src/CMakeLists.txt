@@ -138,6 +138,7 @@ add_library(parthenon
   coordinates/physical_coordinates.cpp
   coordinates/physical_coordinates.hpp
   coordinates/simplex_geometry.hpp
+  coordinates/swept_geometry.hpp
   coordinates/uniform_cartesian.hpp
   coordinates/uniform_coordinates.hpp
   coordinates/uniform_cylindrical.hpp
