@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "coordinates/physical_coordinates.hpp"
 #include "defs.hpp"
 #include "interface/metadata.hpp"
 #include "interface/params.hpp"
@@ -79,6 +80,31 @@ KOKKOS_FORCEINLINE_FUNCTION Real FluxDivHelper(const int b, const VarIndex &l,
                                                const SparsePack<Ts...> &v) {
   return impl::FluxDivHelper(l, k, j, i, ndim, coords, v, b);
 }
+
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+// Fluxes are averages per unit physical face measure, oriented in the positive
+// logical direction. This returns the rate of change of a cell average.
+template <int Dim, typename View, typename VarIndex, typename... BlockIdx>
+KOKKOS_INLINE_FUNCTION Real PhysicalFluxDivHelper(
+    const VarIndex &l, int k, int j, int i, const geometry::PhysicalCoordinatesView &px,
+    const View &v, BlockIdx... b) {
+  const auto cell = geometry::LoadCell<Dim>(px, k, j, i);
+  const int corner = px.template InheritedCorner<Dim>(k, j, i);
+  Real net = 0;
+  for (int axis = 0; axis < Dim; ++axis) {
+    const auto dir = static_cast<CoordinateDirection>(X1DIR + axis);
+    const auto hi = geometry::MeasureCellFace(cell, axis, true, corner, px.handedness);
+    const auto lo = geometry::MeasureCellFace(cell, axis, false, corner, px.handedness);
+    net += hi.measure *
+               v.flux(b..., dir, l, k + (axis == 2), j + (axis == 1), i + (axis == 0)) -
+           lo.measure * v.flux(b..., dir, l, k, j, i);
+  }
+  const auto measured = corner < 0
+                            ? geometry::MeasureCell(cell, px.handedness)
+                            : geometry::MeasureRefinedCell(cell, corner, px.handedness);
+  return -net / measured.measure;
+}
+#endif
 
 template <typename T>
 TaskStatus FluxDivergence(T *in, T *dudt_obj);

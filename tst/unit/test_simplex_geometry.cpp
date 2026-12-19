@@ -10,6 +10,7 @@
 #include "coordinates/swept_geometry.hpp"
 #include "kokkos_abstraction.hpp"
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+#include "interface/update.hpp"
 #include "mesh/mesh_rezone_corners.hpp"
 #endif
 
@@ -185,7 +186,77 @@ TEST_CASE("Nested physical corners preserve measures and first moments", "[geome
   check.template operator()<3>();
 }
 
+TEST_CASE("Physical face descriptors are oriented and additive under subdivision",
+          "[geometry]") {
+  auto parent = LoadCell<3>(AffineNode, 0, 0, 0);
+  parent.vertices[7] = parent.vertices[7] + Point{0.5, -0.25, 0.375};
+  Point net{};
+  for (int axis = 0; axis < 3; ++axis) {
+    for (bool upper : {false, true}) {
+      const auto whole = MeasureCellFace(parent, axis, upper);
+      net = net + whole.area_vector;
+      Real measure = 0;
+      Point vector{}, moment{};
+      for (int c = 0; c < 8; ++c) {
+        if (((c >> axis) & 1) != upper) continue;
+        const auto piece = MeasureCellFace(CornerCell(parent, c), axis, upper, c);
+        measure += piece.measure;
+        vector = vector + piece.area_vector;
+        moment = moment + piece.measure * piece.centroid;
+      }
+      CHECK(measure == Approx(whole.measure));
+      CHECK(Norm(vector - whole.area_vector) == Approx(0).margin(2e-6));
+      for (int d = 0; d < 3; ++d)
+        CHECK(moment[d] == Approx(whole.measure * whole.centroid[d]));
+    }
+  }
+  CHECK(Norm(net) == Approx(0).margin(2e-6));
+
+  const CellVertices<2> tilted{
+      {Point{0, 0, 0}, Point{3, 0, 4}, Point{0, 2, 0}, Point{3, 2, 4}}};
+  const auto side = MeasureCellFace(tilted, 0, true);
+  CHECK(side.measure == Approx(2));
+  CHECK(side.area_vector[0] == Approx(1.2));
+  CHECK(side.area_vector[2] == Approx(1.6));
+  const CellVertices<1> line{{Point{0, 0, 0}, Point{3, 0, 4}}};
+  const auto endpoint = MeasureCellFace(line, 0, false);
+  CHECK(endpoint.measure == 1);
+  CHECK(endpoint.area_vector[0] == Approx(-0.6));
+  CHECK(endpoint.area_vector[2] == Approx(-0.8));
+}
+
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+struct LinearFaceFlux {
+  KOKKOS_INLINE_FUNCTION Real flux(parthenon::CoordinateDirection dir, int, int k, int j,
+                                   int i) const {
+    if (dir == parthenon::X1DIR) return Real{2} * i;
+    if (dir == parthenon::X2DIR) return Real{3} * j;
+    return Real{5} * k;
+  }
+};
+
+TEST_CASE("Physical flux divergence uses face measures and cell volume", "[geometry]") {
+  const parthenon::ParArrayND<Real, parthenon::VariableState> node("flux geometry", 3, 2,
+                                                                   2, 2);
+  const PhysicalCoordinatesView px{node, 1};
+  Kokkos::parallel_for(
+      "Set physical flux geometry",
+      Kokkos::MDRangePolicy<Kokkos::Rank<3>>({0, 0, 0}, {2, 2, 2}),
+      KOKKOS_LAMBDA(int k, int j, int i) {
+        node(0, k, j, i) = 2 * i;
+        node(1, k, j, i) = 3 * j;
+        node(2, k, j, i) = 5 * k;
+      });
+  Kokkos::View<Real, parthenon::DevMemSpace> result("physical flux divergence");
+  Kokkos::parallel_for(
+      "Evaluate physical flux divergence", 1, KOKKOS_LAMBDA(int) {
+        result() =
+            parthenon::Update::PhysicalFluxDivHelper<3>(0, 0, 0, 0, px, LinearFaceFlux{});
+      });
+  auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), result);
+  CHECK(host() == Approx(-3));
+}
+
 TEST_CASE("Fine corners gather to cells and nodes in active dimensions", "[geometry]") {
   using parthenon::IndexShape;
   using parthenon::geometry::detail::CornerIndex;

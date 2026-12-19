@@ -190,6 +190,22 @@ KOKKOS_INLINE_FUNCTION CellVertices<Dim> CornerCell(const CellVertices<Dim> &par
   return child;
 }
 
+template <int Dim>
+KOKKOS_INLINE_FUNCTION Point DiagonalMidpoint(const CellVertices<Dim> &cell, int a,
+                                              int b) {
+  // Use increasing vertex order so both cells sharing a face average in the same order.
+  const int lo = Kokkos::min(a, b);
+  const int hi = Kokkos::max(a, b);
+  return cell.vertices[lo] + Real{0.5} * (cell.vertices[hi] - cell.vertices[lo]);
+}
+
+KOKKOS_INLINE_FUNCTION Point CornerFaceCenter(const CellVertices<3> &cell, int corner,
+                                              int axis, bool upper) {
+  const int tangents = 7 ^ (1 << axis);
+  const int a = (corner & tangents) | (upper << axis);
+  return DiagonalMidpoint(cell, a, a ^ tangents);
+}
+
 struct HexFanCenters {
   Point cell;
   Kokkos::Array<Point, 6> faces;
@@ -208,20 +224,10 @@ KOKKOS_INLINE_FUNCTION HexFanCenters CornerFanCenters(const CellVertices<3> &chi
   // In child-local bits, corner identifies the inherited parent corner. The opposite
   // vertex is the parent cell center. The midpoint of this diagonal is the mapped
   // child center. For each face, use the same diagonal rule in the tangential axes.
-  auto midpoint = [&](int a, int b) {
-    // Use increasing vertex order, which also orders shared endpoints consistently.
-    const int lo = a < b ? a : b;
-    const int hi = a < b ? b : a;
-    return child.vertices[lo] + Real{0.5} * (child.vertices[hi] - child.vertices[lo]);
-  };
-  HexFanCenters centers{midpoint(corner, corner ^ 7), {}};
-  for (int axis = 0; axis < 3; ++axis) {
-    const int tangents = 7 ^ (1 << axis);
-    for (int side = 0; side < 2; ++side) {
-      const int a = (corner & tangents) | (side << axis);
-      centers.faces[2 * axis + side] = midpoint(a, a ^ tangents);
-    }
-  }
+  HexFanCenters centers{DiagonalMidpoint(child, corner, corner ^ 7), {}};
+  for (int axis = 0; axis < 3; ++axis)
+    for (int side = 0; side < 2; ++side)
+      centers.faces[2 * axis + side] = CornerFaceCenter(child, corner, axis, side);
   return centers;
 }
 
@@ -317,13 +323,39 @@ KOKKOS_INLINE_FUNCTION CellGeometry MeasureRefinedCell(const CellVertices<Dim> &
     const auto centers = CornerFanCenters(cell, corner);
     return MeasureCell(cell, centers.cell, centers.faces, handedness);
   } else if constexpr (Dim == 2) {
-    const int lo = Kokkos::min(corner, corner ^ 3);
-    const int hi = lo ^ 3;
-    const auto center =
-        cell.vertices[lo] + Real{0.5} * (cell.vertices[hi] - cell.vertices[lo]);
-    return MeasureCell(cell, center, {}, handedness);
+    return MeasureCell(cell, DiagonalMidpoint(cell, corner, corner ^ 3), {}, handedness);
   } else {
     return MeasureCell(cell, handedness);
+  }
+}
+
+// The integrated area vector points out of the cell. In 2D a face is an edge
+// and its conormal lies in the incident simplex. In 1D a face is a point.
+template <int Dim>
+KOKKOS_INLINE_FUNCTION FaceGeometry MeasureCellFace(const CellVertices<Dim> &cell,
+                                                    int axis, bool upper, int corner = -1,
+                                                    Real handedness = 1) {
+  const auto face = cell.Face(axis, upper);
+  if constexpr (Dim == 3) {
+    const auto center =
+        corner < 0 ? Mean(face) : CornerFaceCenter(cell, corner, axis, upper);
+    auto geometry = MeasureFace(face, center);
+    geometry.area_vector = handedness * geometry.area_vector;
+    return geometry;
+  } else if constexpr (Dim == 2) {
+    const auto center =
+        corner < 0 ? Mean(cell.vertices) : DiagonalMidpoint(cell, corner, corner ^ 3);
+    const auto edge = MeasureEdge(face[0], face[1]);
+    const auto tangent = face[1] - face[0];
+    const auto normal = Cross(face[0] - center, face[1] - center);
+    const Real length = Norm(normal);
+    const auto conormal =
+        length > 0 ? Cross(tangent, (Real{1} / length) * normal) : Point{};
+    return {edge, conormal};
+  } else {
+    const auto tangent = cell.vertices[upper] - cell.vertices[!upper];
+    const Real length = Norm(tangent);
+    return {{1, face[0]}, length > 0 ? (Real{1} / length) * tangent : Point{}};
   }
 }
 

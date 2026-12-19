@@ -57,6 +57,21 @@ struct PhysicalCoordinatesView {
     return corner < 0 ? MeasureCell(cell, handedness)
                       : MeasureRefinedCell(cell, corner, handedness);
   }
+
+  template <int Dim>
+  KOKKOS_INLINE_FUNCTION FaceGeometry Face(CoordinateDirection dir, bool upper, int k,
+                                           int j, int i) const {
+    KOKKOS_ASSERT(dir >= X1DIR && dir < X1DIR + Dim);
+    return MeasureCellFace(LoadCell<Dim>(*this, k, j, i), dir - X1DIR, upper,
+                           InheritedCorner<Dim>(k, j, i), handedness);
+  }
+
+  KOKKOS_INLINE_FUNCTION ElementGeometry Edge(CoordinateDirection dir, int k, int j,
+                                              int i) const {
+    KOKKOS_ASSERT(dir >= X1DIR && dir <= X3DIR);
+    return MeasureEdge((*this)(k, j, i), (*this)(k + (dir == X3DIR), j + (dir == X2DIR),
+                                                 i + (dir == X1DIR)));
+  }
 };
 
 struct PhysicalPeriodicImage {

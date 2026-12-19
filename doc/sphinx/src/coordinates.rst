@@ -91,6 +91,13 @@ the current vertices using the simplex decomposition. Geometry measures are leng
 in 1D, area in 2D, and volume in 3D. Existing coordinate accessors continue to
 use the analytic coordinate object.
 
+``PhysicalCoordinatesView::Face<Dim>`` returns a face's measure, centroid, and
+outward integrated area vector. In 2D that vector is the incident simplex's
+outward conormal scaled by edge length. ``Edge`` returns the length and midpoint
+along a logical direction from the supplied node. Solver kernels can call
+``Update::PhysicalFluxDivHelper<Dim>`` with fluxes averaged per unit physical
+face measure and oriented in the positive logical direction.
+
 Physical vertices can be carried through static and adaptive refinement on aligned
 blocks. A refined block inherits the parent simplex map, and derefinement injects
 coincident vertices. Derefinement is deferred if dropping a hanging vertex would
