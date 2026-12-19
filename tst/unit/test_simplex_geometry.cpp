@@ -186,6 +186,34 @@ TEST_CASE("Nested physical corners preserve measures and first moments", "[geome
   check.template operator()<3>();
 }
 
+TEST_CASE("Physical simplex points recover their logical cell coordinates",
+          "[geometry]") {
+  const auto check = []<int Dim>() {
+    auto root = LoadCell<Dim>(AffineNode, 0, 0, 0);
+    root.vertices[(1 << Dim) - 1] =
+        root.vertices[(1 << Dim) - 1] + Point{0.31, -0.27, 0.18};
+    for (int c = -1; c < (1 << Dim); ++c) {
+      const auto cell = c < 0 ? root : CornerCell(root, c);
+      for (Real x : {Real{0}, Real{0.22}, Real{0.5}, Real{0.91}, Real{1}}) {
+        for (Real y : {Real{0}, Real{0.3}, Real{0.5}, Real{1}}) {
+          for (Real z : {Real{0}, Real{0.4}, Real{0.5}, Real{1}}) {
+            const Point logical{x, Dim >= 2 ? y : 0, Dim == 3 ? z : 0};
+            auto physical = MapCellPoint(cell, logical, c);
+            Point recovered{};
+            REQUIRE(LocateCellPoint(cell, physical, recovered, c));
+            CHECK(Norm(logical - recovered) == Approx(0).margin(2e-6));
+          }
+        }
+      }
+      Point outside{};
+      CHECK_FALSE(LocateCellPoint(cell, Point{0, -100, 0}, outside, c));
+    }
+  };
+  check.template operator()<1>();
+  check.template operator()<2>();
+  check.template operator()<3>();
+}
+
 TEST_CASE("Physical face descriptors are oriented and additive under subdivision",
           "[geometry]") {
   auto parent = LoadCell<3>(AffineNode, 0, 0, 0);

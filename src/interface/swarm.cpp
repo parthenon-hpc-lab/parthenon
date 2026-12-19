@@ -75,6 +75,21 @@ SwarmDeviceContext Swarm::GetDeviceContext() const {
   return context;
 }
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+PhysicalParticleLocator Swarm::GetPhysicalParticleLocator() const {
+  auto block = GetBlockPointer();
+  PARTHENON_REQUIRE_THROWS(block->pmy_mesh &&
+                               block->pmy_mesh->packages.AllPackages().count(
+                                   geometry::physical_coordinates_package),
+                           "Physical particle lookup requires an opt-in px mesh");
+  const auto &bounds = block->cellbounds;
+  constexpr auto interior = IndexDomain::interior;
+  return {geometry::GetPhysicalCoordinates(*block), bounds.GetBoundsI(interior),
+          bounds.GetBoundsJ(interior), bounds.GetBoundsK(interior),
+          block->pmy_mesh->ndim};
+}
+#endif
+
 Swarm::Swarm(const std::string &label, const Metadata &metadata,
              const std::size_t nmax_pool_in)
     : label_(label), m_(metadata), nmax_pool_(nmax_pool_in), mask_("mask", nmax_pool_),

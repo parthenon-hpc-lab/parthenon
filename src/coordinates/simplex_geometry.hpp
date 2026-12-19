@@ -7,6 +7,7 @@
 #define COORDINATES_SIMPLEX_GEOMETRY_HPP_
 
 #include <cstddef>
+#include <limits>
 
 #include <Kokkos_Array.hpp>
 #include <Kokkos_Macros.hpp>
@@ -109,48 +110,6 @@ KOKKOS_INLINE_FUNCTION CellVertices<Dim> LoadCell(const GetNode &node, int k, in
   return cell;
 }
 
-// Map a point in the unit logical cell through the segment, triangle, or tetrahedron
-// containing it. The largest centered logical component chooses the boundary face.
-template <int Dim>
-KOKKOS_INLINE_FUNCTION Point MapCellPoint(const CellVertices<Dim> &cell,
-                                          const Point &logical) {
-  if constexpr (Dim == 1) {
-    return cell.vertices[0] + logical[0] * (cell.vertices[1] - cell.vertices[0]);
-  } else {
-    const Point center = Mean(cell.vertices);
-    Point x{};
-    int face_axis = 0;
-    for (int d = 0; d < Dim; ++d) {
-      x[d] = 2 * logical[d] - 1;
-      if (Kokkos::abs(x[d]) > Kokkos::abs(x[face_axis])) face_axis = d;
-    }
-    const int side = x[face_axis] >= 0;
-    const int face_bit = side << face_axis;
-    const Real face_radius = Kokkos::abs(x[face_axis]);
-    int u = (face_axis + 1) % Dim;
-    if constexpr (Dim == 2) {
-      return center +
-             (Real{0.5} * (face_radius - x[u])) * (cell.vertices[face_bit] - center) +
-             (Real{0.5} * (face_radius + x[u])) *
-                 (cell.vertices[face_bit | (1 << u)] - center);
-    } else {
-      int v = (face_axis + 2) % Dim;
-      if (Kokkos::abs(x[v]) > Kokkos::abs(x[u])) {
-        const int previous_u = u;
-        u = v;
-        v = previous_u;
-      }
-      const int edge_bits = face_bit | ((x[u] >= 0) << u);
-      const Real edge_radius = Kokkos::abs(x[u]);
-      return center +
-             (face_radius - edge_radius) * (Mean(cell.Face(face_axis, side)) - center) +
-             (Real{0.5} * (edge_radius - x[v])) * (cell.vertices[edge_bits] - center) +
-             (Real{0.5} * (edge_radius + x[v])) *
-                 (cell.vertices[edge_bits | (1 << v)] - center);
-    }
-  }
-}
-
 namespace detail {
 
 template <typename Vertex>
@@ -229,6 +188,132 @@ KOKKOS_INLINE_FUNCTION HexFanCenters CornerFanCenters(const CellVertices<3> &chi
     for (int side = 0; side < 2; ++side)
       centers.faces[2 * axis + side] = CornerFaceCenter(child, corner, axis, side);
   return centers;
+}
+
+template <int Dim>
+KOKKOS_INLINE_FUNCTION Point CellFanCenter(const CellVertices<Dim> &cell, int corner) {
+  return corner < 0 ? Mean(cell.vertices)
+                    : DiagonalMidpoint(cell, corner, corner ^ ((1 << Dim) - 1));
+}
+
+// Map a point in the unit logical cell through the segment, triangle, or tetrahedron
+// containing it. The largest centered logical component chooses the boundary face.
+template <int Dim>
+KOKKOS_INLINE_FUNCTION Point MapCellPoint(const CellVertices<Dim> &cell,
+                                          const Point &logical, int corner = -1) {
+  if constexpr (Dim == 1) {
+    return cell.vertices[0] + logical[0] * (cell.vertices[1] - cell.vertices[0]);
+  } else {
+    const Point center = CellFanCenter(cell, corner);
+    Point x{};
+    int face_axis = 0;
+    for (int d = 0; d < Dim; ++d) {
+      x[d] = 2 * logical[d] - 1;
+      if (Kokkos::abs(x[d]) > Kokkos::abs(x[face_axis])) face_axis = d;
+    }
+    const int side = x[face_axis] >= 0;
+    const int face_bit = side << face_axis;
+    const Real face_radius = Kokkos::abs(x[face_axis]);
+    int u = (face_axis + 1) % Dim;
+    if constexpr (Dim == 2) {
+      return center +
+             (Real{0.5} * (face_radius - x[u])) * (cell.vertices[face_bit] - center) +
+             (Real{0.5} * (face_radius + x[u])) *
+                 (cell.vertices[face_bit | (1 << u)] - center);
+    } else {
+      int v = (face_axis + 2) % Dim;
+      if (Kokkos::abs(x[v]) > Kokkos::abs(x[u])) {
+        const int previous_u = u;
+        u = v;
+        v = previous_u;
+      }
+      const int edge_bits = face_bit | ((x[u] >= 0) << u);
+      const Real edge_radius = Kokkos::abs(x[u]);
+      const auto center_face = corner < 0
+                                   ? Mean(cell.Face(face_axis, side))
+                                   : CornerFaceCenter(cell, corner, face_axis, side);
+      return center + (face_radius - edge_radius) * (center_face - center) +
+             (Real{0.5} * (edge_radius - x[v])) * (cell.vertices[edge_bits] - center) +
+             (Real{0.5} * (edge_radius + x[v])) *
+                 (cell.vertices[edge_bits | (1 << v)] - center);
+    }
+  }
+}
+
+// Find the unit-cell logical coordinates of a point in the physical simplex fan.
+// Shared simplex boundaries admit the same logical point from either side.
+template <int Dim>
+KOKKOS_INLINE_FUNCTION bool LocateCellPoint(const CellVertices<Dim> &cell,
+                                            const Point &position, Point &logical,
+                                            int corner = -1) {
+  constexpr Real tolerance = 64 * std::numeric_limits<Real>::epsilon();
+  auto accept = [&](Point bary, const Point &v0, const Point &v1, const Point &v2,
+                    const Point &v3) {
+    const Real sum = bary[0] + bary[1] + bary[2];
+    if (!(bary[0] >= -tolerance && bary[1] >= -tolerance && bary[2] >= -tolerance &&
+          sum <= 1 + tolerance))
+      return false;
+    logical = (1 - sum) * v0 + bary[0] * v1 + bary[1] * v2 + bary[2] * v3;
+    for (int d = 0; d < Dim; ++d)
+      logical[d] = Kokkos::min(Real{1}, Kokkos::max(Real{0}, logical[d]));
+    return true;
+  };
+  if constexpr (Dim == 1) {
+    const auto edge = cell.vertices[1] - cell.vertices[0];
+    const auto offset = position - cell.vertices[0];
+    const Real squared_length = Dot(edge, edge);
+    if (!(squared_length > 0)) return false;
+    const Real t = Dot(offset, edge) / squared_length;
+    const auto residual = offset - t * edge;
+    if (!(Dot(residual, residual) <= tolerance * tolerance * squared_length))
+      return false;
+    return accept({t, 0, 0}, {}, {1, 0, 0}, {}, {});
+  } else {
+    const auto center = CellFanCenter(cell, corner);
+    const auto offset = position - center;
+    CellVertices<Dim> reference;
+    for (int v = 0; v < (1 << Dim); ++v)
+      reference.vertices[v] = {Real(v & 1), Real((v >> 1) & 1), Real((v >> 2) & 1)};
+    const auto logical_center = Mean(reference.vertices);
+    for (int axis = 0; axis < Dim; ++axis) {
+      for (int side = 0; side < 2; ++side) {
+        const auto face = cell.Face(axis, side);
+        const auto ref = reference.Face(axis, side);
+        if constexpr (Dim == 2) {
+          const auto a = face[0] - center;
+          const auto b = face[1] - center;
+          const auto normal = Cross(a, b);
+          const Real norm = Dot(normal, normal);
+          if (!(norm > 0)) continue;
+          const Real distance = Dot(normal, offset);
+          if (!(distance * distance <=
+                tolerance * tolerance * norm * Kokkos::max(Dot(a, a), Dot(b, b))))
+            continue;
+          const Point bary{Dot(Cross(offset, b), normal) / norm,
+                           Dot(Cross(a, offset), normal) / norm, 0};
+          if (accept(bary, logical_center, ref[0], ref[1], {})) return true;
+        } else {
+          const auto face_center =
+              corner < 0 ? Mean(face) : CornerFaceCenter(cell, corner, axis, side);
+          const auto ref_face_center = Mean(ref);
+          const auto a = face_center - center;
+          for (int e = 0; e < 4; ++e) {
+            const int next = (e + 1) % 4;
+            const auto b = face[e] - center;
+            const auto c = face[next] - center;
+            const Real det = Dot(a, Cross(b, c));
+            if (det == 0) continue;
+            const Point bary{Dot(offset, Cross(b, c)) / det,
+                             Dot(a, Cross(offset, c)) / det,
+                             Dot(a, Cross(b, offset)) / det};
+            if (accept(bary, logical_center, ref_face_center, ref[e], ref[next]))
+              return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
 }
 
 template <typename Visit>

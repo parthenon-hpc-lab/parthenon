@@ -13,6 +13,7 @@
 #include "application_input.hpp"
 #include "bvals/comms/bvals_in_one.hpp"
 #include "coordinates/physical_coordinates.hpp"
+#include "interface/swarm.hpp"
 #include "interface/update.hpp"
 #include "mesh/mesh.hpp"
 #include "mesh/mesh_refinement.hpp"
@@ -1134,6 +1135,39 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   CHECK(corner_mass(false) == Approx(0).margin(2e-6));
   check_totals(varied_totals, false);
   check_nodal(varied_nodal);
+}
+
+TEST_CASE("Swarms can locate Cartesian particle positions on the physical mesh",
+          "[geometry][MPI]") {
+  if (Globals::nranks != 1) return;
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true);
+  Packages_t packages;
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+  const auto block = mesh.block_list.front();
+  Swarm swarm("physical particle lookup", Metadata({Metadata::Swarm}), 1);
+  swarm.SetBlockPointer(block);
+  const auto locator = swarm.GetPhysicalParticleLocator();
+  Kokkos::View<Real, DevMemSpace> error("physical particle lookup error");
+  Kokkos::parallel_for(
+      "Locate a physical particle on the simplex mesh", 1, KOKKOS_LAMBDA(int) {
+        const int i = locator.ib.s + 1;
+        const int j = locator.jb.s + 1;
+        const int k = locator.kb.s + 1;
+        const Point reference{0.25, 0.6, 0.9};
+        const auto position = locator.positions.PhysicalPoint<3>(k, j, i, reference);
+        Kokkos::Array<int, 3> cell{-1, -1, -1};
+        Point logical{};
+        const bool found = locator.Locate(position, cell, logical);
+        const bool correct_cell = cell[0] == i && cell[1] == j && cell[2] == k;
+        const bool rejects_exterior = !locator.Locate({-100, -100, -100}, cell, logical);
+        error() =
+            found && correct_cell && rejects_exterior ? Norm(logical - reference) : 1;
+      });
+  CHECK(Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), error)() ==
+        Approx(0).margin(2e-6));
 }
 
 TEST_CASE("Nodal sums include only coincident vertices across AMR interfaces",

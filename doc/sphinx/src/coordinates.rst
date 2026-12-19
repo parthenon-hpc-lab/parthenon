@@ -103,6 +103,12 @@ use physical measures in the standard flux-divergence and flux-correction
 tasks when ``px`` is enabled. Flux correction averages the fine flux densities
 by the physical measures of the shared subfaces.
 
+``PhysicalPoint<Dim>`` maps unit-cell coordinates to Cartesian positions.
+``LogicalPoint<Dim>`` inverts that map for a point in a candidate cell.
+``Swarm::GetPhysicalParticleLocator()`` provides a device-side lookup for Cartesian
+particle positions within the swarm's current block. Pass the particle's previous
+cell as a hint to avoid searching the block.
+
 Physical vertices can be carried through static and adaptive refinement on aligned
 blocks. A refined block inherits the parent simplex map, and derefinement injects
 coincident vertices. Derefinement is deferred if dropping a hanging vertex would

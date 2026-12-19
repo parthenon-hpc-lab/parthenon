@@ -112,6 +112,9 @@ class Swarm {
   }
 
   SwarmDeviceContext GetDeviceContext() const;
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  PhysicalParticleLocator GetPhysicalParticleLocator() const;
+#endif
 
   // Set the pointer to the mesh block for this swarm
   void SetBlockPointer(std::weak_ptr<MeshBlock> pmb) { pmy_block = pmb; }

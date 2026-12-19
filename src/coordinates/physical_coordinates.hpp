@@ -59,6 +59,20 @@ struct PhysicalCoordinatesView {
   }
 
   template <int Dim>
+  KOKKOS_INLINE_FUNCTION Point PhysicalPoint(int k, int j, int i,
+                                             const Point &logical) const {
+    return MapCellPoint(LoadCell<Dim>(*this, k, j, i), logical,
+                        InheritedCorner<Dim>(k, j, i));
+  }
+
+  template <int Dim>
+  KOKKOS_INLINE_FUNCTION bool LogicalPoint(int k, int j, int i, const Point &position,
+                                           Point &logical) const {
+    return LocateCellPoint(LoadCell<Dim>(*this, k, j, i), position, logical,
+                           InheritedCorner<Dim>(k, j, i));
+  }
+
+  template <int Dim>
   KOKKOS_INLINE_FUNCTION FaceGeometry Face(CoordinateDirection dir, bool upper, int k,
                                            int j, int i) const {
     KOKKOS_ASSERT(dir >= X1DIR && dir < X1DIR + Dim);

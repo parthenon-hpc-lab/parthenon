@@ -16,6 +16,7 @@
 #include <cstdio>
 
 #include "coordinates/coordinates.hpp"
+#include "coordinates/physical_coordinates.hpp"
 #include "utils/utils.hpp"
 
 namespace parthenon {
@@ -37,6 +38,43 @@ struct SwarmKeyComparator {
     return s1.sort_idx_ < s2.sort_idx_;
   }
 };
+
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+struct PhysicalParticleLocator {
+  geometry::PhysicalCoordinatesView positions;
+  IndexRange ib, jb, kb;
+  int ndim;
+
+  // The input cell is a hint in (i,j,k) order. On success it identifies a containing
+  // interior cell and logical holds coordinates in that cell's unit cube.
+  KOKKOS_INLINE_FUNCTION bool Locate(const geometry::Point &position,
+                                     Kokkos::Array<int, 3> &cell,
+                                     geometry::Point &logical) const {
+    if (ndim == 3) return Locate<3>(position, cell, logical);
+    if (ndim == 2) return Locate<2>(position, cell, logical);
+    return Locate<1>(position, cell, logical);
+  }
+
+ private:
+  template <int Dim>
+  KOKKOS_INLINE_FUNCTION bool Locate(const geometry::Point &position,
+                                     Kokkos::Array<int, 3> &cell,
+                                     geometry::Point &logical) const {
+    const auto [i0, j0, k0] = cell;
+    if (i0 >= ib.s && i0 <= ib.e && j0 >= jb.s && j0 <= jb.e && k0 >= kb.s &&
+        k0 <= kb.e && positions.LogicalPoint<Dim>(k0, j0, i0, position, logical))
+      return true;
+    for (int k = kb.s; k <= kb.e; ++k)
+      for (int j = jb.s; j <= jb.e; ++j)
+        for (int i = ib.s; i <= ib.e; ++i)
+          if (positions.LogicalPoint<Dim>(k, j, i, position, logical)) {
+            cell = {i, j, k};
+            return true;
+          }
+    return false;
+  }
+};
+#endif
 
 // TODO(BRR) Template this class on coordinates/pass appropriate additional args to e.g.
 // coords_.CellWidthFA()
