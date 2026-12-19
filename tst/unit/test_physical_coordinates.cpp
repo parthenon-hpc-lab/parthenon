@@ -58,6 +58,35 @@ nx3 = 4
 )";
   pin.LoadFromStream(input);
 }
+
+void MoveMixedFace(const MeshBlock &block, const ParArrayND<Real, VariableState> &target,
+                   int transverse_blocks, Real shift) {
+  const auto coords = block.coords;
+  const auto ib = block.cellbounds.GetBoundsI(IndexDomain::interior);
+  const auto jb = block.cellbounds.GetBoundsJ(IndexDomain::interior);
+  const auto kb = block.cellbounds.GetBoundsK(IndexDomain::interior);
+  const auto moved = target;
+  Kokkos::parallel_for(
+      "Move a coarse/fine face through its common simplex map",
+      Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
+                                             {kb.e + 2, jb.e + 2, ib.e + 2}),
+      KOKKOS_LAMBDA(int k, int j, int i) {
+        const Point reference{8 * (coords.Xf<X1DIR>(i) - 1),
+                              8 * transverse_blocks * (coords.Xf<X2DIR>(j) - Real{0.25}),
+                              4 * transverse_blocks * (coords.Xf<X3DIR>(k) - Real{0.5})};
+        const Point base{Kokkos::floor(reference[0]), Kokkos::floor(reference[1]),
+                         Kokkos::floor(reference[2])};
+        const auto displacement = LoadCell<3>(
+            [&](int z, int y, int x) {
+              const bool moved_corner = base[0] + x == 4 &&
+                                        base[1] + y == 2 * transverse_blocks &&
+                                        base[2] + z == 2 * transverse_blocks;
+              return Point{moved_corner ? shift : Real{0}, 0, 0};
+            },
+            0, 0, 0);
+        moved(0, k, j, i) += MapCellPoint(displacement, reference - base)[0];
+      });
+}
 } // namespace
 
 TEST_CASE("Physical coordinates are enrolled and initialized on opt-in meshes",
@@ -425,12 +454,96 @@ TEST_CASE("Mesh rezoning uses one owner at an eight-block corner",
   }
 }
 
+TEST_CASE("Swept faces transfer cell-centered fields across a moving AMR interface",
+          "[geometry][remap][MPI][remap-nodal]") {
+  if (Globals::nranks > 2 || !IsCoord<UniformCartesian>()) return;
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true, {2, 1, 1});
+  pin.SetString("parthenon/mesh", "refinement", "static");
+  constexpr char refined[] = "parthenon/static_refinement0";
+  pin.SetInteger(refined, "level", 1);
+  pin.SetReal(refined, "x1min", 1.01);
+  pin.SetReal(refined, "x1max", 1.49);
+  pin.SetReal(refined, "x2min", 0.25);
+  pin.SetReal(refined, "x2max", 0.75);
+  pin.SetReal(refined, "x3min", 0.5);
+  pin.SetReal(refined, "x3max", 1.5);
+  Packages_t packages;
+  auto pkg = std::make_shared<StateDescriptor>("cell_sweep_amr_test");
+  const std::array<std::string, 4> names{"rho", "integral", "vol_avg", "mass_avg"};
+  const std::array<MetadataFlag, 4> policies{
+      Metadata::RemapDensity, Metadata::RemapExtensive, Metadata::RemapVolumeWeighted,
+      Metadata::RemapMassWeighted};
+  for (int f = 0; f < names.size(); ++f)
+    pkg->AddField(names[f], Metadata({Metadata::Cell, policies[f]}));
+  packages.Add(pkg);
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+  mesh.Initialize(false, &pin, &app);
+  REQUIRE(mesh.nbtotal == 9);
+  auto totals = [&](bool initialize) {
+    std::array<Real, 5> result{};
+    for (const auto &block : mesh.block_list) {
+      const auto state = block->meshblock_data.Get();
+      const auto view = GetPhysicalCoordinates(*block);
+      const bool fine = view.inherited_fan;
+      const auto density = state->GetVarPtr(names[0])->data;
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
+                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+      for (int f = 0; f < names.size(); ++f) {
+        const auto field = state->GetVarPtr(names[f])->data;
+        Real sum = 0;
+        Kokkos::parallel_reduce(
+            "Integrate cell fields on a moving AMR mesh", cells,
+            KOKKOS_LAMBDA(int k, int j, int i, Real &value) {
+              const Real volume = view.Cell<3>(k, j, i).measure;
+              if (initialize) {
+                field(k, j, i) =
+                    f == 1 ? (fine ? 7 : 3) * volume : (fine ? 2 + f : 1 + f);
+              }
+              const Real weight = f == 1 ? 1 : (f == 3 ? density(k, j, i) : 1) * volume;
+              value += field(k, j, i) * weight;
+            },
+            sum);
+        result[f] += sum;
+        if (f == 0 && !fine) result[4] += sum;
+      }
+    }
+#ifdef MPI_PARALLEL
+    PARTHENON_MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, result.data(), result.size(),
+                                      MPI_PARTHENON_REAL, MPI_SUM, MPI_COMM_WORLD));
+#endif
+    return result;
+  };
+  const auto initial = totals(true);
+  for (const Real shift : {Real{-0.02}, Real{0.01}}) {
+    std::vector<ParArrayND<Real, VariableState>> proposed;
+    for (const auto &block : mesh.block_list) {
+      const auto src = GetPhysicalCoordinates(*block).nodes;
+      auto &target = proposed.emplace_back("moving cell AMR geometry", 3, src.GetDim(3),
+                                           src.GetDim(2), src.GetDim(1));
+      target.DeepCopy(src);
+      MoveMixedFace(*block, target, 1, shift);
+    }
+    REQUIRE(RezoneMesh(mesh, proposed));
+    const auto result = totals(false);
+    for (int f = 0; f < names.size(); ++f)
+      CHECK(result[f] == Approx(initial[f]).epsilon(2e-6));
+    CHECK(result[4] > initial[4]);
+  }
+}
+
 TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
           "[geometry][remap][MPI][remap-nodal]") {
   const int transverse_blocks = GENERATE(1, 2);
-  const int refinement_case = GENERATE(0, 1, 2);
+  const int refinement_case = GENERATE(0, 1, 2, 3);
   const bool refined = refinement_case > 0;
-  const bool mixed = refinement_case == 2;
+  const bool mixed = refinement_case >= 2;
+  const bool normal_motion = refinement_case == 3;
   if (Globals::nranks > 2 * transverse_blocks * transverse_blocks) return;
   const GhostCells ghosts;
   ParameterInput pin;
@@ -609,6 +722,10 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
       const int seam = left ? ib.e + 1 : ib.s;
       const auto jb = bounds.GetBoundsJ(IndexDomain::interior);
       const auto kb = bounds.GetBoundsK(IndexDomain::interior);
+      if (normal_motion) {
+        MoveMixedFace(block, target, transverse_blocks, shift);
+        continue;
+      }
       if (refined) {
         const auto coords = block.coords;
         const auto moved = target;
@@ -653,8 +770,9 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
         auto view = GetPhysicalCoordinates(block);
         const auto [i, j, k] = view.interior_start;
         const int face = i + block.block_size.nx(X1DIR);
-        CHECK(view.nodes.GetHostMirrorAndCopy()(1, k + 1, j + 1, face) ==
-              proposed[b].GetHostMirrorAndCopy()(1, k + 1, j + 1, face));
+        const int component = normal_motion ? 0 : 1;
+        CHECK(view.nodes.GetHostMirrorAndCopy()(component, k + 1, j + 1, face) ==
+              Approx(proposed[b].GetHostMirrorAndCopy()(component, k + 1, j + 1, face)));
       }
     }
     const auto remapped = totals();

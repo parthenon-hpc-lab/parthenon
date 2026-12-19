@@ -201,7 +201,7 @@ BlockSweeps AllocateSweeps(const IndexShape &bounds, const OpenFaces &open) {
 
 bool FixedVerticesValid(const PhysicalCoordinatesView &old,
                         const PhysicalCoordinatesView &proposed,
-                        const BlockSweeps &sweeps, const OpenFaces &movable = {}) {
+                        const BlockSweeps &sweeps) {
   const auto &px = proposed.nodes;
   const auto nodes = BoxPolicy({0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)});
   int invalid = 0;
@@ -215,8 +215,8 @@ bool FixedVerticesValid(const PhysicalCoordinatesView &old,
           const int low = bounds[axis].s;
           const int high = bounds[axis].e + 1;
           fixed |= idx[axis] < low || idx[axis] > high ||
-                   (idx[axis] == low && !movable[2 * axis]) ||
-                   (idx[axis] == high && !movable[2 * axis + 1]);
+                   (idx[axis] == low && !sweeps.open[2 * axis]) ||
+                   (idx[axis] == high && !sweeps.open[2 * axis + 1]);
         }
         if (!fixed) return;
         const auto a = old(k, j, i);
@@ -226,31 +226,6 @@ bool FixedVerticesValid(const PhysicalCoordinatesView &old,
       },
       invalid);
   return invalid == 0;
-}
-
-bool FixedInterfacesValid(const PhysicalCoordinatesView &old,
-                          const PhysicalCoordinatesView &proposed,
-                          const std::vector<detail::FixedInterfaceNodes> &fixed) {
-  for (const auto &[bounds, stride] : fixed) {
-    const auto &[ib, jb, kb] = bounds;
-    int changed = 0;
-    Kokkos::parallel_reduce(
-        "Check fixed coarse/fine interface vertices",
-        BoxPolicy({0, 0, 0}, {(kb.e - kb.s) / stride + 1, (jb.e - jb.s) / stride + 1,
-                              (ib.e - ib.s) / stride + 1}),
-        KOKKOS_LAMBDA(int dk, int dj, int di, int &count) {
-          const int k = kb.s + stride * dk;
-          const int j = jb.s + stride * dj;
-          const int i = ib.s + stride * di;
-          const auto a = old(k, j, i);
-          const auto b = proposed(k, j, i);
-          for (int d = 0; d < 3; ++d)
-            count += a[d] != b[d];
-        },
-        changed);
-    if (changed) return false;
-  }
-  return true;
 }
 
 bool OldVerticesAgree(const PhysicalCoordinatesView &old,
@@ -385,6 +360,7 @@ bool ValidateTransfers(const BlockSweeps &sweeps, const Array &density,
   return invalid == 0;
 }
 
+template <bool DonorsPerVolume = false>
 Array StageField(const Array &values, const Array &original, RemapKind mode,
                  const BlockSweeps &sweeps, const Array &density,
                  const ParArray3DRaw<Real> &new_mass) {
@@ -403,9 +379,11 @@ Array StageField(const Array &values, const Array &original, RemapKind mode,
             for (int n = 0; n < n4; ++n) {
               auto sample = [&](int sk, int sj, int si) {
                 const Real value = values(l, m, n, sk, sj, si);
-                if (mode == RemapKind::integral)
-                  return value / sweeps.old_volume(sk, sj, si);
-                if (mode == RemapKind::mass_average) return value * density(sk, sj, si);
+                if constexpr (!DonorsPerVolume) {
+                  if (mode == RemapKind::integral)
+                    return value / sweeps.old_volume(sk, sj, si);
+                  if (mode == RemapKind::mass_average) return value * density(sk, sj, si);
+                }
                 return value;
               };
               const Real integral =
@@ -433,6 +411,27 @@ struct BlockRezone {
   ParArray3DRaw<Real> mass;
   std::vector<Array> staged;
 };
+
+Array CellDonorDensity(const BlockRezone &block, const Array &field, RemapKind mode) {
+  auto donors = Clone(field, "rezone cell donors");
+  if (mode == RemapKind::integral || mode == RemapKind::mass_average) {
+    const auto &sweeps = block.sweeps;
+    const auto density = block.density;
+    const auto volume = sweeps.old_volume;
+    const int n6 = field.GetDim(6), n5 = field.GetDim(5), n4 = field.GetDim(4);
+    Kokkos::parallel_for(
+        "Convert cell donors to integrals per volume", sweeps.Cells(),
+        KOKKOS_LAMBDA(int k, int j, int i) {
+          const Real factor =
+              mode == RemapKind::integral ? 1 / volume(k, j, i) : density(k, j, i);
+          for (int l = 0; l < n6; ++l)
+            for (int m = 0; m < n5; ++m)
+              for (int n = 0; n < n4; ++n)
+                donors(l, m, n, k, j, i) *= factor;
+        });
+  }
+  return donors;
+}
 
 struct CornerRezone {
   CornerIndex map;
@@ -611,6 +610,7 @@ bool StageCornerRemap(const Mesh &mesh, detail::RezoneExchange &exchange,
                       const std::vector<Array> &old_halo) {
   std::vector<CornerRezone> corners;
   std::vector<Array> density;
+  std::vector<detail::SweepArray> sweeps;
   bool accepted = true;
   for (std::size_t b = 0; b < blocks.size(); ++b) {
     const auto &block = *mesh.block_list[b];
@@ -629,9 +629,11 @@ bool StageCornerRemap(const Mesh &mesh, detail::RezoneExchange &exchange,
   for (std::size_t b = 0; b < blocks.size(); ++b) {
     PrepareCornerDensity(corners[b], blocks[b]);
     density.push_back(corners[b].density);
+    sweeps.push_back(corners[b].sweeps.positive_faces);
   }
+  if (mesh.multilevel) exchange.ShareSweptFaces(sweeps, CellLevel::fine);
   if (!density.empty() && density.front().IsAllocated())
-    exchange.Exchange(density, TopologicalElement::CC, CellLevel::fine);
+    exchange.ExchangeSweptDonors(density, sweeps, CellLevel::fine);
 
   for (auto &corner : corners)
     accepted &= ValidateTransfers(corner.sweeps, corner.density, corner.new_mass);
@@ -660,7 +662,7 @@ bool StageCornerRemap(const Mesh &mesh, detail::RezoneExchange &exchange,
         const auto &values = nodal ? old_nodal[b] : blocks[b].fields[f].first->data;
         donors.push_back(ExpandCornerDonors(corners[b], values, mode, nodal));
       }
-      exchange.Exchange(donors, TopologicalElement::CC, CellLevel::fine);
+      exchange.ExchangeSweptDonors(donors, sweeps, CellLevel::fine);
     }
     std::vector<Array> staged;
     for (std::size_t b = 0; b < blocks.size(); ++b) {
@@ -769,9 +771,7 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
     } catch (...) {
       invalid_schema = std::current_exception();
     }
-    accepted &= FixedVerticesValid(rezone.old, rezone.proposed, rezone.sweeps,
-                                   exchange.MovableFaces(b)) &&
-                FixedInterfacesValid(rezone.old, rezone.proposed, exchange.FixedNodes(b));
+    accepted &= FixedVerticesValid(rezone.old, rezone.proposed, rezone.sweeps);
   }
   if (!exchange.AllRanksAccept(!invalid_schema)) {
     if (invalid_schema) std::rethrow_exception(invalid_schema);
@@ -783,14 +783,14 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
 
   exchange.Exchange(old_halo, TopologicalElement::NN);
   exchange.Exchange(new_halo, TopologicalElement::NN);
-  if (mesh.multilevel && !exchange.ValidAMRInterfaces(new_halo)) return false;
-  std::vector<Array> volumes;
+  if (mesh.multilevel && !exchange.ValidAMRInterfaces(new_halo, &old_halo)) return false;
+  std::vector<detail::SweepArray> sweeps;
   for (int b = 0; b < blocks.size(); ++b) {
     auto &block = blocks[b];
     const auto shared_old = WithPositions(block.old, old_halo[b]);
     accepted &= OldVerticesAgree(block.old, shared_old, block.sweeps);
     if (!remap_nodes) accepted &= MeasureMotion(shared_old, block.proposed, block.sweeps);
-    volumes.push_back(block.sweeps.old_volume);
+    sweeps.push_back(block.sweeps.positive_faces);
   }
   if (!exchange.AllRanksAccept(accepted)) return false;
 
@@ -802,16 +802,16 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
     return true;
   }
 
-  exchange.Exchange(volumes, TopologicalElement::CC);
+  if (mesh.multilevel) exchange.ShareSweptFaces(sweeps, CellLevel::same);
   const auto field_count = remap_labels.size();
   std::vector<std::vector<Array>> donors(field_count);
   for (std::size_t f = 0; f < field_count; ++f) {
     for (auto &block : blocks) {
       const auto &[var, mode] = block.fields[f];
-      auto &copy = donors[f].emplace_back(Clone(var->data, "rezone donors"));
+      auto &copy = donors[f].emplace_back(CellDonorDensity(block, var->data, mode));
       if (mode == RemapKind::density) block.density = copy;
     }
-    exchange.Exchange(donors[f], TopologicalElement::CC);
+    exchange.ExchangeSweptDonors(donors[f], sweeps, CellLevel::same);
   }
 
   for (auto &block : blocks)
@@ -821,9 +821,9 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
   for (int b = 0; b < blocks.size(); ++b) {
     auto &block = blocks[b];
     for (std::size_t f = 0; f < field_count; ++f)
-      block.staged.push_back(StageField(donors[f][b], block.fields[f].first->data,
-                                        block.fields[f].second, block.sweeps,
-                                        block.density, block.mass));
+      block.staged.push_back(StageField<true>(donors[f][b], block.fields[f].first->data,
+                                              block.fields[f].second, block.sweeps,
+                                              block.density, block.mass));
   }
   for (auto &block : blocks)
     Commit(block);

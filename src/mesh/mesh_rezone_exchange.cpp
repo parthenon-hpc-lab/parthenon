@@ -87,9 +87,63 @@ SharedNodeIndex GetSharedNodeIndex(const MeshBlock &block, const NeighborBlock &
   return shared;
 }
 
+struct MixedFaceIndex {
+  SpatiallyMaskedIndexer6D packed;
+  Kokkos::Array<int, 3> start{}, stride{};
+  int axis;
+  bool upper, fine;
+
+  KOKKOS_INLINE_FUNCTION FaceSweep &Sweep(const SweepArray &sweeps, int x, int y,
+                                          int z) const {
+    return sweeps(axis, z - (!upper && axis == 2), y - (!upper && axis == 1),
+                  x - (!upper && axis == 0));
+  }
+};
+
+MixedFaceIndex GetMixedFaceIndex(const MeshBlock &block, const NeighborBlock &nb,
+                                 const FieldArray &array, CellLevel level,
+                                 bool sweep_only) {
+  const int face = nb.offsets.Face();
+  MixedFaceIndex index;
+  index.axis = face / 2;
+  index.upper = face % 2;
+  index.fine = block.loc.level() > nb.loc.level();
+  const auto &shape = block.GetCellBounds(level);
+  constexpr auto interior = IndexDomain::interior;
+  NodeBounds ranges{shape.GetBoundsI(interior), shape.GetBoundsJ(interior),
+                    shape.GetBoundsK(interior)};
+  for (int axis = 0; axis < 3; ++axis) {
+    auto &[lo, hi] = ranges[axis];
+    index.stride[axis] = 1;
+    if (axis == index.axis) {
+      if (index.upper) lo = hi;
+      hi = lo;
+    } else if (index.fine) {
+      index.stride[axis] = 2;
+    } else {
+      const int half = (hi - lo + 1) / 2;
+      if (nb.origin_loc.l(axis) & 1) {
+        lo += half;
+      } else {
+        hi -= half;
+      }
+    }
+    index.start[axis] = lo;
+    hi = (hi - lo) / index.stride[axis];
+    lo = 0;
+  }
+  const IndexRange nl{0, sweep_only ? 0 : array.GetDim(6) - 1};
+  const IndexRange nm{0, sweep_only ? 0 : array.GetDim(5) - 1};
+  const IndexRange nc{0, sweep_only ? 1 : array.GetDim(4) - 1};
+  index.packed = SpatiallyMaskedIndexer6D(block_ownership_t(true), nl, nm, nc, ranges[2],
+                                          ranges[1], ranges[0]);
+  return index;
+}
+
 struct HaloBuffer {
   SpatiallyMaskedIndexer6D receive;
   SharedNodeIndex shared;
+  MixedFaceIndex mixed;
   DeviceBuffer send;
   DeviceBuffer incoming;
 #ifdef MPI_PARALLEL
@@ -114,8 +168,7 @@ bool SharesInterface(const MeshBlock &block, const NeighborBlock &neighbor,
 } // namespace
 
 RezoneExchange::RezoneExchange(Mesh &mesh, Interfaces interfaces)
-    : mesh_(mesh), interfaces_(interfaces), faces_(mesh.block_list.size()),
-      movable_faces_(mesh.block_list.size()), fixed_nodes_(mesh.block_list.size()) {
+    : mesh_(mesh), interfaces_(interfaces), faces_(mesh.block_list.size()) {
   const bool nodes_only = interfaces == Interfaces::shared_nodes;
   std::map<std::tuple<int, int, int>, int> local_link;
   bool compatible = true;
@@ -128,14 +181,7 @@ RezoneExchange::RezoneExchange(Mesh &mesh, Interfaces interfaces)
         compatible &= neighbor.lcoord_trans.dir_connection[axis] == axis &&
                       !neighbor.lcoord_trans.dir_flip[axis];
       }
-      if (neighbor.offsets.IsFace()) {
-        movable_faces_[b][neighbor.offsets.Face()] = true;
-        if (same) faces_[b][neighbor.offsets.Face()] = true;
-      }
-      if (!same && !nodes_only) {
-        const int stride = neighbor.loc.level() < block.loc.level() ? 2 : 1;
-        fixed_nodes_[b].push_back({SharedBounds(block, neighbor), stride});
-      }
+      if (neighbor.offsets.IsFace()) faces_[b][neighbor.offsets.Face()] = true;
       local_link.emplace(
           std::make_tuple(block.gid, neighbor.gid, neighbor.offsets.GetIdx()),
           links_.size());
@@ -177,7 +223,19 @@ void RezoneExchange::SumSharedNodes(const std::vector<FieldArray> &arrays) {
   Transfer(arrays, TopologicalElement::NN, CellLevel::same, TransferOp::sum);
 }
 
-bool RezoneExchange::ValidAMRInterfaces(const std::vector<FieldArray> &positions) {
+void RezoneExchange::ShareSweptFaces(const std::vector<SweepArray> &sweeps,
+                                     CellLevel level) {
+  Transfer({}, TE::CC, level, TransferOp::share_sweeps, &sweeps);
+}
+
+void RezoneExchange::ExchangeSweptDonors(const std::vector<FieldArray> &donors,
+                                         const std::vector<SweepArray> &sweeps,
+                                         CellLevel level) {
+  Transfer(donors, TopologicalElement::CC, level, TransferOp::copy, &sweeps);
+}
+
+bool RezoneExchange::ValidAMRInterfaces(const std::vector<FieldArray> &positions,
+                                        const std::vector<FieldArray> *previous) {
   if (!AllRanksAccept(Transfer(positions, TopologicalElement::NN, CellLevel::same,
                                TransferOp::compare)))
     return false;
@@ -202,32 +260,51 @@ bool RezoneExchange::ValidAMRInterfaces(const std::vector<FieldArray> &positions
       }
     }
     const auto px = positions[link.block];
+    const auto old = previous ? (*previous)[link.block] : px;
+    const auto nodes = Kokkos::MDRangePolicy<DevExecSpace, Kokkos::Rank<3>>(
+        {kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1});
+    int moved = 0;
+    if (previous) {
+      Kokkos::parallel_reduce(
+          "Check coarse vertex motion at AMR interfaces", nodes,
+          KOKKOS_LAMBDA(int k, int j, int i, int &count) {
+            if (((i - i0) | (j - j0) | (k - k0)) & 1) return;
+            for (int d = 0; d < 3; ++d)
+              count += px(d, k, j, i) != old(d, k, j, i);
+          },
+          moved);
+    }
+    const bool strict = moved > 0;
     int invalid = 0;
     Kokkos::parallel_reduce(
-        "Check hanging vertices on coarse/fine rezone interfaces",
-        Kokkos::MDRangePolicy<DevExecSpace, Kokkos::Rank<3>>(
-            {kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1}),
+        "Check hanging vertices on coarse/fine rezone interfaces", nodes,
         KOKKOS_LAMBDA(int k, int j, int i, int &count) {
           const int di = (i - i0) & 1, dj = (j - j0) & 1, dk = (k - k0) & 1;
           const int varying = di + 2 * dj + 4 * dk;
           if (varying == 0) return;
           const int parity = (((i - i0) / 2) & 1) | ((((j - j0) / 2) & 1) << 1) |
                              ((((k - k0) / 2) & 1) << 2);
-          auto vertex = [&](int bits) {
-            const int x = i - di + 2 * (bits & 1);
-            const int y = j - dj + 2 * ((bits >> 1) & 1);
-            const int z = k - dk + 2 * (bits >> 2);
-            return Point{px(0, z, y, x), px(1, z, y, x), px(2, z, y, x)};
+          auto check = [&](const FieldArray &vertices, bool allow_tangent) {
+            auto vertex = [&](int bits) {
+              const int x = i - di + 2 * (bits & 1);
+              const int y = j - dj + 2 * ((bits >> 1) & 1);
+              const int z = k - dk + 2 * (bits >> 2);
+              return Point{vertices(0, z, y, x), vertices(1, z, y, x),
+                           vertices(2, z, y, x)};
+            };
+            const auto expected = SubdivisionVertex(vertex, varying, inherited, parity);
+            const Point actual{vertices(0, k, j, i), vertices(1, k, j, i),
+                               vertices(2, k, j, i)};
+            Real scale = Norm(vertex(0));
+            for (int bits = varying; bits != 0; bits = (bits - 1) & varying)
+              scale = Kokkos::max(scale, Norm(vertex(bits)));
+            const Real tolerance = 64 * std::numeric_limits<Real>::epsilon() * scale;
+            return Norm(expected - actual) <= tolerance ||
+                   (allow_tangent &&
+                    SamePlanarSurface(vertex, varying, actual, tolerance));
           };
-          const auto expected = SubdivisionVertex(vertex, varying, inherited, parity);
-          const Point actual{px(0, k, j, i), px(1, k, j, i), px(2, k, j, i)};
-          Real scale = Norm(vertex(0));
-          for (int bits = varying; bits != 0; bits = (bits - 1) & varying)
-            scale = Kokkos::max(scale, Norm(vertex(bits)));
-          const Real tolerance = 64 * std::numeric_limits<Real>::epsilon() * scale;
-          if (!(Norm(expected - actual) <= tolerance ||
-                SamePlanarSurface(vertex, varying, actual, tolerance)))
-            ++count;
+          // A moving interface uses the same spatial subdivision throughout the step.
+          if (!check(px, !strict) || (strict && !check(old, false))) ++count;
         },
         invalid);
     valid &= invalid == 0;
@@ -236,27 +313,33 @@ bool RezoneExchange::ValidAMRInterfaces(const std::vector<FieldArray> &positions
 }
 
 bool RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
-                              TopologicalElement element, CellLevel level,
-                              TransferOp op) {
+                              TopologicalElement element, CellLevel level, TransferOp op,
+                              const std::vector<SweepArray> *sweeps) {
   if (links_.empty()) return true;
   const bool sum = op == TransferOp::sum;
   const bool compare = op == TransferOp::compare;
+  const bool share_sweeps = op == TransferOp::share_sweeps;
   const bool shared_nodes = sum || compare;
   const bool donors = element == TopologicalElement::CC;
   std::vector<HaloBuffer> buffers(links_.size());
   for (int n = 0; n < links_.size(); ++n) {
     const auto &link = links_[n];
     const auto &neighbor = *link.neighbor;
-    if (compare && link.same_level) continue;
-    if (!shared_nodes && (!link.same_level || (donors && !neighbor.offsets.IsFace())))
+    if ((compare || share_sweeps) && link.same_level) continue;
+    const bool mixed_donor = sweeps && !link.same_level;
+    if (!shared_nodes &&
+        ((!link.same_level && !mixed_donor) || (donors && !neighbor.offsets.IsFace())))
       continue;
     const auto &block = *mesh_.block_list[link.block];
-    const auto data = arrays[link.block];
+    const auto data = share_sweeps ? FieldArray{} : arrays[link.block];
     auto &buffer = buffers[n];
     SpatiallyMaskedIndexer6D send;
     if (shared_nodes) {
       buffer.shared = GetSharedNodeIndex(block, neighbor, data);
       send = buffer.receive = buffer.shared.packed;
+    } else if (mixed_donor) {
+      buffer.mixed = GetMixedFaceIndex(block, neighbor, data, level, share_sweeps);
+      send = buffer.receive = buffer.mixed.packed;
     } else {
       const HaloField field{data, element, level};
       send = CalcIndices(neighbor, BlockInfo(&block), &field, element,
@@ -266,6 +349,38 @@ bool RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
     }
     buffer.send = DeviceBuffer("rezone halo send", send.size());
     const auto values = buffer.send;
+    if (mixed_donor) {
+      const auto face = buffer.mixed;
+      const auto swept = (*sweeps)[link.block];
+      Kokkos::parallel_for(
+          "Pack mixed-level swept-face donors",
+          Kokkos::RangePolicy<DevExecSpace>(0, send.size()), KOKKOS_LAMBDA(int q) {
+            const auto [l, m, c, k, j, i] = send(q);
+            const int x = face.start[0] + face.stride[0] * i;
+            const int y = face.start[1] + face.stride[1] * j;
+            const int z = face.start[2] + face.stride[2] * k;
+            Real integral = 0;
+            if (share_sweeps && !face.fine) {
+              values(q) = 0;
+              return;
+            }
+            for (int dk = 0; dk < face.stride[2]; ++dk)
+              for (int dj = 0; dj < face.stride[1]; ++dj)
+                for (int di = 0; di < face.stride[0]; ++di) {
+                  const auto sweep = face.Sweep(swept, x + di, y + dj, z + dk);
+                  if (share_sweeps) {
+                    integral += c == 0 ? sweep.gained : sweep.lost;
+                  } else {
+                    const Real weight = !face.fine   ? 1
+                                        : face.upper ? sweep.lost
+                                                     : sweep.gained;
+                    integral += weight * data(l, m, c, z + dk, y + dj, x + di);
+                  }
+                }
+            values(q) = integral;
+          });
+      continue;
+    }
     const auto shared = buffer.shared;
     Kokkos::parallel_for(
         "Pack rezone halo", Kokkos::RangePolicy<DevExecSpace>(0, send.size()),
@@ -322,8 +437,39 @@ bool RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
 #endif
     }
     const auto incoming = buffer.incoming;
-    const auto data = arrays[link.block];
+    const auto data = share_sweeps ? FieldArray{} : arrays[link.block];
     const auto receive = buffer.receive;
+    if (sweeps && !link.same_level) {
+      const auto face = buffer.mixed;
+      const auto swept = (*sweeps)[link.block];
+      Kokkos::parallel_for(
+          "Unpack mixed-level swept-face donors",
+          Kokkos::RangePolicy<DevExecSpace>(0, receive.size()), KOKKOS_LAMBDA(int q) {
+            const auto [l, m, c, k, j, i] = receive(q);
+            Kokkos::Array<int, 3> cell{face.start[0] + face.stride[0] * i,
+                                       face.start[1] + face.stride[1] * j,
+                                       face.start[2] + face.stride[2] * k};
+            if (share_sweeps) {
+              if (!face.fine) {
+                auto &sweep = face.Sweep(swept, cell[0], cell[1], cell[2]);
+                (c == 0 ? sweep.gained : sweep.lost) = incoming(q);
+              }
+              return;
+            }
+            Real value = incoming(q);
+            if (!face.fine) {
+              const auto sweep = face.Sweep(swept, cell[0], cell[1], cell[2]);
+              const Real volume = face.upper ? sweep.gained : sweep.lost;
+              value = volume > 0 ? value / volume : 0;
+            }
+            cell[face.axis] += face.upper ? 1 : -1;
+            for (int dk = 0; dk < face.stride[2]; ++dk)
+              for (int dj = 0; dj < face.stride[1]; ++dj)
+                for (int di = 0; di < face.stride[0]; ++di)
+                  data(l, m, c, cell[2] + dk, cell[1] + dj, cell[0] + di) = value;
+          });
+      continue;
+    }
     const auto shared = buffer.shared;
     if (compare) {
       const auto &bounds = mesh_.block_list[link.block]->cellbounds;
