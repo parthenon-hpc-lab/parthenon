@@ -10,6 +10,7 @@
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 
+#include <array>
 #include <vector>
 
 #include "bvals/comms/tag_map.hpp"
@@ -19,6 +20,7 @@ namespace parthenon::geometry::detail {
 
 using FieldArray = ParArrayND<Real, VariableState>;
 using OpenFaces = Kokkos::Array<bool, BOUNDARY_NFACES>;
+using NodeBounds = std::array<IndexRange, 3>; // i, j, k
 
 class RezoneExchange {
  public:
@@ -27,6 +29,9 @@ class RezoneExchange {
 
   bool AllRanksAccept(bool accepted) const;
   const OpenFaces &Faces(int block) const { return faces_[block]; }
+  const std::vector<NodeBounds> &FixedNodes(int block) const {
+    return fixed_nodes_[block];
+  }
   void Exchange(const std::vector<FieldArray> &arrays, TopologicalElement element,
                 CellLevel level = CellLevel::same);
   void SumSharedNodes(const std::vector<FieldArray> &arrays);
@@ -35,11 +40,13 @@ class RezoneExchange {
   struct Link {
     int block;
     const NeighborBlock *neighbor;
+    bool same_level;
     int reverse = -1;
   };
   Mesh &mesh_;
   Interfaces interfaces_;
   std::vector<OpenFaces> faces_;
+  std::vector<std::vector<NodeBounds>> fixed_nodes_;
   std::vector<Link> links_;
   TagMap tags_;
   void Transfer(const std::vector<FieldArray> &arrays, TopologicalElement element,

@@ -140,8 +140,9 @@ vertices fixed. The call commits the new coordinates and tagged cell fields
 together. A rejected geometry or excessive donor outflow returns ``false``.
 Use the normal field boundary exchange before consuming the remapped ghosts.
 
-Use ``parthenon::geometry::RezoneMesh`` to move vertices across aligned block
-interfaces on a uniform leaf level, including refined leaves. Call it on every rank with proposals in local
+Use ``parthenon::geometry::RezoneMesh`` to move vertices across aligned,
+same-level interfaces, including on a mixed-level mesh. Keep coarse/fine
+interface vertices fixed. Call it on every rank with proposals in local
 ``mesh.block_list`` order and the name of the field stage to remap. The owning
 block supplies each shared vertex, and both adjacent cells use the same
 oriented sweep and donor data. This call updates geometry ghosts across

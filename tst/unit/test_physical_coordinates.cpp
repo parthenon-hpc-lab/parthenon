@@ -427,7 +427,9 @@ TEST_CASE("Mesh rezoning uses one owner at an eight-block corner",
 TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
           "[geometry][remap][MPI][remap-nodal]") {
   const int transverse_blocks = GENERATE(1, 2);
-  const bool refined = GENERATE(false, true);
+  const int refinement_case = GENERATE(0, 1, 2);
+  const bool refined = refinement_case > 0;
+  const bool mixed = refinement_case == 2;
   if (Globals::nranks > 2 * transverse_blocks * transverse_blocks) return;
   const GhostCells ghosts;
   ParameterInput pin;
@@ -437,7 +439,7 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
     constexpr char region[] = "parthenon/static_refinement0";
     pin.SetInteger(region, "level", 1);
     pin.SetReal(region, "x1min", 1);
-    pin.SetReal(region, "x1max", 2);
+    pin.SetReal(region, "x1max", mixed ? Real{1.49} : Real{2});
     pin.SetReal(region, "x2min", 0.25);
     pin.SetReal(region, "x2max", 0.75);
     pin.SetReal(region, "x3min", 0.5);
@@ -454,7 +456,11 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
   packages.Add(pkg);
   ApplicationInput app;
   Mesh mesh(&pin, &app, packages, 0);
-  REQUIRE(mesh.nbtotal == (refined ? 8 : 1) * 2 * transverse_blocks * transverse_blocks);
+  REQUIRE(mesh.nbtotal == (mixed     ? 9
+                           : refined ? 16
+                                     : 2) *
+                              transverse_blocks * transverse_blocks);
+  if (refined) mesh.Initialize(false, &pin, &app);
 
   using Fields = Kokkos::Array<Real, 5>;
   std::vector<ParArrayND<Real, VariableState>> proposed;
@@ -488,6 +494,23 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
             cell_integral(k, j, i) = 3 + i - ib.s;
           }
         });
+  }
+
+  if (mixed) {
+    for (int b = 0; b < mesh.block_list.size(); ++b) {
+      const auto &block = *mesh.block_list[b];
+      if (block.loc.level() > mesh.GetRootLevel()) continue;
+      const auto ib = block.cellbounds.GetBoundsI(IndexDomain::interior);
+      const auto jb = block.cellbounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = block.cellbounds.GetBoundsK(IndexDomain::interior);
+      const auto moved = proposed[b];
+      Kokkos::parallel_for(
+          "Propose a displacement at a coarse/fine interface", 1,
+          KOKKOS_LAMBDA(int) { moved(0, kb.s + 1, jb.s + 1, ib.s) += Real{0.01}; });
+    }
+    REQUIRE_FALSE(RezoneMesh(mesh, proposed));
+    for (int b = 0; b < mesh.block_list.size(); ++b)
+      proposed[b].DeepCopy(GetPhysicalCoordinates(*mesh.block_list[b]).nodes);
   }
 
   // Seed the corner masses and capture the integrated cell and dual-node state.
@@ -577,12 +600,13 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
       if (refined) {
         const auto coords = block.coords;
         const auto moved = target;
+        const Real x = mixed ? Real{1.25} : Real{1.5};
         Kokkos::parallel_for(
             "Move refined nodal-remap seam",
             Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
                                                    {kb.e + 2, jb.e + 2, ib.e + 2}),
             KOKKOS_LAMBDA(int k, int j, int i) {
-              if (coords.Xf<X1DIR>(i) == Real{1.5} && coords.Xf<X2DIR>(j) == Real{0.5} &&
+              if (coords.Xf<X1DIR>(i) == x && coords.Xf<X2DIR>(j) == Real{0.5} &&
                   coords.Xf<X3DIR>(k) == Real{1}) {
                 moved(0, k, j, i) += shift;
               }

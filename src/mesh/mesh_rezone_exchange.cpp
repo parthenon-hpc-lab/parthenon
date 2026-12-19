@@ -42,17 +42,13 @@ struct SharedNodeIndex {
   }
 };
 
-SharedNodeIndex GetSharedNodeIndex(const MeshBlock &block, const NeighborBlock &nb,
-                                   const FieldArray &array) {
+NodeBounds SharedBounds(const MeshBlock &block, const NeighborBlock &nb) {
   constexpr auto interior = IndexDomain::interior;
   constexpr auto node = TopologicalElement::NN;
   const auto &shape = block.cellbounds;
-  std::array<IndexRange, 3> bounds{shape.GetBoundsI(interior, node),
-                                   shape.GetBoundsJ(interior, node),
-                                   shape.GetBoundsK(interior, node)};
-  SharedNodeIndex shared;
+  NodeBounds bounds{shape.GetBoundsI(interior, node), shape.GetBoundsJ(interior, node),
+                    shape.GetBoundsK(interior, node)};
   const auto level = block.loc.level();
-  shared.stride = nb.loc.level() < level ? 2 : 1;
   const auto offsets = static_cast<std::array<int, 3>>(nb.offsets);
   for (int axis = 0; axis < 3; ++axis) {
     auto &[lo, hi] = bounds[axis];
@@ -68,6 +64,17 @@ SharedNodeIndex GetSharedNodeIndex(const MeshBlock &block, const NeighborBlock &
         hi = middle;
       }
     }
+  }
+  return bounds;
+}
+
+SharedNodeIndex GetSharedNodeIndex(const MeshBlock &block, const NeighborBlock &nb,
+                                   const FieldArray &array) {
+  auto bounds = SharedBounds(block, nb);
+  SharedNodeIndex shared;
+  shared.stride = nb.loc.level() < block.loc.level() ? 2 : 1;
+  for (int axis = 0; axis < 3; ++axis) {
+    auto &[lo, hi] = bounds[axis];
     shared.start[axis] = lo;
     // Compact the fine nodal face to only vertices coincident with the coarse nodes.
     hi = lo + (hi - lo) / shared.stride;
@@ -105,7 +112,8 @@ bool SharesInterface(const MeshBlock &block, const NeighborBlock &neighbor,
 } // namespace
 
 RezoneExchange::RezoneExchange(Mesh &mesh, Interfaces interfaces)
-    : mesh_(mesh), interfaces_(interfaces), faces_(mesh.block_list.size()) {
+    : mesh_(mesh), interfaces_(interfaces), faces_(mesh.block_list.size()),
+      fixed_nodes_(mesh.block_list.size()) {
   const bool nodes_only = interfaces == Interfaces::shared_nodes;
   std::map<std::tuple<int, int, int>, int> local_link;
   bool compatible = true;
@@ -113,23 +121,22 @@ RezoneExchange::RezoneExchange(Mesh &mesh, Interfaces interfaces)
     const auto &block = *mesh.block_list[b];
     for (const auto &neighbor : block.GetNeighbors()) {
       if (!SharesInterface(block, neighbor, nodes_only)) continue;
-      compatible &= nodes_only || NeighborIsSame(BlockInfo(&block), neighbor);
+      const bool same = NeighborIsSame(BlockInfo(&block), neighbor);
       for (int axis = 0; axis < 3; ++axis) {
         compatible &= neighbor.lcoord_trans.dir_connection[axis] == axis &&
                       !neighbor.lcoord_trans.dir_flip[axis];
       }
-      if (neighbor.offsets.IsFace()) faces_[b][neighbor.offsets.Face()] = true;
+      if (same && neighbor.offsets.IsFace()) faces_[b][neighbor.offsets.Face()] = true;
+      if (!same && !nodes_only) fixed_nodes_[b].push_back(SharedBounds(block, neighbor));
       local_link.emplace(
           std::make_tuple(block.gid, neighbor.gid, neighbor.offsets.GetIdx()),
           links_.size());
-      links_.push_back({b, &neighbor});
+      links_.push_back({b, &neighbor, same});
       tags_.AddNeighbor(&block, neighbor);
     }
   }
   PARTHENON_REQUIRE_THROWS(AllRanksAccept(compatible),
-                           nodes_only
-                               ? "Shared node reduction requires aligned block interfaces"
-                               : "Rezoning requires aligned same-level block interfaces");
+                           "Physical remapping requires aligned block interfaces");
   for (auto &link : links_) {
     const auto &neighbor = *link.neighbor;
     if (neighbor.rank == Globals::my_rank)
@@ -170,7 +177,7 @@ void RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
   for (int n = 0; n < links_.size(); ++n) {
     const auto &link = links_[n];
     const auto &neighbor = *link.neighbor;
-    if (donors && !neighbor.offsets.IsFace()) continue;
+    if (!sum && (!link.same_level || (donors && !neighbor.offsets.IsFace()))) continue;
     const auto &block = *mesh_.block_list[link.block];
     const auto data = arrays[link.block];
     auto &buffer = buffers[n];

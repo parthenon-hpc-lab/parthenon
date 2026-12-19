@@ -139,6 +139,11 @@ class Mesh {
   // TODO(JMM): Move block_size into mesh.
   int GetNumberOfMeshBlockCells() const;
   const RegionSize &GetDefaultBlockSize() const { return base_block_size; }
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  // Synchronize shared positions and update geometry halos on a multilevel px mesh.
+  void CommunicatePhysicalCoordinates();
+#endif
+
   RegionSize GetBlockSize(const LogicalLocation &loc, std::size_t coarsenings = 0) const {
     return forest.GetBlockDomain(loc, coarsenings);
   }
@@ -505,9 +510,6 @@ class Mesh {
   void BuildTagMapAndBoundaryBuffers();
   void CommunicateBoundaries(std::string md_name = "base",
                              const std::vector<std::string> &fields = {});
-#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
-  void CommunicatePhysicalCoordinates();
-#endif
   void PreCommFillDerived();
   void FillDerived();
 

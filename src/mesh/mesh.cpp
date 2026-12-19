@@ -749,7 +749,9 @@ void Mesh::CommunicateBoundaries(std::string md_name,
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 void Mesh::CommunicatePhysicalCoordinates() {
-  if (block_list.empty()) return;
+  if (!multilevel || block_list.empty() ||
+      !packages.AllPackages().count(geometry::physical_coordinates_package))
+    return;
   TaskCollection tc;
   const auto partitions = GetDefaultBlockPartitions();
   auto &region = tc.AddRegion(partitions.size());

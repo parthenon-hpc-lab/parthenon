@@ -228,6 +228,26 @@ bool FixedVerticesValid(const PhysicalCoordinatesView &old,
   return invalid == 0;
 }
 
+bool FixedInterfacesValid(const PhysicalCoordinatesView &old,
+                          const PhysicalCoordinatesView &proposed,
+                          const std::vector<detail::NodeBounds> &fixed) {
+  for (const auto &[ib, jb, kb] : fixed) {
+    int changed = 0;
+    Kokkos::parallel_reduce(
+        "Check fixed coarse/fine interface vertices",
+        BoxPolicy({kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1}),
+        KOKKOS_LAMBDA(int k, int j, int i, int &count) {
+          const auto a = old(k, j, i);
+          const auto b = proposed(k, j, i);
+          for (int d = 0; d < 3; ++d)
+            count += a[d] != b[d];
+        },
+        changed);
+    if (changed) return false;
+  }
+  return true;
+}
+
 bool OldVerticesAgree(const PhysicalCoordinatesView &old,
                       const PhysicalCoordinatesView &shared, const BlockSweeps &sweeps) {
   const auto &ib = sweeps.ib;
@@ -700,7 +720,7 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
   PARTHENON_REQUIRE_THROWS(
       mesh.ndim == 3 && Globals::nghost >= 1 &&
           mesh.packages.AllPackages().count(physical_coordinates_package) != 0,
-      "Mesh rezoning requires px on a single 3D level with ghost cells");
+      "Mesh rezoning requires a 3D px mesh with ghost cells");
   detail::RezoneExchange exchange(mesh);
   if (!exchange.AllRanksAccept(proposed_nodes.size() == mesh.block_list.size()))
     return false;
@@ -744,7 +764,8 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
     } catch (...) {
       invalid_schema = std::current_exception();
     }
-    accepted &= FixedVerticesValid(rezone.old, rezone.proposed, rezone.sweeps);
+    accepted &= FixedVerticesValid(rezone.old, rezone.proposed, rezone.sweeps) &&
+                FixedInterfacesValid(rezone.old, rezone.proposed, exchange.FixedNodes(b));
   }
   if (!exchange.AllRanksAccept(!invalid_schema)) {
     if (invalid_schema) std::rethrow_exception(invalid_schema);
@@ -768,6 +789,7 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
     if (!StageCornerRemap(mesh, exchange, blocks, old_halo)) return false;
     for (auto &block : blocks)
       Commit(block);
+    mesh.CommunicatePhysicalCoordinates();
     return true;
   }
 
@@ -796,6 +818,7 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
   }
   for (auto &block : blocks)
     Commit(block);
+  mesh.CommunicatePhysicalCoordinates();
   return true;
 }
 
