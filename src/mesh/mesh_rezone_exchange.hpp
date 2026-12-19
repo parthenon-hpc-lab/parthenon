@@ -22,7 +22,8 @@ using OpenFaces = Kokkos::Array<bool, BOUNDARY_NFACES>;
 
 class RezoneExchange {
  public:
-  explicit RezoneExchange(Mesh &mesh);
+  enum class Interfaces { swept_faces, shared_nodes };
+  explicit RezoneExchange(Mesh &mesh, Interfaces interfaces = Interfaces::swept_faces);
 
   bool AllRanksAccept(bool accepted) const;
   const OpenFaces &Faces(int block) const { return faces_[block]; }
@@ -37,6 +38,7 @@ class RezoneExchange {
     int reverse = -1;
   };
   Mesh &mesh_;
+  Interfaces interfaces_;
   std::vector<OpenFaces> faces_;
   std::vector<Link> links_;
   TagMap tags_;

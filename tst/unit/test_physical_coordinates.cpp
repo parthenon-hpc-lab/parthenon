@@ -15,6 +15,7 @@
 #include "mesh/mesh.hpp"
 #include "mesh/mesh_refinement.hpp"
 #include "mesh/mesh_rezone.hpp"
+#include "mesh/mesh_rezone_exchange.hpp"
 #include "parameter_input.hpp"
 
 namespace {
@@ -815,6 +816,78 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   REQUIRE(mesh.nbtotal == 2);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
   check_totals(varied_totals, false);
+}
+
+TEST_CASE("Nodal sums include only coincident vertices across AMR interfaces",
+          "[geometry][px-amr][MPI]") {
+  if (Globals::nranks > 2 || !IsCoord<UniformCartesian>()) return;
+  const GhostCells ghosts;
+  const bool periodic = GENERATE(false, true);
+  ParameterInput pin;
+  LoadInput(pin, true, {2, 1, 1});
+  pin.SetString("parthenon/mesh", "refinement", "adaptive");
+  pin.SetInteger("parthenon/mesh", "numlevel", 2);
+  if (periodic) {
+    pin.SetString("parthenon/mesh", "ix1_bc", "periodic");
+    pin.SetString("parthenon/mesh", "ox1_bc", "periodic");
+  }
+  Packages_t packages;
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+  mesh.Initialize(false, &pin, &app);
+  for (auto &block : mesh.block_list)
+    block->pmr->SetRefinement(block->block_size.xmin(X1DIR) < Real{1.5} ? AmrTag::refine
+                                                                        : AmrTag::same);
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  REQUIRE(mesh.nbtotal == 9);
+
+  using Exchange = parthenon::geometry::detail::RezoneExchange;
+  std::vector<parthenon::geometry::detail::FieldArray> contributions;
+  for (const auto &block : mesh.block_list) {
+    const auto &px = GetPhysicalCoordinates(*block).nodes;
+    auto &array = contributions.emplace_back("AMR nodal contributions", 1, 1, 1,
+                                             px.GetDim(3), px.GetDim(2), px.GetDim(1));
+    Kokkos::deep_copy(array.KokkosView(), Real{1});
+  }
+  Exchange(mesh, Exchange::Interfaces::shared_nodes).SumSharedNodes(contributions);
+
+  std::vector<RegionSize> regions;
+  for (const auto &location : mesh.GetLocList())
+    regions.push_back(mesh.GetBlockSize(location));
+  auto copies = [&](Real x, Real y, Real z) {
+    int count = 0;
+    for (const auto &region : regions) {
+      for (int wrap = periodic ? -1 : 0; wrap <= (periodic ? 1 : 0); ++wrap) {
+        const Point point{x + wrap, y, z};
+        bool exists = true;
+        for (int d = 0; d < 3; ++d) {
+          const auto dir = static_cast<CoordinateDirection>(d + 1);
+          const int nx = region.nx(dir);
+          const Real index =
+              (point[d] - region.xmin(dir)) * nx / (region.xmax(dir) - region.xmin(dir));
+          const Real nearest = std::round(index);
+          exists &= nearest >= 0 && nearest <= nx && std::abs(nearest - index) < 1e-6;
+        }
+        count += exists;
+      }
+    }
+    return count;
+  };
+
+  for (int b = 0; b < mesh.block_list.size(); ++b) {
+    const auto &block = *mesh.block_list[b];
+    const auto values = contributions[b].GetHostMirrorAndCopy();
+    const auto ib = block.cellbounds.GetBoundsI(IndexDomain::interior, TE::NN);
+    const auto jb = block.cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
+    const auto kb = block.cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
+    for (int k = kb.s; k <= kb.e; ++k)
+      for (int j = jb.s; j <= jb.e; ++j)
+        for (int i = ib.s; i <= ib.e; ++i) {
+          const auto &coords = block.coords;
+          CHECK(values(k, j, i) ==
+                copies(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j), coords.Xf<X3DIR>(k)));
+        }
+  }
 }
 
 TEST_CASE("Static px refinement preserves root simplex geometry",

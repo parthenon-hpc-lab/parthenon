@@ -9,7 +9,7 @@
 
 #include <array>
 #include <map>
-#include <utility>
+#include <tuple>
 
 #include "bvals/comms/calc_indices.hpp"
 #include "mesh/mesh.hpp"
@@ -32,8 +32,55 @@ struct HaloField {
   }
 };
 
+struct SharedNodeIndex {
+  SpatiallyMaskedIndexer6D packed;
+  Kokkos::Array<int, 3> start{};
+  int stride = 1;
+
+  KOKKOS_INLINE_FUNCTION int Map(int axis, int index) const {
+    return start[axis] + stride * (index - start[axis]);
+  }
+};
+
+SharedNodeIndex GetSharedNodeIndex(const MeshBlock &block, const NeighborBlock &nb,
+                                   const FieldArray &array) {
+  constexpr auto interior = IndexDomain::interior;
+  constexpr auto node = TopologicalElement::NN;
+  const auto &shape = block.cellbounds;
+  std::array<IndexRange, 3> bounds{shape.GetBoundsI(interior, node),
+                                   shape.GetBoundsJ(interior, node),
+                                   shape.GetBoundsK(interior, node)};
+  SharedNodeIndex shared;
+  const auto level = block.loc.level();
+  shared.stride = nb.loc.level() < level ? 2 : 1;
+  const auto offsets = static_cast<std::array<int, 3>>(nb.offsets);
+  for (int axis = 0; axis < 3; ++axis) {
+    auto &[lo, hi] = bounds[axis];
+    if (offsets[axis] < 0) {
+      hi = lo;
+    } else if (offsets[axis] > 0) {
+      lo = hi;
+    } else if (nb.loc.level() > level) {
+      const int middle = lo + (hi - lo) / 2;
+      if (nb.origin_loc.l(axis) & 1) {
+        lo = middle;
+      } else {
+        hi = middle;
+      }
+    }
+    shared.start[axis] = lo;
+    // Compact the fine nodal face to only vertices coincident with the coarse nodes.
+    hi = lo + (hi - lo) / shared.stride;
+  }
+  shared.packed = SpatiallyMaskedIndexer6D(
+      block_ownership_t(true), {0, array.GetDim(6) - 1}, {0, array.GetDim(5) - 1},
+      {0, array.GetDim(4) - 1}, bounds[2], bounds[1], bounds[0]);
+  return shared;
+}
+
 struct HaloBuffer {
   SpatiallyMaskedIndexer6D receive;
+  SharedNodeIndex shared;
   DeviceBuffer send;
   DeviceBuffer incoming;
 #ifdef MPI_PARALLEL
@@ -42,11 +89,14 @@ struct HaloBuffer {
 #endif
 };
 
-bool IsInteriorNeighbor(const MeshBlock &block, const NeighborBlock &neighbor) {
+bool SharesInterface(const MeshBlock &block, const NeighborBlock &neighbor,
+                     bool include_periodic) {
   const auto offsets = static_cast<std::array<int, 3>>(neighbor.offsets);
   for (int axis = 0; axis < 3; ++axis) {
-    if (offsets[axis] != 0 &&
-        block.boundary_flag[2 * axis + (offsets[axis] > 0)] != BoundaryFlag::block)
+    if (offsets[axis] == 0) continue;
+    const auto flag = block.boundary_flag[2 * axis + (offsets[axis] > 0)];
+    if (flag != BoundaryFlag::block &&
+        !(include_periodic && flag == BoundaryFlag::periodic))
       return false;
   }
   return !neighbor.offsets.IsCell();
@@ -54,31 +104,37 @@ bool IsInteriorNeighbor(const MeshBlock &block, const NeighborBlock &neighbor) {
 
 } // namespace
 
-RezoneExchange::RezoneExchange(Mesh &mesh) : mesh_(mesh), faces_(mesh.block_list.size()) {
-  std::map<std::pair<int, int>, int> local_link;
+RezoneExchange::RezoneExchange(Mesh &mesh, Interfaces interfaces)
+    : mesh_(mesh), interfaces_(interfaces), faces_(mesh.block_list.size()) {
+  const bool nodes_only = interfaces == Interfaces::shared_nodes;
+  std::map<std::tuple<int, int, int>, int> local_link;
   bool compatible = true;
   for (int b = 0; b < mesh.block_list.size(); ++b) {
     const auto &block = *mesh.block_list[b];
     for (const auto &neighbor : block.GetNeighbors()) {
-      if (!IsInteriorNeighbor(block, neighbor)) continue;
-      compatible &= NeighborIsSame(BlockInfo(&block), neighbor);
+      if (!SharesInterface(block, neighbor, nodes_only)) continue;
+      compatible &= nodes_only || NeighborIsSame(BlockInfo(&block), neighbor);
       for (int axis = 0; axis < 3; ++axis) {
         compatible &= neighbor.lcoord_trans.dir_connection[axis] == axis &&
                       !neighbor.lcoord_trans.dir_flip[axis];
       }
       if (neighbor.offsets.IsFace()) faces_[b][neighbor.offsets.Face()] = true;
-      local_link.emplace(std::make_pair(block.gid, neighbor.offsets.GetIdx()),
-                         links_.size());
+      local_link.emplace(
+          std::make_tuple(block.gid, neighbor.gid, neighbor.offsets.GetIdx()),
+          links_.size());
       links_.push_back({b, &neighbor});
       tags_.AddNeighbor(&block, neighbor);
     }
   }
   PARTHENON_REQUIRE_THROWS(AllRanksAccept(compatible),
-                           "Rezoning requires aligned same-level block interfaces");
+                           nodes_only
+                               ? "Shared node reduction requires aligned block interfaces"
+                               : "Rezoning requires aligned same-level block interfaces");
   for (auto &link : links_) {
     const auto &neighbor = *link.neighbor;
     if (neighbor.rank == Globals::my_rank)
-      link.reverse = local_link.at({neighbor.gid, neighbor.offsets.GetReverseIdx()});
+      link.reverse = local_link.at({neighbor.gid, mesh_.block_list[link.block]->gid,
+                                    neighbor.offsets.GetReverseIdx()});
   }
   tags_.ResolveMap();
 }
@@ -97,6 +153,8 @@ bool RezoneExchange::AllRanksAccept(bool accepted) const {
 
 void RezoneExchange::Exchange(const std::vector<FieldArray> &arrays,
                               TopologicalElement element, CellLevel level) {
+  PARTHENON_REQUIRE(interfaces_ == Interfaces::swept_faces,
+                    "Ghost exchange requires same-level rezone interfaces");
   Transfer(arrays, element, level, false);
 }
 
@@ -113,23 +171,33 @@ void RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
     const auto &link = links_[n];
     const auto &neighbor = *link.neighbor;
     if (donors && !neighbor.offsets.IsFace()) continue;
-    const BlockInfo block(mesh_.block_list[link.block].get());
+    const auto &block = *mesh_.block_list[link.block];
     const auto data = arrays[link.block];
-    const HaloField field{data, element, level};
-    const auto send = CalcIndices(
-        neighbor, block, &field, element,
-        sum ? IndexRangeType::InteriorSend : IndexRangeType::BoundaryInteriorSend, false);
     auto &buffer = buffers[n];
-    buffer.receive = CalcIndices(
-        neighbor, block, &field, element,
-        sum ? IndexRangeType::InteriorRecv : IndexRangeType::BoundaryExteriorRecv, false);
+    SpatiallyMaskedIndexer6D send;
+    if (sum) {
+      buffer.shared = GetSharedNodeIndex(block, neighbor, data);
+      send = buffer.receive = buffer.shared.packed;
+    } else {
+      const HaloField field{data, element, level};
+      send = CalcIndices(neighbor, BlockInfo(&block), &field, element,
+                         IndexRangeType::BoundaryInteriorSend, false);
+      buffer.receive = CalcIndices(neighbor, BlockInfo(&block), &field, element,
+                                   IndexRangeType::BoundaryExteriorRecv, false);
+    }
     buffer.send = DeviceBuffer("rezone halo send", send.size());
     const auto values = buffer.send;
+    const auto shared = buffer.shared;
     Kokkos::parallel_for(
         "Pack rezone halo", Kokkos::RangePolicy<DevExecSpace>(0, send.size()),
         KOKKOS_LAMBDA(int q) {
           const auto [l, m, c, k, j, i] = send(q);
-          values(q) = data(l, m, c, k, j, i);
+          if (sum) {
+            values(q) =
+                data(l, m, c, shared.Map(2, k), shared.Map(1, j), shared.Map(0, i));
+          } else {
+            values(q) = data(l, m, c, k, j, i);
+          }
         });
   }
 
@@ -176,6 +244,7 @@ void RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
     const auto incoming = buffer.incoming;
     const auto data = arrays[link.block];
     const auto receive = buffer.receive;
+    const auto shared = buffer.shared;
     Kokkos::parallel_for(
         "Unpack rezone halo", Kokkos::RangePolicy<DevExecSpace>(0, receive.size()),
         KOKKOS_LAMBDA(int q) {
@@ -183,7 +252,9 @@ void RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
           // Every neighbor supplies its local contribution once in a sum. The buffers
           // hold the values packed before any receiving block has accumulated them.
           if (sum) {
-            Kokkos::atomic_add(&data(l, m, c, k, j, i), incoming(q));
+            Kokkos::atomic_add(
+                &data(l, m, c, shared.Map(2, k), shared.Map(1, j), shared.Map(0, i)),
+                incoming(q));
           } else if (receive.IsActive(k, j, i)) {
             data(l, m, c, k, j, i) = incoming(q);
           }
