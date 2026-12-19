@@ -125,3 +125,33 @@ TEST_CASE("Reduced-dimensional sweeps measure planar area and straight length",
   CHECK(length.gained == 0);
   CHECK(length.lost == Approx(1));
 }
+
+TEST_CASE("Corner simplices partition a warped hex and carry its first moment",
+          "[geometry]") {
+  auto parent = LoadCell<3>(AffineNode, 0, 0, 0);
+  parent.vertices[0] = parent.vertices[0] + Point{-0.125, 0.25, 0.125};
+  parent.vertices[5] = parent.vertices[5] + Point{0.125, -0.25, 0.5};
+  parent.vertices[7] = parent.vertices[7] + Point{0.5, 0.125, 0.375};
+  const auto parent_geometry = MeasureCell(parent);
+  CHECK(parent_geometry.min_signed_simplex_measure > 0);
+  Real volume = 0;
+  Point moment{};
+  for (int corner = 0; corner < 8; ++corner) {
+    const auto child = CornerCell(parent, corner);
+    const auto centers = CornerFanCenters(child, corner);
+    const auto geometry = MeasureCell(child, centers.cell, centers.faces);
+    CHECK(geometry.min_signed_simplex_measure > 0);
+    volume += geometry.measure;
+    moment = moment + geometry.measure * geometry.centroid;
+
+    for (int axis = 0; axis < 3; ++axis) {
+      const int sibling = corner ^ (1 << axis);
+      const auto other = CornerFanCenters(CornerCell(parent, sibling), sibling);
+      const bool upper = (corner & (1 << axis)) == 0;
+      CHECK(Norm(centers.faces[2 * axis + upper] - other.faces[2 * axis + !upper]) == 0);
+    }
+  }
+  CHECK(volume == Approx(parent_geometry.measure));
+  for (int d = 0; d < 3; ++d)
+    CHECK(moment[d] == Approx(parent_geometry.measure * parent_geometry.centroid[d]));
+}

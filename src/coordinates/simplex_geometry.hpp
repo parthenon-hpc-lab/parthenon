@@ -109,6 +109,63 @@ KOKKOS_INLINE_FUNCTION CellVertices<Dim> LoadCell(const GetNode &node, int k, in
   return cell;
 }
 
+// The doubled logical lattice contains parent vertices, edge midpoints, face centers,
+// and the cell center. All of these are vertices of the parent's simplex map or lie on
+// its edges. With the child fan centers below, every child simplex lies in one parent
+// simplex even when the parent faces are warped.
+KOKKOS_INLINE_FUNCTION CellVertices<3> CornerCell(const CellVertices<3> &parent,
+                                                  int corner) {
+  CellVertices<3> child;
+  for (int v = 0; v < 8; ++v) {
+    const int fixed_upper = corner & v;
+    const int split = corner ^ v;
+    const Point origin = parent.vertices[fixed_upper];
+    Point offset{};
+    int count = 1;
+    for (int bits = split; bits != 0; bits = (bits - 1) & split) {
+      offset = offset + (parent.vertices[fixed_upper | bits] - origin);
+      ++count;
+    }
+    child.vertices[v] = origin + (Real{1} / count) * offset;
+  }
+  return child;
+}
+
+struct HexFanCenters {
+  Point cell;
+  Kokkos::Array<Point, 6> faces;
+};
+
+KOKKOS_INLINE_FUNCTION HexFanCenters FanCenters(const CellVertices<3> &cell) {
+  HexFanCenters centers{Mean(cell.vertices), {}};
+  for (int axis = 0; axis < 3; ++axis)
+    for (int side = 0; side < 2; ++side)
+      centers.faces[2 * axis + side] = Mean(cell.Face(axis, side));
+  return centers;
+}
+
+KOKKOS_INLINE_FUNCTION HexFanCenters CornerFanCenters(const CellVertices<3> &child,
+                                                      int corner) {
+  // In child-local bits, corner identifies the inherited parent corner. The opposite
+  // vertex is the parent cell center. The midpoint of this diagonal is the mapped
+  // child center. For each face, use the same diagonal rule in the tangential axes.
+  auto midpoint = [&](int a, int b) {
+    // Use increasing vertex order, which also orders shared endpoints consistently.
+    const int lo = a < b ? a : b;
+    const int hi = a < b ? b : a;
+    return child.vertices[lo] + Real{0.5} * (child.vertices[hi] - child.vertices[lo]);
+  };
+  HexFanCenters centers{midpoint(corner, corner ^ 7), {}};
+  for (int axis = 0; axis < 3; ++axis) {
+    const int tangents = 7 ^ (1 << axis);
+    for (int side = 0; side < 2; ++side) {
+      const int a = (corner & tangents) | (side << axis);
+      centers.faces[2 * axis + side] = midpoint(a, a ^ tangents);
+    }
+  }
+  return centers;
+}
+
 template <typename Visit>
 KOKKOS_INLINE_FUNCTION void ForEachFaceTriangle(const Kokkos::Array<Point, 4> &face,
                                                 const Point &center, const Visit &visit) {
@@ -187,13 +244,11 @@ MeasureCell(const CellVertices<Dim> &cell, const Point &center,
 template <int Dim>
 KOKKOS_INLINE_FUNCTION CellGeometry MeasureCell(const CellVertices<Dim> &cell,
                                                 Real handedness = 1) {
-  Kokkos::Array<Point, 2 * Dim> face_centers{};
   if constexpr (Dim == 3) {
-    for (int axis = 0; axis < Dim; ++axis)
-      for (int side = 0; side < 2; ++side)
-        face_centers[2 * axis + side] = Mean(cell.Face(axis, side));
+    const auto centers = FanCenters(cell);
+    return MeasureCell(cell, centers.cell, centers.faces, handedness);
   }
-  return MeasureCell(cell, Mean(cell.vertices), face_centers, handedness);
+  return MeasureCell(cell, Mean(cell.vertices), {}, handedness);
 }
 
 } // namespace parthenon::geometry
