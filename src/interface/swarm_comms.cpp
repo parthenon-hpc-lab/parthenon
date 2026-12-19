@@ -50,19 +50,20 @@ void Swarm::SetNeighborIndices_() {
   // Create a point in the center of each ghost halo region at maximum refinement level
   // and then test whether each neighbor block includes that point.
   const auto &bsize = pmb->block_size;
-  const std::array<Real, 3> dx_test = {(bsize.xmax_[0] - bsize.xmin_[0]) / 2.,
-                                       (bsize.xmax_[1] - bsize.xmin_[1]) / 2.,
-                                       (bsize.xmax_[2] - bsize.xmin_[2]) / 2.};
+  const std::array<Real, 3> dx_test = {(bsize.xmax_[0] - bsize.xmin_[0]) / Real{2},
+                                       (bsize.xmax_[1] - bsize.xmin_[1]) / Real{2},
+                                       (bsize.xmax_[2] - bsize.xmin_[2]) / Real{2}};
   for (int k = 0; k < 4; k++) {
     for (int j = 0; j < 4; j++) {
       for (int i = 0; i < 4; i++) {
         // Midpoint of meshblock at highest possible refinement level in this i,j,k
         // ghost halo.
-        std::array<Real, 3> x_test = {bsize.xmin_[0] + (i - 0.5) * dx_test[0],
-                                      ndim < 2 ? (bsize.xmin_[1] + bsize.xmax_[1]) / 2.
-                                               : bsize.xmin_[1] + (j - 0.5) * dx_test[1],
-                                      ndim < 3 ? (bsize.xmin_[2] + bsize.xmax_[2]) / 2.
-                                               : bsize.xmin_[2] + (k - 0.5) * dx_test[2]};
+        std::array<Real, 3> x_test = {
+            bsize.xmin_[0] + (i - Real{0.5}) * dx_test[0],
+            ndim < 2 ? (bsize.xmin_[1] + bsize.xmax_[1]) / Real{2}
+                     : bsize.xmin_[1] + (j - Real{0.5}) * dx_test[1],
+            ndim < 3 ? (bsize.xmin_[2] + bsize.xmax_[2]) / Real{2}
+                     : bsize.xmin_[2] + (k - Real{0.5}) * dx_test[2]};
 
         // Account for periodic boundary conditions by applying BCs to x_test
         // Assumes mesh is hyper-rectangular and Mesh::mesh_size represents the entire
@@ -183,17 +184,52 @@ void Swarm::LoadBuffers_() {
     auto &buffer_sorted = buffer_sorted_;
     auto &buffer_start = buffer_start_;
 
-    pmb->par_for(
-        PARTHENON_AUTO_LABEL, 0, max_active_index_, KOKKOS_LAMBDA(const int n) {
-          if (swarm_d.IsActive(n)) {
-            bool on_current_mesh_block = true;
-            const int m =
-                swarm_d.GetNeighborBlockIndex(n, x(n), y(n), z(n), on_current_mesh_block);
-            buffer_sorted(n) = SwarmKey(m, n);
-          } else {
-            buffer_sorted(n) = SwarmKey(this_block_, n);
-          }
-        });
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (UsesPhysicalPositions()) {
+      const auto local = GetPhysicalParticleLocator();
+      const auto neighbors = pmb->physical_particle_neighbors;
+      PARTHENON_REQUIRE_THROWS(neighbors.size() == pmb->GetNeighbors().size(),
+                               "Physical particle neighbor geometry is unavailable");
+      pmb->par_for(
+          "Find physical particle neighbors", 0, max_active_index_, KOKKOS_LAMBDA(int n) {
+            int owner = this_block_;
+            if (swarm_d.IsActive(n)) {
+              const geometry::Point p{x(n), y(n), z(n)};
+              Kokkos::Array<int, 3> cell{-1, -1, -1};
+              geometry::Point logical;
+              if (!local.Locate(p, cell, logical)) {
+                owner = SwarmDeviceContext::no_block_;
+                for (int m = 0; m < neighbors.extent_int(0); ++m) {
+                  const auto &neighbor = neighbors(m);
+                  const auto image = neighbor.image(p);
+                  if (neighbor.locator.Locate(image, cell, logical)) {
+                    owner = m;
+                    x(n) = image[0];
+                    y(n) = image[1];
+                    z(n) = image[2];
+                    break;
+                  }
+                }
+              }
+              swarm_d.block_index_(n) = owner;
+            }
+            buffer_sorted(n) = SwarmKey(owner, n);
+          });
+    } else
+#endif
+    {
+      pmb->par_for(
+          PARTHENON_AUTO_LABEL, 0, max_active_index_, KOKKOS_LAMBDA(const int n) {
+            if (swarm_d.IsActive(n)) {
+              bool on_current_mesh_block = true;
+              const int m = swarm_d.GetNeighborBlockIndex(n, x(n), y(n), z(n),
+                                                          on_current_mesh_block);
+              buffer_sorted(n) = SwarmKey(m, n);
+            } else {
+              buffer_sorted(n) = SwarmKey(this_block_, n);
+            }
+          });
+    }
 
     // sort by buffer index
     sort(buffer_sorted, SwarmKeyComparator(), 0, max_active_index_);
@@ -261,20 +297,19 @@ void Swarm::LoadBuffers_() {
                 bdvar.send[bufid](buffer_index) = vreal(i, p_index);
                 buffer_index++;
               }
-              // Making sure we catch/update this, when allowing Real = float again
-              PARTHENON_REQUIRE(sizeof(Real) == 2 * sizeof(int),
-                                "Fixme to make swarm comm work in float");
               for (int i = 0; i < intPackDim; i++) {
-                bdvar.send[bufid](buffer_index) = static_cast<Real>(vint(i, p_index));
+                if constexpr (sizeof(Real) == sizeof(int)) {
+                  std::memcpy(&bdvar.send[bufid](buffer_index), &vint(i, p_index),
+                              sizeof(int));
+                } else {
+                  bdvar.send[bufid](buffer_index) = static_cast<Real>(vint(i, p_index));
+                }
                 buffer_index++;
               }
-              // Should eventually be a bit_cast once we're on C++20
-              PARTHENON_REQUIRE(sizeof(Real) == sizeof(std::uint64_t),
-                                "Fixme to make swarm comm work in float");
               for (int i = 0; i < uint64PackDim; i++) {
                 std::memcpy(&bdvar.send[bufid](buffer_index), &vuint64(i, p_index),
                             sizeof(std::uint64_t));
-                buffer_index++;
+                buffer_index += uint64_slots;
               }
             }
           }
@@ -373,19 +408,17 @@ void Swarm::UnloadBuffers_() {
             vreal(i, sid) = bdvar.recv[nbid](bid);
             bid++;
           }
-          // Making sure we catch/update this, when allowing Real = float again
-          PARTHENON_REQUIRE(sizeof(Real) == 2 * sizeof(int),
-                            "Fixme to make swarm comm work in float");
           for (int i = 0; i < intPackDim; i++) {
-            vint(i, sid) = static_cast<int>(bdvar.recv[nbid](bid));
+            if constexpr (sizeof(Real) == sizeof(int)) {
+              std::memcpy(&vint(i, sid), &bdvar.recv[nbid](bid), sizeof(int));
+            } else {
+              vint(i, sid) = static_cast<int>(bdvar.recv[nbid](bid));
+            }
             bid++;
           }
-          // Should eventually be a bit_cast once we're on C++20
-          PARTHENON_REQUIRE(sizeof(Real) == sizeof(std::uint64_t),
-                            "Fixme to make swarm comm work in float");
           for (int i = 0; i < uint64PackDim; i++) {
             std::memcpy(&vuint64(i, sid), &bdvar.recv[nbid](bid), sizeof(std::uint64_t));
-            bid++;
+            bid += uint64_slots;
           }
         });
   }

@@ -109,6 +109,23 @@ by the physical measures of the shared subfaces.
 particle positions within the swarm's current block. Pass the particle's previous
 cell as a hint to avoid searching the block.
 
+Set ``Metadata::PhysicalParticles`` on a swarm to store its ``x``, ``y``, and
+``z`` positions in Cartesian physical space. The standard swarm tasks use the
+current simplex mesh for cell sorting, neighbor migration, and assignment to
+AMR daughter blocks. Periodic migration applies the mesh's physical image to
+the position. Built-in outflow recognizes points in the extrapolated physical
+boundary halo. Custom swarm callbacks receive Cartesian positions. As with
+ordinary swarm migration, the endpoint must lie in the current block, a
+neighbor, or the supported boundary halo. Applications can migrate across
+multiple blocks by substepping the particle update.
+
+The remote neighbor geometry refreshes after mesh initialization, AMR and load
+balancing, and a successful ``RezoneMesh``. Applications that edit ``px``
+directly should call ``Mesh::CommunicatePhysicalCoordinates()`` collectively
+before migrating particles. A rezone updates the mesh around the particles,
+so run the usual swarm communication tasks to assign particles to their new
+owners before sorting or depositing on the updated mesh.
+
 Physical vertices can be carried through static and adaptive refinement on aligned
 blocks. A refined block inherits the parent simplex map, and derefinement injects
 coincident vertices. Derefinement allows tangential motion of hanging vertices

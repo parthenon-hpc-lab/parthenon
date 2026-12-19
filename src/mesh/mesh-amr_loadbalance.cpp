@@ -1071,6 +1071,7 @@ void Mesh::RedistributeAndRefineMeshBlocks(ParameterInput *pin, ApplicationInput
     // rebuild them if they were built above
     if (noncc_names.empty() && !geometry_amr) BuildTagMapAndBoundaryBuffers();
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (!geometry_amr) RefreshPhysicalParticleNeighbors();
     if (remap_nodes) geometry::TransferNodalAMR(*this, true);
 #endif
     if (geometry_amr) initialize_block_data();

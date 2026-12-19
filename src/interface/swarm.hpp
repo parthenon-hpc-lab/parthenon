@@ -114,6 +114,9 @@ class Swarm {
   SwarmDeviceContext GetDeviceContext() const;
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
   PhysicalParticleLocator GetPhysicalParticleLocator() const;
+  void ApplyPhysicalOutflow(BoundaryFace face);
+  void ValidatePhysicalOwnership();
+  bool UsesPhysicalPositions() const { return m_.IsSet(Metadata::PhysicalParticles); }
 #endif
 
   // Set the pointer to the mesh block for this swarm
@@ -220,21 +223,12 @@ class Swarm {
   std::shared_ptr<BoundarySwarm> vbswarm;
   void AllocateComms(std::weak_ptr<MeshBlock> wpmb);
 
-  // This is the particle data size for indexing boundary data buffers, for which
-  // integers are cast as Reals.
-  std::size_t GetParticleDataSize() {
-    std::size_t size = 0;
-    for (auto &v : std::get<0>(vectors_)) {
-      size += v->NumComponents();
-    }
-    for (auto &v : std::get<1>(vectors_)) {
-      size += v->NumComponents();
-    }
-    for (auto &v : std::get<2>(vectors_)) {
-      size += v->NumComponents();
-    }
-
-    return size;
+  // Boundary buffers store positions and attributes in Real-sized slots.
+  static constexpr int uint64_slots =
+      (sizeof(std::uint64_t) + sizeof(Real) - 1) / sizeof(Real);
+  std::size_t GetParticleDataSize() const {
+    return GetComponentCount<Real>() + GetComponentCount<int>() +
+           uint64_slots * GetComponentCount<std::uint64_t>();
   }
 
   void Send(BoundaryCommSubset phase);

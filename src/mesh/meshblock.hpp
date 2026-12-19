@@ -188,6 +188,11 @@ class MeshBlock : public std::enable_shared_from_this<MeshBlock> {
   std::unique_ptr<MeshRefinement> pmr;
 
   // Public accessors for neighbor information
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  ParArray1DRaw<PhysicalParticleNeighbor> physical_particle_neighbors;
+  ParArray1DRaw<PhysicalParticleNeighbor>::host_mirror_type physical_particle_neighbors_host;
+#endif
+
   const std::vector<NeighborBlock> &GetNeighbors() const { return neighbors; }
   const std::vector<NeighborBlock> &GetGMGCoarserNeighbors() const {
     return gmg_coarser_neighbors;

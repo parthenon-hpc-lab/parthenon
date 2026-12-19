@@ -136,6 +136,9 @@ TaskStatus SwarmContainer::Receive(BoundaryCommSubset phase) {
       success++;
       ApplySwarmBoundaryConditions(s);
       s->RemoveMarkedParticles();
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+      if (s->UsesPhysicalPositions()) s->ValidatePhysicalOwnership();
+#endif
     }
     total++;
   }

@@ -55,6 +55,17 @@ struct PhysicalParticleLocator {
     return Locate<1>(position, cell, logical);
   }
 
+  KOKKOS_INLINE_FUNCTION int Daughter(const geometry::Point &position) const {
+    Kokkos::Array<int, 3> cell{-1, -1, -1};
+    geometry::Point logical;
+    if (!Locate(position, cell, logical)) return -1;
+    const auto [i, j, k] = cell;
+    const int x = (i - ib.s) + logical[0] > Real{0.5} * (ib.e - ib.s + 1);
+    const int y = ndim >= 2 && (j - jb.s) + logical[1] > Real{0.5} * (jb.e - jb.s + 1);
+    const int z = ndim == 3 && (k - kb.s) + logical[2] > Real{0.5} * (kb.e - kb.s + 1);
+    return x + 2 * y + 4 * z;
+  }
+
  private:
   template <int Dim>
   KOKKOS_INLINE_FUNCTION bool Locate(const geometry::Point &position,
@@ -73,6 +84,11 @@ struct PhysicalParticleLocator {
           }
     return false;
   }
+};
+
+struct PhysicalParticleNeighbor {
+  PhysicalParticleLocator locator;
+  geometry::PhysicalPeriodicImage image;
 };
 #endif
 

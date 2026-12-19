@@ -749,9 +749,13 @@ void Mesh::CommunicateBoundaries(std::string md_name,
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 void Mesh::CommunicatePhysicalCoordinates() {
-  if (!multilevel || block_list.empty() ||
+  if (block_list.empty() ||
       !packages.AllPackages().count(geometry::physical_coordinates_package))
     return;
+  if (!multilevel) {
+    RefreshPhysicalParticleNeighbors();
+    return;
+  }
   TaskCollection tc;
   const auto partitions = GetDefaultBlockPartitions();
   auto &region = tc.AddRegion(partitions.size());
@@ -781,6 +785,7 @@ void Mesh::CommunicatePhysicalCoordinates() {
   PARTHENON_REQUIRE(tc.Execute(task_collection_timeout_in_seconds) ==
                         TaskListStatus::complete,
                     "Physical coordinate boundary exchange failed");
+  RefreshPhysicalParticleNeighbors();
 }
 #endif
 
@@ -927,6 +932,9 @@ void Mesh::Initialize(bool init_problem, ParameterInput *pin, ApplicationInput *
     BuildTagMapAndBoundaryBuffers();
 
     CommunicateBoundaries();
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    RefreshPhysicalParticleNeighbors();
+#endif
 
     FillDerived();
 

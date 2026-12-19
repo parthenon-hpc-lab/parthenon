@@ -236,6 +236,7 @@ add_library(parthenon
   mesh/meshblock.hpp
   mesh/meshblock_pack.hpp
   mesh/meshblock.cpp
+  mesh/physical_particle_neighbors.cpp
   mesh/swarm_amr_remesh.cpp
   mesh/swarm_amr_remesh.hpp
 

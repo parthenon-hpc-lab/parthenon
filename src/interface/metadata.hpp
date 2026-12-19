@@ -47,6 +47,8 @@
   PARTHENON_INTERNAL_FOR_FLAG(RemapDensity)                                              \
   /** flux densities averaged over physical faces */                                   \
   PARTHENON_INTERNAL_FOR_FLAG(PhysicalFlux)                                              \
+  /** swarm positions stored as Cartesian coordinates in the physical mesh */            \
+  PARTHENON_INTERNAL_FOR_FLAG(PhysicalParticles)                                         \
   /** mesh-owned positions with geometric boundary conditions */                         \
   PARTHENON_INTERNAL_FOR_FLAG(PhysicalCoordinates)
 #else

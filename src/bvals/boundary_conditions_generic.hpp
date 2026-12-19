@@ -46,6 +46,17 @@ void GenericSwarmBC(std::shared_ptr<Swarm> &swarm) {
   // make sure DIR is X[123]DIR so we don't have to check again
   static_assert(DIR == X1DIR || DIR == X2DIR || DIR == X3DIR, "DIR must be X[123]DIR");
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  if (swarm->UsesPhysicalPositions()) {
+    if constexpr (TYPE == BCType::Outflow) {
+      swarm->ApplyPhysicalOutflow(SIDE == BCSide::Inner ? GetInnerBoundaryFace(DIR)
+                                                        : GetOuterBoundaryFace(DIR));
+    }
+    // Periodic images of physical positions are applied by the sending block.
+    return;
+  }
+#endif
+
   auto swarm_d_ = swarm->GetDeviceContext();
   int max_active_index = swarm->GetMaxActiveIndex();
 

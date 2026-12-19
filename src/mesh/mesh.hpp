@@ -142,6 +142,8 @@ class Mesh {
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
   // Synchronize shared positions and update geometry halos on a multilevel px mesh.
   void CommunicatePhysicalCoordinates();
+  // Refresh the Cartesian particle locators after changes made directly to px.
+  void RefreshPhysicalParticleNeighbors();
 #endif
 
   RegionSize GetBlockSize(const LogicalLocation &loc, std::size_t coarsenings = 0) const {

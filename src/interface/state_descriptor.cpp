@@ -26,6 +26,7 @@
 
 #include "basic_types.hpp"
 #include "config.hpp"
+#include "coordinates/physical_coordinates.hpp"
 #include "globals.hpp"
 #include "interface/metadata.hpp"
 #include "interface/packages.hpp"
@@ -621,6 +622,14 @@ StateDescriptor::CreateResolvedStateDescriptor(Packages_t &packages) {
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
   state->ConfigurePhysicalCellAMR();
+  for (const auto &[name, metadata] : state->AllSwarms()) {
+    if (!metadata.IsSet(Metadata::PhysicalParticles)) continue;
+    PARTHENON_REQUIRE_THROWS(
+        state->FieldPresent(geometry::physical_coordinates_field) &&
+            state->GetFieldMetadata(geometry::physical_coordinates_field)
+                .IsSet(Metadata::PhysicalCoordinates),
+        "PhysicalParticles requires physical_coordinates on the mesh: " + name);
+  }
 #endif
 
   state->InvertControllerMap();

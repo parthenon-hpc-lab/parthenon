@@ -162,18 +162,34 @@ BuildBlockSendPlan(const std::shared_ptr<Swarm> &swarm, const Mesh *pmesh,
     auto y = swarm->Get<Real>(swarm_position::y::name()).Get();
     auto z = swarm->Get<Real>(swarm_position::z::name()).Get();
     const int ndim = pmesh->ndim;
-    parthenon::par_for(
-        DEFAULT_LOOP_PATTERN, PARTHENON_AUTO_LABEL, DevExecSpace(), 0,
-        swarm->GetMaxActiveIndex(), KOKKOS_LAMBDA(const int n) {
-          if (!mask(n)) return;
-          const int ox1 = x(n) > x_mid;
-          // Inactive mesh directions do not participate in refinement, so they always
-          // contribute daughter bit 0 even if particles carry nontrivial coordinates in
-          // those directions.
-          const int ox2 = ndim > 1 ? y(n) > y_mid : 0;
-          const int ox3 = ndim > 2 ? z(n) > z_mid : 0;
-          refined_dest_gids(n) = child_gids(ox1 + 2 * ox2 + 4 * ox3);
-        });
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (swarm->UsesPhysicalPositions()) {
+      const auto locator = swarm->GetPhysicalParticleLocator();
+      parthenon::par_for(
+          DEFAULT_LOOP_PATTERN, PARTHENON_AUTO_LABEL, DevExecSpace(), 0,
+          swarm->GetMaxActiveIndex(), KOKKOS_LAMBDA(int n) {
+            if (!mask(n)) return;
+            const int child = locator.Daughter({x(n), y(n), z(n)});
+            PARTHENON_REQUIRE(child >= 0, "Physical particle is outside its AMR parent");
+            refined_dest_gids(n) = child_gids(child);
+          });
+    } else
+#endif
+
+    {
+      parthenon::par_for(
+          DEFAULT_LOOP_PATTERN, PARTHENON_AUTO_LABEL, DevExecSpace(), 0,
+          swarm->GetMaxActiveIndex(), KOKKOS_LAMBDA(const int n) {
+            if (!mask(n)) return;
+            const int ox1 = x(n) > x_mid;
+            // Inactive mesh directions do not participate in refinement, so they always
+            // contribute daughter bit 0 even if particles carry nontrivial coordinates in
+            // those directions.
+            const int ox2 = ndim > 1 ? y(n) > y_mid : 0;
+            const int ox3 = ndim > 2 ? z(n) > z_mid : 0;
+            refined_dest_gids(n) = child_gids(ox1 + 2 * ox2 + 4 * ox3);
+          });
+    }
 
     auto refined_dest_gids_h = refined_dest_gids.GetHostMirrorAndCopy();
     for (int n = 0; n <= swarm->GetMaxActiveIndex(); ++n) {

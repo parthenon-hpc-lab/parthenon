@@ -88,6 +88,60 @@ PhysicalParticleLocator Swarm::GetPhysicalParticleLocator() const {
           bounds.GetBoundsJ(interior), bounds.GetBoundsK(interior),
           block->pmy_mesh->ndim};
 }
+
+void Swarm::ApplyPhysicalOutflow(BoundaryFace face) {
+  if (GetNumActive() == 0) return;
+  auto block = GetBlockPointer();
+  const auto interior = GetPhysicalParticleLocator();
+  auto exterior = interior;
+  const auto &bounds = block->cellbounds;
+  IndexRange *ranges[] = {&exterior.ib, &exterior.jb, &exterior.kb};
+  const IndexRange entire[] = {bounds.GetBoundsI(IndexDomain::entire),
+                               bounds.GetBoundsJ(IndexDomain::entire),
+                               bounds.GetBoundsK(IndexDomain::entire)};
+  const int axis = static_cast<int>(face) / 2;
+  if (axis >= exterior.ndim) return;
+  const bool upper = face % 2;
+  const int wall = upper ? ranges[axis]->e : ranges[axis]->s;
+  for (int d = 0; d < exterior.ndim; ++d) {
+    if (block->boundary_flag[2 * d] == BoundaryFlag::user) ranges[d]->s = entire[d].s;
+    if (block->boundary_flag[2 * d + 1] == BoundaryFlag::user) ranges[d]->e = entire[d].e;
+  }
+  auto swarm = GetDeviceContext();
+  auto x = Get<Real>(swarm_position::x::name()).Get();
+  auto y = Get<Real>(swarm_position::y::name()).Get();
+  auto z = Get<Real>(swarm_position::z::name()).Get();
+  block->par_for(
+      "Apply physical swarm outflow", 0, GetMaxActiveIndex(), KOKKOS_LAMBDA(int n) {
+        if (!swarm.IsActive(n) || swarm.IsOnCurrentMeshBlock(n)) return;
+        Kokkos::Array<int, 3> cell{-1, -1, -1};
+        geometry::Point logical;
+        if (exterior.Locate({x(n), y(n), z(n)}, cell, logical) &&
+            (upper ? cell[axis] > wall : cell[axis] < wall))
+          swarm.MarkParticleForRemoval(n);
+      });
+}
+
+void Swarm::ValidatePhysicalOwnership() {
+  if (GetNumActive() == 0) return;
+  auto block = GetBlockPointer();
+  const auto locator = GetPhysicalParticleLocator();
+  auto swarm = GetDeviceContext();
+  auto x = Get<Real>(swarm_position::x::name()).Get();
+  auto y = Get<Real>(swarm_position::y::name()).Get();
+  auto z = Get<Real>(swarm_position::z::name()).Get();
+  block->par_for(
+      "Validate physical particle ownership", 0, GetMaxActiveIndex(),
+      KOKKOS_LAMBDA(int n) {
+        if (!swarm.IsActive(n)) return;
+        Kokkos::Array<int, 3> cell{-1, -1, -1};
+        geometry::Point logical;
+        PARTHENON_REQUIRE(
+            locator.Locate({x(n), y(n), z(n)}, cell, logical),
+            "Particle is outside the physical mesh or the adjacent block halo");
+        swarm.block_index_(n) = this_block_;
+      });
+}
 #endif
 
 Swarm::Swarm(const std::string &label, const Metadata &metadata,
@@ -533,14 +587,33 @@ void Swarm::SortParticlesByCell() {
   auto cell_sorted_number = cell_sorted_number_;
   auto swarm_d = GetDeviceContext();
 
-  // Write an unsorted list
-  pmb->par_for(
-      PARTHENON_AUTO_LABEL, 0, max_active_index_, KOKKOS_LAMBDA(const int n) {
-        int i, j, k;
-        swarm_d.Xtoijk(x(n), y(n), z(n), i, j, k);
-        const int64_t cell_idx_1d = i + nx1 * (j + nx2 * k);
-        cell_sorted(n) = SwarmKey(static_cast<int>(cell_idx_1d), n);
-      });
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  if (UsesPhysicalPositions()) {
+    const auto locator = GetPhysicalParticleLocator();
+    pmb->par_for(
+        PARTHENON_AUTO_LABEL, 0, max_active_index_, KOKKOS_LAMBDA(int n) {
+          int index = -1;
+          if (swarm_d.IsActive(n)) {
+            Kokkos::Array<int, 3> cell{-1, -1, -1};
+            geometry::Point logical;
+            PARTHENON_REQUIRE(locator.Locate({x(n), y(n), z(n)}, cell, logical),
+                              "Cannot sort a physical particle outside its owning block");
+            index = cell[0] + nx1 * (cell[1] + nx2 * cell[2]);
+          }
+          cell_sorted(n) = SwarmKey(index, n);
+        });
+  } else
+#endif
+  {
+    // Write an unsorted list
+    pmb->par_for(
+        PARTHENON_AUTO_LABEL, 0, max_active_index_, KOKKOS_LAMBDA(const int n) {
+          int i, j, k;
+          swarm_d.Xtoijk(x(n), y(n), z(n), i, j, k);
+          const int64_t cell_idx_1d = i + nx1 * (j + nx2 * k);
+          cell_sorted(n) = SwarmKey(static_cast<int>(cell_idx_1d), n);
+        });
+  }
 
   sort(cell_sorted, SwarmKeyComparator(), 0, max_active_index);
 

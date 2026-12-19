@@ -14,13 +14,17 @@
 #include "bvals/comms/bvals_in_one.hpp"
 #include "coordinates/physical_coordinates.hpp"
 #include "interface/swarm.hpp"
+#include "interface/swarm_container.hpp"
 #include "interface/update.hpp"
 #include "mesh/mesh.hpp"
 #include "mesh/mesh_refinement.hpp"
 #include "mesh/mesh_rezone.hpp"
 #include "mesh/mesh_rezone_corners.hpp"
 #include "mesh/mesh_rezone_exchange.hpp"
+#include "pack/default_names.hpp"
+
 #include "parameter_input.hpp"
+#include "tasks/tasks.hpp"
 
 #ifdef ENABLE_HDF5
 #include <chrono>
@@ -1498,6 +1502,143 @@ TEST_CASE("Swarms can locate Cartesian particle positions on the physical mesh",
       });
   CHECK(Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), error)() ==
         Approx(0).margin(2e-6));
+}
+
+TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
+          "[geometry][px-amr][MPI]") {
+  if (Globals::nranks > 2 || !IsCoord<UniformCartesian>()) return;
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true, {2, 1, 1});
+  pin.SetString("parthenon/mesh", "refinement", "adaptive");
+  pin.SetInteger("parthenon/mesh", "numlevel", 2);
+  pin.SetInteger("parthenon/mesh", "derefine_count", 1);
+  pin.SetString("parthenon/mesh", "ix1_bc", "periodic");
+  pin.SetString("parthenon/mesh", "ox1_bc", "periodic");
+  Packages_t packages;
+  auto pkg = std::make_shared<StateDescriptor>("physical_swarm_test");
+  pkg->AddSwarm("tracers", Metadata({Metadata::Swarm, Metadata::PhysicalParticles}));
+  pkg->AddSwarmValue("marker", "tracers", Metadata({Metadata::Integer}));
+  packages.Add(pkg);
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+  mesh.Initialize(false, &pin, &app);
+  constexpr Real shear = Real{0.75};
+  for (auto &block : mesh.block_list) {
+    const auto coords = block->coords;
+    const auto px = GetPhysicalCoordinates(*block).nodes;
+    Kokkos::parallel_for(
+        "Shear physical swarm vertices",
+        Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
+            {0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)}),
+        KOKKOS_LAMBDA(int k, int j, int i) {
+          px(0, k, j, i) = coords.Xf<X1DIR>(i) + shear * coords.Xf<X2DIR>(j);
+          px(1, k, j, i) = coords.Xf<X2DIR>(j);
+          px(2, k, j, i) = coords.Xf<X3DIR>(k);
+        });
+  }
+  mesh.CommunicatePhysicalCoordinates();
+  auto get_swarm = [](const auto &block) {
+    return block->meshblock_data.Get()->GetSwarmData()->Get("tracers");
+  };
+  constexpr int marker_offset = 123456789;
+  auto add = [&](const auto &block, int id, Real x_logical, Real y, Real z) {
+    auto swarm = get_swarm(block);
+    auto slot = swarm->AddEmptyParticles(1);
+    auto x = swarm->template Get<Real>(swarm_position::x::name()).Get();
+    auto py = swarm->template Get<Real>(swarm_position::y::name()).Get();
+    auto pz = swarm->template Get<Real>(swarm_position::z::name()).Get();
+    auto marker = swarm->template Get<int>("marker").Get();
+    Kokkos::parallel_for(
+        "Add a test particle", 1, KOKKOS_LAMBDA(int) {
+          const int n = slot.GetNewParticleIndex(0);
+          x(n) = x_logical + shear * y;
+          py(n) = y;
+          pz(n) = z;
+          marker(n) = marker_offset + id;
+        });
+    Kokkos::fence();
+  };
+  auto migrate = [&]() {
+    TaskCollection tc;
+    auto partitions = mesh.GetDefaultBlockPartitions();
+    auto &region = tc.AddRegion(partitions.size());
+    for (int p = 0; p < partitions.size(); ++p) {
+      auto &base = mesh.mesh_data.Add("base", partitions[p]);
+      auto &tl = region[p];
+      auto reset = tl.AddTask(TaskID(0), ResetSwarmsCommunicationMesh, base);
+      auto sent = tl.AddTask(reset, SendSwarmsMesh, base);
+      tl.AddTask(sent, ReceiveSwarmsMesh, base);
+    }
+    REQUIRE(tc.Execute(mesh.task_collection_timeout_in_seconds) ==
+            TaskListStatus::complete);
+  };
+  const std::array<Real, 4> final_x{1.15, 1.93, 1.58, 1.40};
+  auto verify = [&](int expected) {
+    int total = 0;
+    for (auto &block : mesh.block_list) {
+      auto swarm = get_swarm(block);
+      const auto nactive = swarm->GetNumActive();
+      total += nactive;
+      if (nactive == 0) continue;
+      swarm->SortParticlesByCell();
+      auto marker = swarm->Get<int>("marker").Get().GetHostMirrorAndCopy();
+      auto x = swarm->Get<Real>(swarm_position::x::name()).Get().GetHostMirrorAndCopy();
+      auto y = swarm->Get<Real>(swarm_position::y::name()).Get().GetHostMirrorAndCopy();
+      const auto mask = swarm->GetMask().GetHostMirrorAndCopy();
+      for (int n = 0; n <= swarm->GetMaxActiveIndex(); ++n) {
+        if (!mask(n)) continue;
+        const int id = marker(n) - marker_offset;
+        REQUIRE(id >= 0);
+        REQUIRE(id < expected);
+        CHECK(x(n) - shear * y(n) == Approx(final_x[id]).margin(2e-6));
+        const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+        CHECK(final_x[id] >= block->coords.Xf<X1DIR>(ib.s));
+        CHECK(final_x[id] <= block->coords.Xf<X1DIR>(ib.e + 1));
+      }
+    }
+#ifdef MPI_PARALLEL
+    PARTHENON_MPI_CHECK(
+        MPI_Allreduce(MPI_IN_PLACE, &total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD));
+#endif
+    CHECK(total == expected);
+  };
+  for (auto &block : mesh.block_list) {
+    const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+    if (block->coords.Xf<X1DIR>(ib.s) == 1) {
+      add(block, 0, final_x[0], Real{0.61}, Real{0.87});
+      add(block, 1, final_x[1] - 1, Real{0.44}, Real{0.79});
+      add(block, 4, Real{1.15}, Real{0.20}, Real{0.83});
+    }
+  }
+  migrate();
+  verify(2);
+
+  for (auto &block : mesh.block_list) {
+    const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+    if (block->coords.Xf<X1DIR>(ib.s) == 1) block->pmr->SetRefinement(AmrTag::refine);
+  }
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  REQUIRE(mesh.nbtotal == 9);
+  verify(2);
+  for (auto &block : mesh.block_list) {
+    const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+    const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+    const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+    const auto xmin = block->coords.Xf<X1DIR>(ib.s);
+    if (xmin == Real{1.25} && block->coords.Xf<X2DIR>(jb.s) == Real{0.25} &&
+        block->coords.Xf<X3DIR>(kb.s) == Real{0.5})
+      add(block, 2, final_x[2], Real{0.41}, Real{0.83});
+    if (xmin == Real{1.5}) add(block, 3, final_x[3], Real{0.58}, Real{1.17});
+  }
+  migrate();
+  verify(4);
+  for (auto &block : mesh.block_list)
+    if (block->loc.level() > mesh.GetRootLevel())
+      block->pmr->SetRefinement(AmrTag::derefine);
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  REQUIRE(mesh.nbtotal == 2);
+  verify(4);
 }
 
 TEST_CASE("Nodal sums include only coincident vertices across AMR interfaces",
