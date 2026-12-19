@@ -22,6 +22,16 @@
 #include "mesh/mesh_rezone_exchange.hpp"
 #include "parameter_input.hpp"
 
+#ifdef ENABLE_HDF5
+#include <chrono>
+#include <filesystem>
+
+#include "outputs/outputs.hpp"
+#include "outputs/outputs_package.hpp"
+#include "outputs/restart_hdf5.hpp"
+#include "parthenon_manager.hpp"
+#endif
+
 namespace {
 using namespace parthenon;
 using namespace parthenon::geometry;
@@ -1679,3 +1689,122 @@ TEST_CASE("Static px refinement preserves root simplex geometry",
     }
   }
 }
+
+#ifdef ENABLE_HDF5
+TEST_CASE("Physical vertices and Fine corner masses survive an HDF5 restart",
+          "[geometry][restart][MPI]") {
+  if (Globals::nranks != 1 || !IsCoord<UniformCartesian>()) return;
+  const GhostCells ghosts;
+  ParameterInput input;
+  LoadInput(input, true, {2, 1, 1});
+  input.SetString("parthenon/mesh", "refinement", "static");
+  constexpr char refined[] = "parthenon/static_refinement0";
+  input.SetInteger(refined, "level", 1);
+  input.SetReal(refined, "x1min", 1.01);
+  input.SetReal(refined, "x1max", 1.49);
+  input.SetReal(refined, "x2min", 0.25);
+  input.SetReal(refined, "x2max", 0.75);
+  input.SetReal(refined, "x3min", 0.5);
+  input.SetReal(refined, "x3min", 0.5);
+  input.SetReal(refined, "x3max", 1.5);
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto base =
+      std::filesystem::current_path() / ("parthenon-px-restart-" + std::to_string(stamp));
+  struct Checkpoint {
+    std::string path;
+    ~Checkpoint() {
+      std::error_code error;
+      std::filesystem::remove(path, error);
+    }
+  } checkpoint{base.string() + ".checkpoint.now.rhdf"};
+  input.SetString("parthenon/job", "problem_id", base.string());
+  input.SetString("parthenon/output0", "file_type", "rst");
+  input.SetString("parthenon/output0", "id", "checkpoint");
+  input.SetReal("parthenon/output0", "dt", 1);
+
+  Packages_t packages;
+  auto fields = std::make_shared<StateDescriptor>("px_restart_test");
+  fields->AddField("rho", Metadata({Metadata::Cell, Metadata::Independent,
+                                    Metadata::FillGhost, Metadata::RemapDensity}));
+  fields->AddField("average",
+                   Metadata({Metadata::Node, Metadata::Independent, Metadata::FillGhost,
+                             Metadata::RemapMassWeighted}));
+  packages.Add(fields);
+  packages.Add(OutputsPackage::Initialize(&input));
+  ApplicationInput app;
+  Mesh mesh(&input, &app, packages, 0);
+  mesh.Initialize(false, &input, &app);
+  REQUIRE(mesh.nbtotal == 9);
+  for (const auto &block : mesh.block_list) {
+    const auto state = block->meshblock_data.Get();
+    const auto rho = state->Get("rho").data;
+    const auto average = state->Get("average").data;
+    const auto px = GetPhysicalCoordinates(*block).nodes;
+    Kokkos::deep_copy(rho.KokkosView(), Real{2} + Real{0.125} * block->gid);
+    Kokkos::parallel_for(
+        "Initialize restart test nodal averages",
+        Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
+            {0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)}),
+        KOKKOS_LAMBDA(int k, int j, int i) { average(k, j, i) = 1 + px(0, k, j, i); });
+  }
+  auto move = [&](Mesh &target, Real shift) {
+    std::vector<ParArrayND<Real, VariableState>> proposals;
+    for (const auto &block : target.block_list) {
+      const auto px = GetPhysicalCoordinates(*block).nodes;
+      auto &proposal = proposals.emplace_back("restarted physical mesh proposal", 3,
+                                              px.GetDim(3), px.GetDim(2), px.GetDim(1));
+      proposal.DeepCopy(px);
+      MoveMixedFace(*block, proposal, 1, shift);
+    }
+    REQUIRE(RezoneMesh(target, proposals));
+  };
+  move(mesh, Real{-0.01});
+  SimTime time(0, 1, -1, 0, 1, 1);
+  INFO("Construct checkpoint output");
+  Outputs outputs(&mesh, &input, &app, &time);
+  INFO("Write checkpoint output");
+  outputs.MakeOutputs(&mesh, &input, &time, SignalHandler::OutputSignal::now);
+
+  INFO("Open checkpoint");
+  RestartReaderHDF5 reader(checkpoint.path.c_str());
+  ParameterInput restored_input;
+  std::istringstream saved_input(reader.GetInputString());
+  restored_input.LoadFromStream(saved_input);
+  INFO("Rebuild mesh from checkpoint");
+  Mesh restored(&restored_input, &app, reader, packages, 0);
+  ParthenonManager manager;
+  INFO("Restore fields from checkpoint");
+  manager.RestartPackages(restored, reader);
+  INFO("Initialize restored geometry");
+  restored.Initialize(false, &restored_input, &app);
+  REQUIRE((restored.GetLocList() == mesh.GetLocList()));
+
+  auto check = [&]() {
+    for (const auto &block : mesh.block_list) {
+      const auto original = block->meshblock_data.Get();
+      const auto restart = restored.FindMeshBlock(block->gid)->meshblock_data.Get();
+      for (const auto &label :
+           {"rho", "average", physical_coordinates_field, rezone_corner_mass_field}) {
+        const auto var = original->GetVarPtr(label);
+        const auto a = var->data.GetHostMirrorAndCopy();
+        const auto b = restart->GetVarPtr(label)->data.GetHostMirrorAndCopy();
+        const auto &bounds = block->GetCellBounds(
+            var->IsSet(Metadata::Fine) ? CellLevel::fine : CellLevel::same);
+        const auto element = var->IsSet(Metadata::Node) ? TE::NN : TE::CC;
+        const auto ib = bounds.GetBoundsI(IndexDomain::interior, element);
+        const auto jb = bounds.GetBoundsJ(IndexDomain::interior, element);
+        const auto kb = bounds.GetBoundsK(IndexDomain::interior, element);
+        for (int n = 0; n < a.GetDim(4); ++n)
+          for (int k = kb.s; k <= kb.e; ++k)
+            for (int j = jb.s; j <= jb.e; ++j)
+              for (int i = ib.s; i <= ib.e; ++i)
+                CHECK(a(n, k, j, i) == Approx(b(n, k, j, i)).epsilon(2e-6));
+      }
+    }
+  };
+  check();
+  move(mesh, Real{0.006});
+  move(restored, Real{0.006});
+  check();
+}
+#endif
