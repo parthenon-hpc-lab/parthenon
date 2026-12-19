@@ -192,6 +192,10 @@ Metadata::Metadata(const std::vector<MetadataFlag> &bits,
 
     // These flags are automatically propagated for fluxes
     flux_flags.insert(Flux);
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (IsSet(PhysicalFlux)) flux_flags.insert(PhysicalFlux);
+#endif
+
     if (IsSet(Cell)) {
       flux_flags.insert(Face);
     } else if (IsSet(Face)) {

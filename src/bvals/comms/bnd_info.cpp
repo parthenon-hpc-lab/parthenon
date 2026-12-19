@@ -220,16 +220,19 @@ ProResInfo::ProResInfo(MeshBlock *pmb, const NeighborBlock &nb,
 }
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
-void ProResInfo::SetPhysicalCellTransfer(MeshBlock *block,
-                                         const MeshBlockData<Real> &state,
-                                         const Variable<Real> &var) {
+void ProResInfo::SetPhysicalGeometry(MeshBlock *block, const MeshBlockData<Real> &state,
+                                     const Variable<Real> &var) {
   const auto &md = var.metadata();
-  if (refinement_op == RefinementOp_t::None || !allocated || !md.IsSet(Metadata::Cell) ||
-      !md.AnyFlagsSet(Metadata::RemapExtensive, Metadata::RemapVolumeWeighted,
-                      Metadata::RemapMassWeighted, Metadata::RemapDensity) ||
+  if (refinement_op == RefinementOp_t::None || !allocated ||
       !block->pmy_mesh->packages.AllPackages().count(
           geometry::physical_coordinates_package))
     return;
+  const bool cell =
+      md.IsSet(Metadata::Cell) &&
+      md.AnyFlagsSet(Metadata::RemapExtensive, Metadata::RemapVolumeWeighted,
+                     Metadata::RemapMassWeighted, Metadata::RemapDensity);
+  const bool flux = md.AllFlagsSet(Metadata::Flux, Metadata::PhysicalFlux);
+  if (!cell && !flux) return;
   extensive = md.IsSet(Metadata::RemapExtensive);
   physical_coords = geometry::GetPhysicalCoordinates(*block);
   if (refinement_op == RefinementOp_t::Prolongation && extensive &&
@@ -261,7 +264,7 @@ ProResInfo ProResInfo::GetInteriorRestrict(MeshBlock *pmb, const NeighborBlock &
     out.refinement_op = RefinementOp_t::Restriction;
   }
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
-  out.SetPhysicalCellTransfer(pmb, *pmb->meshblock_data.Get(), *v);
+  out.SetPhysicalGeometry(pmb, *pmb->meshblock_data.Get(), *v);
 #endif
   return out;
 }
@@ -280,7 +283,7 @@ ProResInfo ProResInfo::GetInteriorProlongate(MeshBlock *pmb, const NeighborBlock
     out.refinement_op = RefinementOp_t::Prolongation;
   }
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
-  out.SetPhysicalCellTransfer(pmb, *pmb->meshblock_data.Get(), *v);
+  out.SetPhysicalGeometry(pmb, *pmb->meshblock_data.Get(), *v);
 #endif
   return out;
 }

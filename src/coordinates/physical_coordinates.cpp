@@ -292,6 +292,14 @@ void StateDescriptor::ConfigurePhysicalCellAMR() {
   bool needs_density_ghosts = false;
   bool needs_corner_mass = false;
   for (auto &[id, md] : metadataMap_) {
+    if (md.AllFlagsSet(Metadata::Flux, Metadata::PhysicalFlux)) {
+      PARTHENON_REQUIRE_THROWS(
+          md.IsSet(Metadata::Face) && !md.IsSet(Metadata::Fine),
+          "Physical flux correction requires base-resolution face fluxes");
+      md.RegisterRefinementOps<refinement_ops::ProlongateSharedMinMod,
+                               geometry::detail::RestrictPhysicalFlux>();
+      refinementFuncMaps_.Register(md, id.label());
+    }
     const int policies =
         md.IsSet(Metadata::RemapExtensive) + md.IsSet(Metadata::RemapVolumeWeighted) +
         md.IsSet(Metadata::RemapMassWeighted) + md.IsSet(Metadata::RemapDensity);

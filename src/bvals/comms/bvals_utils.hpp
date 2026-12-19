@@ -255,7 +255,7 @@ inline void RebuildBufferCache(std::shared_ptr<MeshData<Real>> md, int nbound,
         // only one ParArray2D needed.
         auto info = ProResInfoCreator(pmb, nb, v);
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
-        info.SetPhysicalCellTransfer(pmb, *rc, *v);
+        info.SetPhysicalGeometry(pmb, *rc, *v);
 #endif
         cache.prores_cache.RegisterRegionHost(ibuf, info, v.get(), pkg);
 

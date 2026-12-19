@@ -98,6 +98,11 @@ along a logical direction from the supplied node. Solver kernels can call
 ``Update::PhysicalFluxDivHelper<Dim>`` with fluxes averaged per unit physical
 face measure and oriented in the positive logical direction.
 
+Set ``Metadata::PhysicalFlux`` on a cell-centered field with ``WithFluxes`` to
+use physical measures in the standard flux-divergence and flux-correction
+tasks when ``px`` is enabled. Flux correction averages the fine flux densities
+by the physical measures of the shared subfaces.
+
 Physical vertices can be carried through static and adaptive refinement on aligned
 blocks. A refined block inherits the parent simplex map, and derefinement injects
 coincident vertices. Derefinement is deferred if dropping a hanging vertex would

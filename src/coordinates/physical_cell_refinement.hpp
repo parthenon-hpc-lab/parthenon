@@ -90,6 +90,48 @@ struct TransferPhysicalCell {
   }
 };
 
+struct RestrictPhysicalFlux {
+  static constexpr bool OperationRequired(TopologicalElement fine,
+                                          TopologicalElement coarse) {
+    return fine == coarse && (fine == TE::F1 || fine == TE::F2 || fine == TE::F3);
+  }
+
+  template <int Dim, TopologicalElement Fine, TopologicalElement Coarse>
+  KOKKOS_INLINE_FUNCTION static void
+  Do(int l, int m, int n, int k, int j, int i, const IndexRange &ckb,
+     const IndexRange &cjb, const IndexRange &cib, const IndexRange &kb,
+     const IndexRange &jb, const IndexRange &ib, const ProResInfo &info) {
+    constexpr int axis = static_cast<int>(Fine) % 3;
+    if constexpr (axis < Dim) {
+      constexpr auto dir = static_cast<CoordinateDirection>(X1DIR + axis);
+      constexpr int ni = axis != 0 ? 2 : 1;
+      constexpr int nj = Dim >= 2 && axis != 1 ? 2 : 1;
+      constexpr int nk = Dim == 3 && axis != 2 ? 2 : 1;
+      const int fi = (i - cib.s) * 2 + ib.s;
+      const int fj = Dim >= 2 ? (j - cjb.s) * 2 + jb.s : jb.s;
+      const int fk = Dim == 3 ? (k - ckb.s) * 2 + kb.s : kb.s;
+      const bool upper = axis == 0   ? fi == ib.e + 1
+                         : axis == 1 ? fj == jb.e + 1
+                                     : fk == kb.e + 1;
+      Real area = 0, integral = 0;
+      for (int z = fk; z < fk + nk; ++z)
+        for (int y = fj; y < fj + nj; ++y)
+          for (int x = fi; x < fi + ni; ++x) {
+            const Real w = info.physical_coords
+                               .template Face<Dim>(dir, upper, z - (upper && axis == 2),
+                                                   y - (upper && axis == 1),
+                                                   x - (upper && axis == 0))
+                               .measure;
+            area += w;
+            integral += w * info.fine(axis, l, m, n, z, y, x);
+          }
+      info.coarse(axis, l, m, n, k, j, i) = area > 0 ? integral / area : 0;
+    }
+  }
+
+  static constexpr bool uses_region = true;
+};
+
 } // namespace parthenon::geometry::detail
 
 #endif // COORDINATES_PHYSICAL_CELL_REFINEMENT_HPP_

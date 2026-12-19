@@ -11,7 +11,9 @@
 #include <catch2/catch.hpp>
 
 #include "application_input.hpp"
+#include "bvals/comms/bvals_in_one.hpp"
 #include "coordinates/physical_coordinates.hpp"
+#include "interface/update.hpp"
 #include "mesh/mesh.hpp"
 #include "mesh/mesh_refinement.hpp"
 #include "mesh/mesh_rezone.hpp"
@@ -592,9 +594,15 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   const std::array<MetadataFlag, 4> policies{
       Metadata::RemapExtensive, Metadata::RemapVolumeWeighted, Metadata::RemapDensity,
       Metadata::RemapMassWeighted};
-  for (int f = 0; f < fields.size(); ++f)
-    fluid->AddField(fields[f], Metadata({Metadata::Cell, Metadata::Independent,
-                                         Metadata::FillGhost, policies[f]}));
+  for (int f = 0; f < fields.size(); ++f) {
+    std::vector<MetadataFlag> flags{Metadata::Cell, Metadata::Independent,
+                                    Metadata::FillGhost, policies[f]};
+    if (f == 1) {
+      flags.push_back(Metadata::WithFluxes);
+      flags.push_back(Metadata::PhysicalFlux);
+    }
+    fluid->AddField(fields[f], Metadata(flags));
+  }
   fluid->AddField("corner_mass",
                   Metadata({Metadata::Cell, Metadata::Fine, Metadata::RemapExtensive}));
   const std::array<std::string, 3> nodal_fields{"node_integral", "node_average",
@@ -910,6 +918,105 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
         },
         error);
     CHECK(error == Approx(0).margin(2e-6));
+  }
+
+  auto profile = KOKKOS_LAMBDA(Real y, Real z) { return 1 + 3 * y + 5 * z; };
+  for (const auto &block : mesh.block_list) {
+    const auto &state = block->meshblock_data.Get();
+    const auto flux =
+        state->GetVarPtr(state->Get("average").metadata().GetFluxName())->data;
+    Kokkos::deep_copy(flux.KokkosView(), Real{-1});
+    if (block->loc.level() == mesh.GetRootLevel() ||
+        block->block_size.xmax(X1DIR) != Real{1.5})
+      continue;
+    const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+    const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+    const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+    const auto coords = block->coords;
+    Kokkos::parallel_for(
+        "Set physical fine flux densities",
+        Kokkos::MDRangePolicy<Kokkos::Rank<2>>({kb.s, jb.s}, {kb.e + 1, jb.e + 1}),
+        KOKKOS_LAMBDA(int k, int j) {
+          flux(0, 0, 0, 0, k, j, ib.e + 1) =
+              profile(coords.Xc<X2DIR>(j), coords.Xc<X3DIR>(k));
+        });
+  }
+  TaskCollection reflux;
+  const auto partitions = mesh.GetDefaultBlockPartitions();
+  auto &region = reflux.AddRegion(partitions.size());
+  for (int p = 0; p < partitions.size(); ++p) {
+    auto &state = mesh.mesh_data.Add("base", partitions[p]);
+    AddFluxCorrectionTasks(TaskID(0), region[p], state, true);
+  }
+  REQUIRE(reflux.Execute() == TaskListStatus::complete);
+  for (const auto &partition : partitions) {
+    const auto state = mesh.mesh_data.Add("base", partition);
+    const auto rate = mesh.mesh_data.Add("physical_flux_rate", state);
+    REQUIRE(Update::FluxDivergence(state.get(), rate.get()) == TaskStatus::complete);
+    const auto updated = mesh.mesh_data.Add("physical_flux_update", state);
+    REQUIRE(Update::UpdateWithFluxDivergence(updated.get(), state.get(), 0, 0, 1) ==
+            TaskStatus::complete);
+  }
+  for (const auto &block : mesh.block_list) {
+    if (block->loc.level() != mesh.GetRootLevel()) continue;
+    const auto &state = block->meshblock_data.Get();
+    const auto flux = state->GetVarPtr(state->Get("average").metadata().GetFluxName())
+                          ->data.GetHostMirrorAndCopy();
+    const auto mesh_rate = block->meshblock_data.Get("physical_flux_rate")
+                               ->GetVarPtr("average")
+                               ->data.GetHostMirrorAndCopy();
+    const auto mesh_update = block->meshblock_data.Get("physical_flux_update")
+                                 ->GetVarPtr("average")
+                                 ->data.GetHostMirrorAndCopy();
+    const auto block_rate = block->meshblock_data.Add("physical_flux_block_rate", state);
+    const auto block_update =
+        block->meshblock_data.Add("physical_flux_block_update", state);
+    REQUIRE(Update::FluxDivergence(state.get(), block_rate.get()) ==
+            TaskStatus::complete);
+    REQUIRE(Update::UpdateWithFluxDivergence(block_update.get(), state.get(), 0, 0, 1) ==
+            TaskStatus::complete);
+    const auto rate = block_rate->GetVarPtr("average")->data.GetHostMirrorAndCopy();
+    const auto updated = block_update->GetVarPtr("average")->data.GetHostMirrorAndCopy();
+    const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+    const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+    const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+    const auto &coords = block->coords;
+    for (int k = kb.s; k <= kb.e; ++k) {
+      for (int j = jb.s; j <= jb.e; ++j) {
+        const int i = ib.s;
+        const auto parent = LoadCell<3>(
+            [&](int z, int y, int x) {
+              return expected(coords.Xf<X1DIR>(x), coords.Xf<X2DIR>(y),
+                              coords.Xf<X3DIR>(z));
+            },
+            k, j, i);
+        Real integrated = 0, area = 0;
+        for (int c : {0, 2, 4, 6}) {
+          const Real y =
+              coords.Xf<X2DIR>(j) + (c & 2 ? Real{0.75} : Real{0.25}) *
+                                        (coords.Xf<X2DIR>(j + 1) - coords.Xf<X2DIR>(j));
+          const Real z =
+              coords.Xf<X3DIR>(k) + (c & 4 ? Real{0.75} : Real{0.25}) *
+                                        (coords.Xf<X3DIR>(k + 1) - coords.Xf<X3DIR>(k));
+          const Real weight = MeasureCellFace(CornerCell(parent, c), 0, false, c).measure;
+          integrated += weight * profile(y, z);
+          area += weight;
+        }
+        CHECK(flux(0, 0, 0, 0, k, j, i) == Approx(integrated / area).epsilon(2e-6));
+        Real net = 0;
+        for (int axis = 0; axis < 3; ++axis) {
+          net +=
+              MeasureCellFace(parent, axis, true).measure *
+                  flux(axis, 0, 0, 0, k + (axis == 2), j + (axis == 1), i + (axis == 0)) -
+              MeasureCellFace(parent, axis, false).measure * flux(axis, 0, 0, 0, k, j, i);
+        }
+        const Real exact_rate = -net / MeasureCell(parent).measure;
+        CHECK(mesh_rate(k, j, i) == Approx(exact_rate).epsilon(2e-6));
+        CHECK(mesh_update(k, j, i) == Approx(exact_rate).epsilon(2e-6));
+        CHECK(rate(k, j, i) == Approx(exact_rate).epsilon(2e-6));
+        CHECK(updated(k, j, i) == Approx(exact_rate).epsilon(2e-6));
+      }
+    }
   }
 
   for (auto &block : mesh.block_list) {

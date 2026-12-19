@@ -126,8 +126,8 @@ struct ProResInfo {
   geometry::PhysicalCoordinatesView physical_coords{};
   ParArrayND<Real, VariableState> coarse_positions, mass_density;
   bool extensive = false;
-  void SetPhysicalCellTransfer(MeshBlock *block, const MeshBlockData<Real> &state,
-                               const Variable<Real> &var);
+  void SetPhysicalGeometry(MeshBlock *block, const MeshBlockData<Real> &state,
+                           const Variable<Real> &var);
 #endif
   KOKKOS_DEFAULTED_FUNCTION
   ProResInfo() = default;

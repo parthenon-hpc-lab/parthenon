@@ -34,6 +34,110 @@ namespace parthenon {
 
 namespace Update {
 
+namespace {
+Metadata::FlagCollection CoordinateFluxFlags([[maybe_unused]] const Mesh *mesh) {
+  Metadata::FlagCollection flags({Metadata::WithFluxes, Metadata::Cell});
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  if (mesh && mesh->packages.AllPackages().count(geometry::physical_coordinates_package))
+    flags.Exclude(Metadata::PhysicalFlux);
+#endif
+  return flags;
+}
+
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+template <typename Pack>
+KOKKOS_INLINE_FUNCTION Real
+PhysicalFluxRate(int ndim, int l, int k, int j, int i,
+                 const geometry::PhysicalCoordinatesView &coords, const Pack &pack) {
+  if (ndim == 3) return PhysicalFluxDivHelper<3>(l, k, j, i, coords, pack);
+  if (ndim == 2) return PhysicalFluxDivHelper<2>(l, k, j, i, coords, pack);
+  return PhysicalFluxDivHelper<1>(l, k, j, i, coords, pack);
+}
+
+template <bool InPlace>
+KOKKOS_INLINE_FUNCTION void StorePhysicalFlux(Real &value, Real old, Real rate, Real gam0,
+                                              Real gam1, Real beta_dt) {
+  if constexpr (InPlace) {
+    value = gam0 * value + gam1 * old + beta_dt * rate;
+  } else {
+    value = rate;
+  }
+}
+
+template <bool InPlace>
+void UpdatePhysicalFlux(MeshBlockData<Real> *in, MeshBlockData<Real> *out, Real gam0 = 0,
+                        Real gam1 = 0, Real beta_dt = 0) {
+  auto *block = in->GetBlockPointer();
+  if (!block->pmy_mesh->packages.AllPackages().count(
+          geometry::physical_coordinates_package))
+    return;
+  const Metadata::FlagCollection flags(
+      {Metadata::WithFluxes, Metadata::Cell, Metadata::PhysicalFlux});
+  const auto vin = in->PackVariablesAndFluxes(flags);
+  if (vin.GetDim(4) == 0) return;
+  const auto vout = out->PackVariables(flags);
+  const auto coords = geometry::GetPhysicalCoordinates(*block);
+  constexpr auto interior = IndexDomain::interior;
+  const auto ib = in->GetBoundsI(interior);
+  const auto jb = in->GetBoundsJ(interior);
+  const auto kb = in->GetBoundsK(interior);
+  const int ndim = block->pmy_mesh->ndim;
+  block->par_for(
+      PARTHENON_AUTO_LABEL, 0, vin.GetDim(4) - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
+      KOKKOS_LAMBDA(int l, int k, int j, int i) {
+        if (!vin.IsAllocated(l) || !vout.IsAllocated(l)) return;
+        const Real rate = PhysicalFluxRate(ndim, l, k, j, i, coords, vin);
+        if constexpr (InPlace) {
+          StorePhysicalFlux<true>(vin(l, k, j, i), vout(l, k, j, i), rate, gam0, gam1,
+                                  beta_dt);
+        } else {
+          StorePhysicalFlux<false>(vout(l, k, j, i), 0, rate, gam0, gam1, beta_dt);
+        }
+      });
+}
+
+template <bool InPlace>
+void UpdatePhysicalFlux(MeshData<Real> *in, MeshData<Real> *out, Real gam0 = 0,
+                        Real gam1 = 0, Real beta_dt = 0) {
+  const auto *mesh = in->GetMeshPointer();
+  if (!mesh ||
+      !mesh->packages.AllPackages().count(geometry::physical_coordinates_package))
+    return;
+  const Metadata::FlagCollection flags(
+      {Metadata::WithFluxes, Metadata::Cell, Metadata::PhysicalFlux});
+  const auto vin = in->PackVariablesAndFluxes(flags);
+  if (vin.GetDim(4) == 0) return;
+  const auto vout = out->PackVariables(flags);
+  const int blocks = in->NumBlocks();
+  ParArray1DRaw<geometry::PhysicalCoordinatesView> coords(
+      ViewOfViewAlloc("flux geometry"), blocks);
+  auto host = create_view_of_view_mirror(coords);
+  for (int b = 0; b < blocks; ++b)
+    host(b) = geometry::GetPhysicalCoordinates(*in->GetBlockData(b)->GetBlockPointer());
+  Kokkos::deep_copy(coords, host);
+
+  constexpr auto interior = IndexDomain::interior;
+  const auto ib = in->GetBoundsI(interior);
+  const auto jb = in->GetBoundsJ(interior);
+  const auto kb = in->GetBoundsK(interior);
+  const int ndim = mesh->ndim;
+  parthenon::par_for(
+      DEFAULT_LOOP_PATTERN, PARTHENON_AUTO_LABEL, DevExecSpace(), 0, blocks - 1, 0,
+      vin.GetDim(4) - 1, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
+      KOKKOS_LAMBDA(int b, int l, int k, int j, int i) {
+        if (!vin.IsAllocated(b, l) || !vout.IsAllocated(b, l)) return;
+        const Real rate = PhysicalFluxRate(ndim, l, k, j, i, coords(b), vin(b));
+        if constexpr (InPlace) {
+          StorePhysicalFlux<true>(vin(b, l, k, j, i), vout(b, l, k, j, i), rate, gam0,
+                                  gam1, beta_dt);
+        } else {
+          StorePhysicalFlux<false>(vout(b, l, k, j, i), 0, rate, gam0, gam1, beta_dt);
+        }
+      });
+}
+#endif
+} // namespace
+
 template <>
 TaskStatus FluxDivergence(MeshBlockData<Real> *in, MeshBlockData<Real> *dudt_cont) {
   MeshBlock *pmb = in->GetBlockPointer();
@@ -43,8 +147,9 @@ TaskStatus FluxDivergence(MeshBlockData<Real> *in, MeshBlockData<Real> *dudt_con
   const IndexRange jb = in->GetBoundsJ(interior);
   const IndexRange kb = in->GetBoundsK(interior);
 
-  const auto &vin = in->PackVariablesAndFluxes({Metadata::WithFluxes, Metadata::Cell});
-  auto dudt = dudt_cont->PackVariables({Metadata::WithFluxes, Metadata::Cell});
+  const auto flags = CoordinateFluxFlags(pmb->pmy_mesh);
+  const auto &vin = in->PackVariablesAndFluxes(flags);
+  auto dudt = dudt_cont->PackVariables(flags);
 
   const auto &coords = pmb->coords;
   const int ndim = pmb->pmy_mesh->ndim;
@@ -56,6 +161,9 @@ TaskStatus FluxDivergence(MeshBlockData<Real> *in, MeshBlockData<Real> *dudt_con
         }
       });
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  UpdatePhysicalFlux<false>(in, dudt_cont);
+#endif
   return TaskStatus::complete;
 }
 
@@ -63,7 +171,7 @@ template <>
 TaskStatus FluxDivergence(MeshData<Real> *in_obj, MeshData<Real> *dudt_obj) {
   const IndexDomain interior = IndexDomain::interior;
 
-  std::vector<MetadataFlag> flags({Metadata::WithFluxes, Metadata::Cell});
+  const auto flags = CoordinateFluxFlags(in_obj->GetMeshPointer());
   const auto &vin = in_obj->PackVariablesAndFluxes(flags);
   auto dudt = dudt_obj->PackVariables(flags);
   const IndexRange ib = in_obj->GetBoundsI(interior);
@@ -81,6 +189,9 @@ TaskStatus FluxDivergence(MeshData<Real> *in_obj, MeshData<Real> *dudt_obj) {
           dudt(m, l, k, j, i) = FluxDivHelper(l, k, j, i, ndim, coords, v);
         }
       });
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  UpdatePhysicalFlux<false>(in_obj, dudt_obj);
+#endif
   return TaskStatus::complete;
 }
 
@@ -95,8 +206,9 @@ TaskStatus UpdateWithFluxDivergence(MeshBlockData<Real> *u0_data,
   const IndexRange jb = u0_data->GetBoundsJ(interior);
   const IndexRange kb = u0_data->GetBoundsK(interior);
 
-  auto u0 = u0_data->PackVariablesAndFluxes({Metadata::WithFluxes, Metadata::Cell});
-  const auto &u1 = u1_data->PackVariables({Metadata::WithFluxes, Metadata::Cell});
+  const auto flags = CoordinateFluxFlags(pmb->pmy_mesh);
+  auto u0 = u0_data->PackVariablesAndFluxes(flags);
+  const auto &u1 = u1_data->PackVariables(flags);
 
   const auto &coords = pmb->coords;
   const int ndim = pmb->pmy_mesh->ndim;
@@ -109,6 +221,9 @@ TaskStatus UpdateWithFluxDivergence(MeshBlockData<Real> *u0_data,
         }
       });
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  UpdatePhysicalFlux<true>(u0_data, u1_data, gam0, gam1, beta_dt);
+#endif
   return TaskStatus::complete;
 }
 
@@ -118,7 +233,7 @@ TaskStatus UpdateWithFluxDivergence(MeshData<Real> *u0_data, MeshData<Real> *u1_
                                     const Real beta_dt) {
   const IndexDomain interior = IndexDomain::interior;
 
-  std::vector<MetadataFlag> flags({Metadata::WithFluxes, Metadata::Cell});
+  const auto flags = CoordinateFluxFlags(u0_data->GetMeshPointer());
   auto u0_pack = u0_data->PackVariablesAndFluxes(flags);
   const auto &u1_pack = u1_data->PackVariables(flags);
   const IndexRange ib = u0_data->GetBoundsI(interior);
@@ -137,6 +252,9 @@ TaskStatus UpdateWithFluxDivergence(MeshData<Real> *u0_data, MeshData<Real> *u1_
                                    beta_dt * FluxDivHelper(l, k, j, i, ndim, coords, u0);
         }
       });
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  UpdatePhysicalFlux<true>(u0_data, u1_data, gam0, gam1, beta_dt);
+#endif
   return TaskStatus::complete;
 }
 
