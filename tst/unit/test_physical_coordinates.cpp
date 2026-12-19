@@ -733,7 +733,9 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
                               transverse_blocks * transverse_blocks);
   if (refined) mesh.Initialize(false, &pin, &app);
 
-  using Fields = Kokkos::Array<Real, 5>;
+  // Sum the cell and dual-node integrals in double precision on the host so
+  // the verification measures remap error even for single-precision fields.
+  using Fields = Kokkos::Array<double, 5>;
   std::vector<ParArrayND<Real, VariableState>> proposed;
   for (const auto &block : mesh.block_list) {
     auto &state = *block->meshblock_data.Get();
@@ -832,7 +834,7 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
             if (i > ib.e || j > jb.e || k > kb.e) continue;
             const auto cell = LoadCell<3>(node, k, j, i);
             const int inherited = view.InheritedCorner<3>(k, j, i);
-            Real cell_mass = 0;
+            double cell_mass = 0;
             for (int b = 0; b < 8; ++b) {
               const int di = b & 1, dj = (b >> 1) & 1, dk = b >> 2;
               const Real weight = mass(fk + 2 * (k - kb.s) + dk, fj + 2 * (j - jb.s) + dj,
@@ -842,8 +844,10 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
               const Real volume =
                   MeasureCell(child, centers.cell, centers.faces, view.handedness)
                       .measure;
-              local[1] += weight * mass_average(k + dk, j + dj, i + di);
-              local[2] += volume * volume_average(k + dk, j + dj, i + di);
+              local[1] +=
+                  static_cast<double>(weight) * mass_average(k + dk, j + dj, i + di);
+              local[2] +=
+                  static_cast<double>(volume) * volume_average(k + dk, j + dj, i + di);
               cell_mass += weight;
             }
             const Real cell_volume =
@@ -860,7 +864,7 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
 #ifdef MPI_PARALLEL
     Fields global{};
     PARTHENON_MPI_CHECK(MPI_Allreduce(local.data(), global.data(), local.size(),
-                                      MPI_PARTHENON_REAL, MPI_SUM, MPI_COMM_WORLD));
+                                      MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD));
     return global;
 #else
     return local;
@@ -951,8 +955,10 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
       }
     }
     const auto remapped = totals();
-    for (int n = 0; n < initial.size(); ++n)
+    for (int n = 0; n < initial.size(); ++n) {
+      CAPTURE(n);
       CHECK(remapped[n] == Approx(initial[n]).epsilon(1e-6));
+    }
   }
 }
 
@@ -1720,6 +1726,7 @@ TEST_CASE("Physical vertices and Fine corner masses survive an HDF5 restart",
   input.SetString("parthenon/job", "problem_id", base.string());
   input.SetString("parthenon/output0", "file_type", "rst");
   input.SetString("parthenon/output0", "id", "checkpoint");
+  input.SetBoolean("parthenon/output0", "write_xdmf", false);
   input.SetReal("parthenon/output0", "dt", 1);
 
   Packages_t packages;
