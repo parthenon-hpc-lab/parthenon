@@ -497,6 +497,15 @@ void Mesh::UpdateMeshBlockTree(int &nnew, int &ndel) {
   if (!mesh_size.symmetry(X2DIR)) nleaf = 4;
   if (!mesh_size.symmetry(X3DIR)) nleaf = 8;
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  if (resolved_packages->FieldPresent(geometry::physical_coordinates_field)) {
+    for (const auto &pmb : block_list) {
+      if (pmb->pmr->refine_flag_ == -1 && !geometry::CanCoarsenPhysicalCoordinates(*pmb))
+        pmb->pmr->refine_flag_ = 0;
+    }
+  }
+#endif
+
   // collect refinement flags from all the meshblocks
   // count the number of the blocks to be (de)refined
   nref[Globals::my_rank] = 0;   // n to refine. Local per rank.

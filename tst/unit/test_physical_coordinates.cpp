@@ -687,6 +687,26 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   REQUIRE(mesh.nbtotal == 9);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
 
+  auto displace_hanging_vertex = [&](Real displacement) {
+    for (const auto &block : mesh.block_list) {
+      if (block->loc.level() != mesh.GetRootLevel() + 1 ||
+          block->loc.GetLocationInParent() != std::array{0, 0, 0})
+        continue;
+      const auto view = GetPhysicalCoordinates(*block);
+      const auto [i, j, k] = view.interior_start;
+      const auto px = view.nodes;
+      Kokkos::parallel_for(
+          "Move a hanging face vertex", 1,
+          KOKKOS_LAMBDA(int) { px(0, k, j + 1, i + 1) += displacement; });
+    }
+  };
+  displace_hanging_vertex(Real{0.01});
+  for (auto &block : mesh.block_list)
+    block->pmr->SetRefinement(AmrTag::derefine);
+  mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
+  REQUIRE(mesh.nbtotal == 9);
+  displace_hanging_vertex(Real{-0.01});
+
   for (auto &block : mesh.block_list)
     block->pmr->SetRefinement(AmrTag::derefine);
   mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);

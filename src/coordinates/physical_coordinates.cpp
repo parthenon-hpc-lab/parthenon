@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -79,6 +80,58 @@ PhysicalCoordinatesView GetPhysicalCoordinates(MeshBlock &block) {
            bounds.GetBoundsJ(IndexDomain::interior).s,
            bounds.GetBoundsK(IndexDomain::interior).s},
           block.loc.level() > block.pmy_mesh->GetRootLevel()};
+}
+
+bool CanCoarsenPhysicalCoordinates(MeshBlock &block) {
+  auto &position = *block.meshblock_data.Get()->GetVarPtr(physical_coordinates_field);
+  const auto geometry = GetPhysicalCoordinates(block);
+  const int ndim = block.pmy_mesh->ndim;
+  const auto &bounds = block.cellbounds;
+  const auto ib = bounds.GetBoundsI(IndexDomain::interior, TE::NN);
+  const auto jb = bounds.GetBoundsJ(IndexDomain::interior, TE::NN);
+  const auto kb = bounds.GetBoundsK(IndexDomain::interior, TE::NN);
+  const int parent_corner = position.coarse_s.coordinate_parent_corner;
+  constexpr Real tolerance = 32 * std::numeric_limits<Real>::epsilon();
+  int incompatible = 0;
+  Kokkos::parallel_reduce(
+      "Check physical AMR coarsening",
+      Kokkos::MDRangePolicy<DevExecSpace, Kokkos::Rank<3>>(
+          {kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1}),
+      KOKKOS_LAMBDA(int k, int j, int i, int &bad) {
+        const int di = (i - ib.s) & 1;
+        const int dj = ndim >= 2 ? (j - jb.s) & 1 : 0;
+        const int dk = ndim == 3 ? (k - kb.s) & 1 : 0;
+        const int varying = di + 2 * dj + 4 * dk;
+        // Coincident nodes are retained. In 3D a parent cell's interior node
+        // can move without changing the surface or volume of the parent.
+        if (varying == 0 || varying == 7) return;
+        const int local = (((i - ib.s) / 2) & 1) | ((((j - jb.s) / 2) & 1) << 1) |
+                          ((((k - kb.s) / 2) & 1) << 2);
+        const auto vertex = [&](int b) {
+          return geometry(k - dk + 2 * ((b >> 2) & 1), j - dj + 2 * ((b >> 1) & 1),
+                          i - di + 2 * (b & 1));
+        };
+        const auto expected =
+            detail::SubdivisionVertex(vertex, varying, parent_corner, local);
+        const auto actual = geometry(k, j, i);
+        const auto origin = vertex(0);
+        Real scale = 0;
+        for (int d = 0; d < 3; ++d)
+          scale = Kokkos::max(scale, Kokkos::abs(origin[d]));
+        for (int b = varying; b != 0; b = (b - 1) & varying) {
+          const auto p = vertex(b);
+          for (int d = 0; d < 3; ++d)
+            scale = Kokkos::max(scale, Kokkos::abs(p[d]));
+        }
+        for (int d = 0; d < 3; ++d) {
+          if (!(Kokkos::abs(actual[d] - expected[d]) <= tolerance * scale)) {
+            bad = 1;
+            break;
+          }
+        }
+      },
+      Kokkos::Max<int>(incompatible));
+  return incompatible <= 0;
 }
 
 namespace {

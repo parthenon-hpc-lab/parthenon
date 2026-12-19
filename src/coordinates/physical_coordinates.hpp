@@ -74,6 +74,7 @@ struct PhysicalPeriodicImage {
 Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *pin,
                                    bool multilevel, bool multigrid);
 PhysicalCoordinatesView GetPhysicalCoordinates(MeshBlock &block);
+bool CanCoarsenPhysicalCoordinates(MeshBlock &block);
 void InitializePhysicalCoordinates(MeshBlock &block, ParameterInput *pin);
 void FillPhysicalCoordinateBoundary(MeshBlock &block, BoundaryFace face, bool coarse);
 PhysicalPeriodicImage GetPhysicalPeriodicImage(const MeshBlock &block,

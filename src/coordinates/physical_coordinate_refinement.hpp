@@ -14,6 +14,27 @@
 
 namespace parthenon::geometry::detail {
 
+template <typename Vertex>
+KOKKOS_INLINE_FUNCTION auto SubdivisionVertex(const Vertex &vertex, int varying,
+                                              int parent_corner, int local) {
+  if (parent_corner >= 0) {
+    // Previously refined cells inherit fan centers on their diagonals. A shared
+    // face uses only tangential bits so both sides select the same diagonal.
+    const int first = (parent_corner ^ local) & varying;
+    const int second = first ^ varying;
+    const auto lo = vertex(Kokkos::min(first, second));
+    return lo + Real{0.5} * (vertex(Kokkos::max(first, second)) - lo);
+  }
+  const auto origin = vertex(0);
+  auto offset = origin - origin;
+  int count = 1;
+  for (int b = varying; b != 0; b = (b - 1) & varying) {
+    offset = offset + (vertex(b) - origin);
+    ++count;
+  }
+  return origin + (Real{1} / count) * offset;
+}
+
 template <bool Restrict>
 struct CopyCoincidentVertex {
   static constexpr bool OperationRequired(TopologicalElement fine,
@@ -64,28 +85,10 @@ struct ProlongatePhysicalVertex {
         return (*fine)(l, m, n, fk + 2 * ((bit >> 2) & 1), fj + 2 * ((bit >> 1) & 1),
                        fi + 2 * (bit & 1));
       };
-      const int parent_corner = coarse->coordinate_parent_corner;
-      if (parent_corner >= 0) {
-        // Previously refined cells inherit fan centers on their diagonals. For
-        // a face, use just the tangential bits so both cells select the same diagonal.
-        const int local =
-            ((i - cib.s) & 1) | (((j - cjb.s) & 1) << 1) | (((k - ckb.s) & 1) << 2);
-        const int first = (parent_corner ^ local) & varying;
-        const int second = first ^ varying;
-        const Real lo = vertex(Kokkos::min(first, second));
-        const Real hi = vertex(Kokkos::max(first, second));
-        (*fine)(l, m, n, fk + dz, fj + dy, fi + dx) = lo + Real{0.5} * (hi - lo);
-        return;
-      }
-      const Real origin = vertex(0);
-      Real offset = 0;
-      // Use the same vertex order as CornerCell. The coincident vertices on
-      // the fine buffer have already been injected or synchronized.
-      for (int b = varying; b != 0; b = (b - 1) & varying) {
-        offset += vertex(b) - origin;
-      }
-      constexpr int count = (1 + dx) * (1 + dy) * (1 + dz);
-      (*fine)(l, m, n, fk + dz, fj + dy, fi + dx) = origin + offset / count;
+      const int local =
+          ((i - cib.s) & 1) | (((j - cjb.s) & 1) << 1) | (((k - ckb.s) & 1) << 2);
+      (*fine)(l, m, n, fk + dz, fj + dy, fi + dx) =
+          SubdivisionVertex(vertex, varying, coarse->coordinate_parent_corner, local);
     }
   }
 };
