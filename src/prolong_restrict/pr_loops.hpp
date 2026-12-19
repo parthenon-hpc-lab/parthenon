@@ -61,21 +61,35 @@ KOKKOS_FORCEINLINE_FUNCTION bool DoRefinementOp(const Info_t &info,
 // and a version that automatically swaps between them depending on
 // the size of the buffer cache.
 
+template <int Dim, class Stencil, TopologicalElement Fine, TopologicalElement Coarse>
+KOKKOS_INLINE_FUNCTION void
+ApplyStencil(const ProResInfo &info, int t, int u, int v, int k, int j, int i,
+             const IndexRange &ckb, const IndexRange &cjb, const IndexRange &cib,
+             const IndexRange &kb, const IndexRange &jb, const IndexRange &ib) {
+  if constexpr (requires { Stencil::uses_region; }) {
+    Stencil::template Do<Dim, Fine, Coarse>(t, u, v, k, j, i, ckb, cjb, cib, kb, jb, ib,
+                                            info);
+  } else {
+    Stencil::template Do<Dim, Fine, Coarse>(t, u, v, k, j, i, ckb, cjb, cib, kb, jb, ib,
+                                            info.coords, info.coarse_coords, &info.coarse,
+                                            &info.fine);
+  }
+}
+
 template <int DIM, class Stencil, TopologicalElement FEL, TopologicalElement CEL>
 KOKKOS_INLINE_FUNCTION void InnerProlongationRestrictionLoop(
     team_mbr_t &team_member, std::size_t buf, const ProResInfoArr_t &info,
     const IndexRange &ckb, const IndexRange &cjb, const IndexRange &cib,
     const IndexRange &kb, const IndexRange &jb, const IndexRange &ib) {
   const auto &idxer = info(buf).idxer[static_cast<int>(CEL)];
-  par_for_inner(
-      inner_loop_pattern_tvr_tag, team_member, 0, idxer.size() - 1, [&](const int ii) {
-        const auto [t, u, v, k, j, i] = idxer(ii);
-        if (idxer.IsActive(k, j, i)) {
-          Stencil::template Do<DIM, FEL, CEL>(t, u, v, k, j, i, ckb, cjb, cib, kb, jb, ib,
-                                              info(buf).coords, info(buf).coarse_coords,
-                                              &(info(buf).coarse), &(info(buf).fine));
-        }
-      });
+  par_for_inner(inner_loop_pattern_tvr_tag, team_member, 0, idxer.size() - 1,
+                [&](const int ii) {
+                  const auto [t, u, v, k, j, i] = idxer(ii);
+                  if (idxer.IsActive(k, j, i)) {
+                    ApplyStencil<DIM, Stencil, FEL, CEL>(info(buf), t, u, v, k, j, i, ckb,
+                                                         cjb, cib, kb, jb, ib);
+                  }
+                });
 }
 
 template <int DIM, class Stencil, TopologicalElement... ELs, class... Args>
@@ -168,18 +182,31 @@ InnerHostProlongationRestrictionLoop(std::size_t buf, const ProResInfoArrHost_t 
                                      const IndexRange &jb, const IndexRange &ib) {
   PARTHENON_INSTRUMENT
   const auto &idxer = info(buf).idxer[static_cast<int>(CEL)];
-  auto coords = info(buf).coords;
-  auto coarse_coords = info(buf).coarse_coords;
-  auto coarse = info(buf).coarse;
-  auto fine = info(buf).fine;
-  par_for(
-      PARTHENON_AUTO_LABEL, 0, idxer.size() - 1, KOKKOS_LAMBDA(const int ii) {
-        const auto [t, u, v, k, j, i] = idxer(ii);
-        if (idxer.IsActive(k, j, i)) {
-          Stencil::template Do<DIM, FEL, CEL>(t, u, v, k, j, i, ckb, cjb, cib, kb, jb, ib,
-                                              coords, coarse_coords, &coarse, &fine);
-        }
-      });
+  if constexpr (requires { Stencil::uses_region; }) {
+    const auto region = info(buf);
+    par_for(
+        PARTHENON_AUTO_LABEL, 0, idxer.size() - 1, KOKKOS_LAMBDA(const int ii) {
+          const auto [t, u, v, k, j, i] = idxer(ii);
+          if (idxer.IsActive(k, j, i)) {
+            ApplyStencil<DIM, Stencil, FEL, CEL>(region, t, u, v, k, j, i, ckb, cjb, cib,
+                                                 kb, jb, ib);
+          }
+        });
+  } else {
+    auto coords = info(buf).coords;
+    auto coarse_coords = info(buf).coarse_coords;
+    auto coarse = info(buf).coarse;
+    auto fine = info(buf).fine;
+    par_for(
+        PARTHENON_AUTO_LABEL, 0, idxer.size() - 1, KOKKOS_LAMBDA(const int ii) {
+          const auto [t, u, v, k, j, i] = idxer(ii);
+          if (idxer.IsActive(k, j, i)) {
+            Stencil::template Do<DIM, FEL, CEL>(t, u, v, k, j, i, ckb, cjb, cib, kb, jb,
+                                                ib, coords, coarse_coords, &coarse,
+                                                &fine);
+          }
+        });
+  }
 }
 
 template <int DIM, class Stencil, TopologicalElement... ELs, class... Args>

@@ -619,6 +619,10 @@ StateDescriptor::CreateResolvedStateDescriptor(Packages_t &packages) {
   field_tracker.CheckOverridable(&field_provider);
   swarm_tracker.CheckOverridable(&swarm_provider);
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  state->ConfigurePhysicalCellAMR();
+#endif
+
   state->InvertControllerMap();
 
   return state;

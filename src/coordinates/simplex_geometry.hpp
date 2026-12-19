@@ -293,6 +293,23 @@ KOKKOS_INLINE_FUNCTION CellGeometry MeasureCell(const CellVertices<Dim> &cell,
   return MeasureCell(cell, Mean(cell.vertices), {}, handedness);
 }
 
+template <int Dim>
+KOKKOS_INLINE_FUNCTION CellGeometry MeasureRefinedCell(const CellVertices<Dim> &cell,
+                                                       int corner, Real handedness) {
+  if constexpr (Dim == 3) {
+    const auto centers = CornerFanCenters(cell, corner);
+    return MeasureCell(cell, centers.cell, centers.faces, handedness);
+  } else if constexpr (Dim == 2) {
+    const int lo = Kokkos::min(corner, corner ^ 3);
+    const int hi = lo ^ 3;
+    const auto center =
+        cell.vertices[lo] + Real{0.5} * (cell.vertices[hi] - cell.vertices[lo]);
+    return MeasureCell(cell, center, {}, handedness);
+  } else {
+    return MeasureCell(cell, handedness);
+  }
+}
+
 } // namespace parthenon::geometry
 
 #endif // COORDINATES_SIMPLEX_GEOMETRY_HPP_

@@ -38,6 +38,8 @@ namespace parthenon {
 
 template <typename T>
 class MeshData;
+template <typename T>
+class MeshBlockData;
 class IndexRange;
 class NeighborBlock;
 template <typename T>
@@ -120,6 +122,13 @@ struct ProResInfo {
   Coordinates_t coords, coarse_coords; // coords
 
   ParArrayND<Real, VariableState> fine, coarse;
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  geometry::PhysicalCoordinatesView physical_coords{};
+  ParArrayND<Real, VariableState> coarse_positions, mass_density;
+  bool extensive = false;
+  void SetPhysicalCellTransfer(MeshBlock *block, const MeshBlockData<Real> &state,
+                               const Variable<Real> &var);
+#endif
   KOKKOS_DEFAULTED_FUNCTION
   ProResInfo() = default;
   KOKKOS_DEFAULTED_FUNCTION

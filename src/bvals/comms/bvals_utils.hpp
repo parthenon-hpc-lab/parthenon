@@ -253,8 +253,11 @@ inline void RebuildBufferCache(std::shared_ptr<MeshData<Real>> md, int nbound,
         // subsets ordering is same as in cache.bnd_info
         // RefinementFunctions_t owns all relevant functionality, so
         // only one ParArray2D needed.
-        cache.prores_cache.RegisterRegionHost(ibuf, ProResInfoCreator(pmb, nb, v),
-                                              v.get(), pkg);
+        auto info = ProResInfoCreator(pmb, nb, v);
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+        info.SetPhysicalCellTransfer(pmb, *rc, *v);
+#endif
+        cache.prores_cache.RegisterRegionHost(ibuf, info, v.get(), pkg);
 
         ++ibound;
       });

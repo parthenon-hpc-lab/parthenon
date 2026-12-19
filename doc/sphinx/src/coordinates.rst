@@ -103,8 +103,17 @@ successive subdivisions. Physical ghost vertices extend the interior geometry
 linearly. Periodic exchanges apply the chart's translation or angular rotation
 to keep ghost vertices in the receiving block's physical frame.
 
-The AMR path currently transfers geometry. Geometry-weighted AMR field transfer,
-face fixups, and multigrid geometry are separate work. To rezone vertices inside a
+For cell-centered AMR fields, select one policy. ``RemapExtensive`` distributes
+an integral by child volume on refinement and sums the child integrals on
+derefinement. ``RemapVolumeWeighted`` and ``RemapDensity`` restrict by physical
+cell volume. ``RemapMassWeighted`` restricts by child mass using the single scalar
+field tagged ``RemapDensity``. Intensive fields and density use piecewise constant
+prolongation. A mass-weighted field with ``FillGhost`` requires ``FillGhost`` on
+the density in the same stage. These transfers use the inherited geometry on
+coarse/fine interfaces. Nodal transfer, moving coarse/fine interfaces, and
+multigrid geometry are pending.
+
+To rezone vertices inside a
 3D block on a single mesh level, include ``mesh/mesh_rezone.hpp`` and pass the current
 ``MeshBlockData`` and a separate copy of ``px`` with the proposed positions to
 ``parthenon::geometry::RezoneBlockInterior``. Keep the block's boundary and ghost

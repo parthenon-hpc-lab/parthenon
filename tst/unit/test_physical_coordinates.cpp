@@ -585,6 +585,15 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   pin.SetInteger("parthenon/mesh", "nx2", 6);
   pin.SetInteger("parthenon/meshblock", "nx2", 6);
   Packages_t packages;
+  auto fluid = std::make_shared<StateDescriptor>("physical_amr_test");
+  const std::array<std::string, 4> fields{"integral", "average", "rho", "tracer"};
+  const std::array<MetadataFlag, 4> policies{
+      Metadata::RemapExtensive, Metadata::RemapVolumeWeighted, Metadata::RemapDensity,
+      Metadata::RemapMassWeighted};
+  for (int f = 0; f < fields.size(); ++f)
+    fluid->AddField(fields[f], Metadata({Metadata::Cell, Metadata::Independent,
+                                         Metadata::FillGhost, policies[f]}));
+  packages.Add(fluid);
   ApplicationInput app;
   Mesh mesh(&pin, &app, packages, 0);
   auto warp = KOKKOS_LAMBDA(Real x, Real y, Real z) {
@@ -604,6 +613,27 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
             px(d, k, j, i) = p[d];
         });
   }
+  auto set_fields = [&](bool varying) {
+    for (const auto &block : mesh.block_list) {
+      auto state = block->meshblock_data.Get();
+      const auto view = GetPhysicalCoordinates(*block);
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
+                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+      for (int f = 0; f < fields.size(); ++f) {
+        const auto field = state->GetVarPtr(fields[f])->data;
+        Kokkos::parallel_for(
+            "Set physical AMR field", cells, KOKKOS_LAMBDA(int k, int j, int i) {
+              const Real offset = varying ? Real{0.2} * (i + 2 * j + 3 * k) : 0;
+              const Real volume = f == 0 ? view.Cell<3>(k, j, i).measure : 1;
+              field(k, j, i) = (2 + f + offset) * volume;
+            });
+      }
+    }
+  };
+  set_fields(false);
   mesh.Initialize(false, &pin, &app);
 
   auto expected = [&](Real x, Real y, Real z) {
@@ -661,13 +691,81 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
     return volume;
   };
 
+  auto field_totals = [&](bool check_extensive) {
+    std::array<Real, 4> totals{};
+    for (const auto &block : mesh.block_list) {
+      auto state = block->meshblock_data.Get();
+      const auto density = state->GetVarPtr("rho")->data;
+      const auto view = GetPhysicalCoordinates(*block);
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
+                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+      for (int f = 0; f < fields.size(); ++f) {
+        const auto field = state->GetVarPtr(fields[f])->data;
+        Real sum = 0;
+        Kokkos::parallel_reduce(
+            "Integrate physical AMR field", cells,
+            KOKKOS_LAMBDA(int k, int j, int i, Real &value) {
+              const Real volume =
+                  f > 0 || check_extensive ? view.Cell<3>(k, j, i).measure : 1;
+              Real q = field(k, j, i);
+              if (f > 0) q *= volume;
+              if (f == 3) q *= density(k, j, i);
+              if (f == 0 && check_extensive) q = Kokkos::abs(q - 2 * volume);
+              value += q;
+            },
+            sum);
+        if (f == 0 && check_extensive) {
+          CHECK(sum == Approx(0).margin(2e-6));
+        } else {
+          totals[f] += sum;
+        }
+      }
+    }
+#ifdef MPI_PARALLEL
+    PARTHENON_MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, totals.data(), 4, MPI_PARTHENON_REAL,
+                                      MPI_SUM, MPI_COMM_WORLD));
+#endif
+    return totals;
+  };
+  auto check_totals = [&](const auto &before, bool check_extensive) {
+    const auto after = field_totals(check_extensive);
+    for (int f = 0; f < fields.size(); ++f)
+      CHECK(after[f] == Approx(before[f]).epsilon(2e-6));
+  };
+
   const Real initial_volume = verify();
+  const auto initial_totals = field_totals(true);
   for (auto &block : mesh.block_list)
     block->pmr->SetRefinement(block->block_size.xmin(X1DIR) < Real{1.5} ? AmrTag::refine
                                                                         : AmrTag::same);
   mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
   REQUIRE(mesh.nbtotal == 9);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+  check_totals(initial_totals, true);
+
+  for (const auto &block : mesh.block_list) {
+    const bool coarse = block->loc.level() == mesh.GetRootLevel();
+    if (!coarse && block->block_size.xmax(X1DIR) != Real{1.5}) continue;
+    auto state = block->meshblock_data.Get();
+    const auto integral = state->GetVarPtr("integral")->data;
+    const auto view = GetPhysicalCoordinates(*block);
+    const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+    const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+    const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+    const int i = coarse ? ib.s - 1 : ib.e + 1;
+    Real error = 0;
+    Kokkos::parallel_reduce(
+        "Check coarse and fine extensive ghosts",
+        Kokkos::MDRangePolicy<Kokkos::Rank<2>>({kb.s, jb.s}, {kb.e + 1, jb.e + 1}),
+        KOKKOS_LAMBDA(int k, int j, Real &sum) {
+          sum += Kokkos::abs(integral(k, j, i) - 2 * view.Cell<3>(k, j, i).measure);
+        },
+        error);
+    CHECK(error == Approx(0).margin(2e-6));
+  }
 
   for (auto &block : mesh.block_list) {
     const auto [x, y, z] = block->loc.GetLocationInParent();
@@ -678,7 +776,10 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
   REQUIRE(mesh.nbtotal == 16);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+  check_totals(initial_totals, true);
 
+  set_fields(true);
+  const auto varied_totals = field_totals(false);
   for (auto &block : mesh.block_list) {
     const bool deepest = block->loc.level() == mesh.GetRootLevel() + 2;
     block->pmr->SetRefinement(deepest ? AmrTag::derefine : AmrTag::same);
@@ -686,6 +787,7 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
   REQUIRE(mesh.nbtotal == 9);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+  check_totals(varied_totals, false);
 
   auto displace_hanging_vertex = [&](Real displacement) {
     for (const auto &block : mesh.block_list) {
@@ -712,6 +814,7 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   mesh.LoadBalancingAndAdaptiveMeshRefinement(&pin, &app);
   REQUIRE(mesh.nbtotal == 2);
   CHECK(verify() == Approx(initial_volume).epsilon(1e-6));
+  check_totals(varied_totals, false);
 }
 
 TEST_CASE("Static px refinement preserves root simplex geometry",

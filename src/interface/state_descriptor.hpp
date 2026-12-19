@@ -511,6 +511,9 @@ class StateDescriptor {
   std::map<TopologicalType, std::size_t> num_scratch_;
 
  private:
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  void ConfigurePhysicalCellAMR();
+#endif
   bool is_resolved_ = false;
 };
 

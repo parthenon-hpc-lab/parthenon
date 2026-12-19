@@ -1,0 +1,89 @@
+//========================================================================================
+// Parthenon performance portable AMR framework
+// Copyright(C) 2026 The Parthenon collaboration
+// Licensed under the 3-clause BSD License, see LICENSE file for details
+//========================================================================================
+#ifndef COORDINATES_PHYSICAL_CELL_REFINEMENT_HPP_
+#define COORDINATES_PHYSICAL_CELL_REFINEMENT_HPP_
+
+#include "bvals/comms/bnd_info.hpp"
+#include "coordinates/physical_coordinate_refinement.hpp"
+
+namespace parthenon::geometry::detail {
+
+template <bool Restrict>
+struct TransferPhysicalCell {
+  static constexpr bool uses_region = true;
+  static constexpr bool OperationRequired(TopologicalElement fine,
+                                          TopologicalElement coarse) {
+    return fine == TE::CC && coarse == TE::CC;
+  }
+
+  template <int Dim, TopologicalElement Fine, TopologicalElement Coarse>
+  KOKKOS_INLINE_FUNCTION static void
+  Do(int l, int m, int n, int k, int j, int i, const IndexRange &ckb,
+     const IndexRange &cjb, const IndexRange &cib, const IndexRange &kb,
+     const IndexRange &jb, const IndexRange &ib, const ProResInfo &info) {
+    const int fi = (i - cib.s) * 2 + ib.s;
+    const int fj = Dim >= 2 ? (j - cjb.s) * 2 + jb.s : jb.s;
+    const int fk = Dim == 3 ? (k - ckb.s) * 2 + kb.s : kb.s;
+    constexpr int count = 1 << Dim;
+    const auto &fine = info.fine;
+    const auto &coarse = info.coarse;
+    if constexpr (Restrict) {
+      Real sum = 0, weight = 0;
+      const bool use_mass = info.mass_density.IsAllocated();
+      for (int c = 0; c < count; ++c) {
+        const int x = fi + (c & 1);
+        const int y = fj + ((c >> 1) & 1);
+        const int z = fk + (c >> 2);
+        Real w = 1;
+        if (!info.extensive) {
+          w = info.physical_coords.template Cell<Dim>(z, y, x).measure;
+          if (use_mass) w *= info.mass_density(z, y, x);
+        }
+        sum += fine(l, m, n, z, y, x) * w;
+        weight += w;
+      }
+      coarse(l, m, n, k, j, i) = info.extensive ? sum : weight > 0 ? sum / weight : 0;
+    } else {
+      const Real value = coarse(l, m, n, k, j, i);
+      Real measures[count];
+      Real total = 0;
+      if (info.extensive) {
+        // Use the parent position buffer, which is ready before field prolongation.
+        // This also works for halo cells whose fine hanging nodes are filled later.
+        const auto &positions = info.coarse_positions;
+        const auto parent_node = [&](int b) {
+          const int x = i + (b & 1), y = j + ((b >> 1) & 1), z = k + (b >> 2);
+          return Point{positions(0, z, y, x), positions(1, z, y, x),
+                       positions(2, z, y, x)};
+        };
+        const int parity =
+            ((i - cib.s) & 1) | (((j - cjb.s) & 1) << 1) | (((k - ckb.s) & 1) << 2);
+        for (int c = 0; c < count; ++c) {
+          CellVertices<Dim> child;
+          for (int v = 0; v < count; ++v) {
+            const int fixed_upper = c & v;
+            const auto vertex = [&](int b) { return parent_node(fixed_upper | b); };
+            child.vertices[v] = SubdivisionVertex(
+                vertex, c ^ v, positions.coordinate_parent_corner, parity);
+          }
+          measures[c] =
+              MeasureRefinedCell(child, c, info.physical_coords.handedness).measure;
+          total += measures[c];
+        }
+      }
+      for (int c = 0; c < count; ++c) {
+        Real child_value = value;
+        if (info.extensive)
+          child_value *= total > 0 ? measures[c] / total : Real{1} / count;
+        fine(l, m, n, fk + (c >> 2), fj + ((c >> 1) & 1), fi + (c & 1)) = child_value;
+      }
+    }
+  }
+};
+
+} // namespace parthenon::geometry::detail
+
+#endif // COORDINATES_PHYSICAL_CELL_REFINEMENT_HPP_

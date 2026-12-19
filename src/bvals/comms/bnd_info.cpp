@@ -219,6 +219,33 @@ ProResInfo::ProResInfo(MeshBlock *pmb, const NeighborBlock &nb,
   coarse = v->coarse_s.Get();
 }
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+void ProResInfo::SetPhysicalCellTransfer(MeshBlock *block,
+                                         const MeshBlockData<Real> &state,
+                                         const Variable<Real> &var) {
+  const auto &md = var.metadata();
+  if (refinement_op == RefinementOp_t::None || !allocated || !md.IsSet(Metadata::Cell) ||
+      !md.AnyFlagsSet(Metadata::RemapExtensive, Metadata::RemapVolumeWeighted,
+                      Metadata::RemapMassWeighted, Metadata::RemapDensity) ||
+      !block->pmy_mesh->packages.AllPackages().count(
+          geometry::physical_coordinates_package))
+    return;
+  extensive = md.IsSet(Metadata::RemapExtensive);
+  physical_coords = geometry::GetPhysicalCoordinates(*block);
+  if (refinement_op == RefinementOp_t::Prolongation && extensive) {
+    coarse_positions = block->meshblock_data.Get()
+                           ->GetVarPtr(geometry::physical_coordinates_field)
+                           ->coarse_s;
+  }
+  if (refinement_op == RefinementOp_t::Restriction &&
+      md.IsSet(Metadata::RemapMassWeighted)) {
+    const auto &label = block->resolved_packages->Param<std::string>(
+        geometry::physical_amr_density_param);
+    mass_density = state.GetVarPtr(label)->data;
+  }
+}
+#endif
+
 ProResInfo ProResInfo::GetInteriorRestrict(MeshBlock *pmb, const NeighborBlock &nb,
                                            std::shared_ptr<Variable<Real>> v) {
   ProResInfo out(pmb, nb, v);
@@ -232,6 +259,9 @@ ProResInfo ProResInfo::GetInteriorRestrict(MeshBlock *pmb, const NeighborBlock &
     }
     out.refinement_op = RefinementOp_t::Restriction;
   }
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  out.SetPhysicalCellTransfer(pmb, *pmb->meshblock_data.Get(), *v);
+#endif
   return out;
 }
 
@@ -248,6 +278,9 @@ ProResInfo ProResInfo::GetInteriorProlongate(MeshBlock *pmb, const NeighborBlock
           CalcIndices(nb, pmb, v, el, IndexRangeType::InteriorRecv, true);
     out.refinement_op = RefinementOp_t::Prolongation;
   }
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  out.SetPhysicalCellTransfer(pmb, *pmb->meshblock_data.Get(), *v);
+#endif
   return out;
 }
 

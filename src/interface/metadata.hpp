@@ -583,7 +583,7 @@ class Metadata {
   }
   template <class ProlongationOp, class RestrictionOp,
             class InternalProlongationOp = refinement_ops::ProlongateInternalAverage>
-  void RegisterRefinementOps() {
+  void RegisterRefinementOps(bool propagate_to_fluxes = true) {
     PARTHENON_REQUIRE_THROWS(
         HasRefinementOps(),
         "Variable must be registered for refinement to accept custom refinement ops");
@@ -591,7 +591,7 @@ class Metadata {
         refinement::RefinementFunctions_t::RegisterOps<ProlongationOp, RestrictionOp,
                                                        InternalProlongationOp>();
     // Propagate refinement operations to flux metadata for backward compatibility
-    if (IsSet(WithFluxes)) {
+    if (propagate_to_fluxes && IsSet(WithFluxes)) {
       flux_metadata->refinement_funcs_ =
           refinement::RefinementFunctions_t::RegisterOps<ProlongationOp, RestrictionOp,
                                                          InternalProlongationOp>();

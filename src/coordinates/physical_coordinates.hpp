@@ -25,6 +25,7 @@ namespace geometry {
 
 inline constexpr char physical_coordinates_field[] = "px";
 inline constexpr char rezone_corner_mass_field[] = "parthenon_rezone_corner_mass";
+inline constexpr char physical_amr_density_param[] = "physical_amr_density";
 inline constexpr char physical_coordinates_package[] = "ParthenonPhysicalCoordinates";
 
 struct PhysicalCoordinatesView {
@@ -40,21 +41,10 @@ struct PhysicalCoordinatesView {
   template <int Dim>
   KOKKOS_INLINE_FUNCTION CellGeometry Cell(int k, int j, int i) const {
     const auto cell = LoadCell<Dim>(*this, k, j, i);
-    if constexpr (Dim >= 2) {
-      if (inherited_fan) {
-        int corner = ((i - interior_start[0]) & 1) | (((j - interior_start[1]) & 1) << 1);
-        if constexpr (Dim == 3) {
-          corner |= ((k - interior_start[2]) & 1) << 2;
-          const auto centers = CornerFanCenters(cell, corner);
-          return MeasureCell(cell, centers.cell, centers.faces, handedness);
-        } else {
-          const int lo = Kokkos::min(corner, corner ^ 3);
-          const int hi = lo ^ 3;
-          const auto center =
-              cell.vertices[lo] + Real{0.5} * (cell.vertices[hi] - cell.vertices[lo]);
-          return MeasureCell(cell, center, {}, handedness);
-        }
-      }
+    if (inherited_fan) {
+      int corner = ((i - interior_start[0]) & 1) | (((j - interior_start[1]) & 1) << 1);
+      if constexpr (Dim == 3) corner |= ((k - interior_start[2]) & 1) << 2;
+      return MeasureRefinedCell(cell, corner, handedness);
     }
     return MeasureCell(cell, handedness);
   }

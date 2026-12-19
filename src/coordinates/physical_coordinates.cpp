@@ -7,6 +7,7 @@
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -18,6 +19,7 @@
 
 #include "bvals/neighbor_block.hpp"
 #include "coordinates/coordinates.hpp"
+#include "coordinates/physical_cell_refinement.hpp"
 #include "coordinates/physical_coordinate_refinement.hpp"
 #include "interface/packages.hpp"
 #include "interface/state_descriptor.hpp"
@@ -52,11 +54,6 @@ Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *p
   bool save_corner_mass = false;
   for (const auto &[name, package] : packages.AllPackages()) {
     for (const auto &[id, md] : package->AllFields()) {
-      PARTHENON_REQUIRE_THROWS(
-          !multilevel ||
-              !md.AnyFlagsSet(Metadata::RemapExtensive, Metadata::RemapVolumeWeighted,
-                              Metadata::RemapMassWeighted, Metadata::RemapDensity),
-          "AMR transfer for geometry-weighted remap fields is pending");
       save_corner_mass |= md.AllFlagsSet(Metadata::Node, Metadata::RemapMassWeighted);
     }
   }
@@ -281,5 +278,52 @@ void FillPhysicalCoordinateBoundary(MeshBlock &block, BoundaryFace face, bool co
 }
 
 } // namespace parthenon::geometry
+
+namespace parthenon {
+
+void StateDescriptor::ConfigurePhysicalCellAMR() {
+  if (!FieldPresent(geometry::physical_coordinates_field) ||
+      !GetFieldMetadata(geometry::physical_coordinates_field)
+           .AllFlagsSet(Metadata::PhysicalCoordinates, Metadata::FillGhost))
+    return;
+  std::string density;
+  bool needs_density = false;
+  bool needs_density_ghosts = false;
+  for (auto &[id, md] : metadataMap_) {
+    const int policies =
+        md.IsSet(Metadata::RemapExtensive) + md.IsSet(Metadata::RemapVolumeWeighted) +
+        md.IsSet(Metadata::RemapMassWeighted) + md.IsSet(Metadata::RemapDensity);
+    if (policies == 0) continue;
+    const auto label = id.label();
+    PARTHENON_REQUIRE_THROWS(
+        policies == 1 && md.IsSet(Metadata::Cell) && md.IsSet(Metadata::Real) &&
+            !md.AnyFlagsSet(Metadata::Fine, Metadata::Sparse),
+        "Physical AMR requires one remap policy on a dense base-resolution cell field: " +
+            label);
+    if (md.IsSet(Metadata::RemapDensity)) {
+      PARTHENON_REQUIRE_THROWS(
+          density.empty() && std::all_of(md.Shape().begin(), md.Shape().end(),
+                                         [](int n) { return n == 1; }),
+          "Physical AMR requires a unique scalar cell mass density: " + label);
+      density = label;
+    }
+    if (md.IsSet(Metadata::RemapMassWeighted)) {
+      needs_density = true;
+      needs_density_ghosts |= md.IsSet(Metadata::FillGhost);
+    }
+    md.Set(Metadata::ForceRemeshComm);
+    md.RegisterRefinementOps<geometry::detail::TransferPhysicalCell<false>,
+                             geometry::detail::TransferPhysicalCell<true>>(false);
+    refinementFuncMaps_.Register(md, label);
+  }
+  PARTHENON_REQUIRE_THROWS(!needs_density || !density.empty(),
+                           "Mass-weighted AMR requires a field tagged RemapDensity");
+  PARTHENON_REQUIRE_THROWS(
+      !needs_density_ghosts || GetFieldMetadata(density).IsSet(Metadata::FillGhost),
+      "Mass-weighted AMR ghost exchange requires FillGhost on the tagged density");
+  AddParam(geometry::physical_amr_density_param, density);
+}
+
+} // namespace parthenon
 
 #endif // PARTHENON_ENABLE_PHYSICAL_COORDINATES
