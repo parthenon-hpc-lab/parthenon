@@ -99,6 +99,14 @@ vertices fixed. The call commits the new coordinates and tagged cell fields
 together. A rejected geometry or excessive donor outflow returns ``false``.
 Use the normal field boundary exchange before consuming the remapped ghosts.
 
+Use ``parthenon::geometry::RezoneMesh`` to move vertices across aligned,
+same-level block interfaces. Call it on every rank with proposals in local
+``mesh.block_list`` order and the name of the field stage to remap. The owning
+block supplies each shared vertex, and both adjacent cells use the same
+oriented sweep and donor data. This call updates geometry ghosts across
+interior interfaces. Hold physical and periodic boundary vertices fixed.
+The entire mesh commits only after every rank accepts the proposal.
+
 Tag a stored cell integral with ``Metadata::RemapExtensive`` and a volume average
 with ``Metadata::RemapVolumeWeighted``. To remap a mass average, use
 ``Metadata::RemapMassWeighted`` and tag a scalar mass density in the same

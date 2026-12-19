@@ -4,7 +4,9 @@
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
 
+#include <array>
 #include <sstream>
+#include <tuple>
 
 #include <catch2/catch.hpp>
 
@@ -18,14 +20,18 @@ namespace {
 using namespace parthenon;
 using namespace parthenon::geometry;
 
-void LoadInput(ParameterInput &pin, bool enable) {
+struct GhostCells {
+  int previous = Globals::nghost;
+  GhostCells() { Globals::nghost = 2; }
+  ~GhostCells() { Globals::nghost = previous; }
+};
+
+void LoadInput(ParameterInput &pin, bool enable, std::array<int, 3> blocks = {1, 1, 1}) {
   std::stringstream input;
-  input << R"(
-<parthenon/mesh>
-nx1 = 4
-nx2 = 4
-nx3 = 4
-x1min = 1
+  input << "<parthenon/mesh>\n";
+  for (int d = 0; d < 3; ++d)
+    input << "nx" << d + 1 << " = " << 4 * blocks[d] << '\n';
+  input << R"(x1min = 1
 x1max = 2
 x2min = 0.25
 x2max = 0.75
@@ -38,13 +44,20 @@ ox2_bc = outflow
 ix3_bc = outflow
 ox3_bc = outflow
 physical_coordinates = )"
-        << (enable ? "true\n" : "false\n");
+        << (enable ? "true\n" : "false\n") << R"(
+<parthenon/meshblock>
+nx1 = 4
+nx2 = 4
+nx3 = 4
+)";
   pin.LoadFromStream(input);
 }
 } // namespace
 
 TEST_CASE("Physical coordinates are enrolled and initialized on opt-in meshes",
-          "[geometry]") {
+          "[geometry][MPI]") {
+  if (Globals::nranks != 1) return;
+  const GhostCells ghosts;
   const bool enable = GENERATE(false, true);
   ParameterInput pin;
   LoadInput(pin, enable);
@@ -89,7 +102,9 @@ TEST_CASE("Physical coordinates are enrolled and initialized on opt-in meshes",
 }
 
 TEST_CASE("Interior rezoning conserves cell totals and a uniform intensive field",
-          "[geometry][remap]") {
+          "[geometry][remap][MPI]") {
+  if (Globals::nranks != 1) return;
+  const GhostCells ghosts;
   ParameterInput pin;
   LoadInput(pin, true);
   Packages_t packages;
@@ -188,4 +203,218 @@ TEST_CASE("Interior rezoning conserves cell totals and a uniform intensive field
   const auto after_inversion = totals();
   for (int n = 0; n < 4; ++n)
     CHECK(after_inversion[n] == rezoned[n]);
+}
+
+TEST_CASE("Mesh rezoning conserves across an owned block interface",
+          "[geometry][remap][MPI][remap-seam]") {
+  if (Globals::nranks > 2) return;
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true, {2, 1, 1});
+  Packages_t packages;
+  auto pkg = std::make_shared<StateDescriptor>("seam_remap_test");
+  pkg->AddField("rho", Metadata({Metadata::Cell, Metadata::RemapDensity}));
+  pkg->AddField("tracer", Metadata({Metadata::Cell, Metadata::RemapMassWeighted}));
+  pkg->AddField("uniform", Metadata({Metadata::Cell, Metadata::RemapVolumeWeighted}));
+  pkg->AddField("integral", Metadata({Metadata::Cell, Metadata::RemapExtensive}));
+  packages.Add(pkg);
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+
+  std::vector<ParArrayND<Real, VariableState>> proposed;
+  for (const auto &block : mesh.block_list) {
+    auto &state = *block->meshblock_data.Get();
+    auto px = GetPhysicalCoordinates(*block).nodes;
+    auto &target = proposed.emplace_back("target seam px", 3, px.GetDim(3), px.GetDim(2),
+                                         px.GetDim(1));
+    target.DeepCopy(px);
+    const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+    const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+    const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+    const bool left = block->boundary_flag[outer_x1] == BoundaryFlag::block;
+    const int seam = left ? ib.e + 1 : ib.s;
+    const int j = jb.s + 1, k = kb.s + 1;
+    const auto rho = state.Get("rho").data;
+    const auto tracer = state.Get("tracer").data;
+    const auto uniform = state.Get("uniform").data;
+    const auto integral = state.Get("integral").data;
+    const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
+                                                       {kb.e + 1, jb.e + 1, ib.e + 1});
+    Kokkos::parallel_for(
+        "Initialize seam remap fields", cells, KOKKOS_LAMBDA(int k, int j, int i) {
+          rho(k, j, i) = left ? 2 : 5;
+          tracer(k, j, i) = left ? 1 : 4;
+          uniform(k, j, i) = 3;
+          integral(k, j, i) = left ? 7 : 9;
+        });
+    const auto moved = target;
+    Kokkos::parallel_for(
+        "Propose different copies of the seam vertex",
+        Kokkos::RangePolicy<DevExecSpace>(0, 1),
+        KOKKOS_LAMBDA(int) { moved(0, k, j, seam) += left ? Real{-0.01} : Real{0.02}; });
+  }
+
+  auto totals = [&]() {
+    using Count = Kokkos::Array<Real, 5>;
+    Count local{};
+    for (const auto &block : mesh.block_list) {
+      auto &state = *block->meshblock_data.Get();
+      auto view = GetPhysicalCoordinates(*block);
+      const auto px = view.nodes.GetHostMirrorAndCopy();
+      const auto rho = state.Get("rho").data.GetHostMirrorAndCopy();
+      const auto tracer = state.Get("tracer").data.GetHostMirrorAndCopy();
+      const auto uniform = state.Get("uniform").data.GetHostMirrorAndCopy();
+      const auto integral = state.Get("integral").data.GetHostMirrorAndCopy();
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+      for (int k = kb.s; k <= kb.e; ++k) {
+        for (int j = jb.s; j <= jb.e; ++j) {
+          for (int i = ib.s; i <= ib.e; ++i) {
+            const auto cell = LoadCell<3>(
+                [&](int k, int j, int i) {
+                  return Point{px(0, k, j, i), px(1, k, j, i), px(2, k, j, i)};
+                },
+                k, j, i);
+            const Real volume = MeasureCell(cell, view.handedness).measure;
+            const Real mass = volume * rho(k, j, i);
+            CHECK(uniform(k, j, i) == Approx(3).epsilon(1e-6));
+            local[0] += volume;
+            local[1] += mass;
+            local[2] += mass * tracer(k, j, i);
+            local[3] += integral(k, j, i);
+            if (block->boundary_flag[outer_x1] == BoundaryFlag::block) local[4] += mass;
+          }
+        }
+      }
+    }
+#ifdef MPI_PARALLEL
+    Count result{};
+    PARTHENON_MPI_CHECK(MPI_Allreduce(local.data(), result.data(), local.size(),
+                                      MPI_PARTHENON_REAL, MPI_SUM, MPI_COMM_WORLD));
+    return result;
+#else
+    return local;
+#endif
+  };
+
+  const auto initial = totals();
+  Real expected = 0;
+  for (int b = 0; b < mesh.block_list.size(); ++b) {
+    const auto &block = *mesh.block_list[b];
+    if (block.boundary_flag[inner_x1] != BoundaryFlag::block) continue;
+    const auto target = proposed[b].GetHostMirrorAndCopy();
+    const auto i = block.cellbounds.GetBoundsI(IndexDomain::interior).s;
+    const auto j = block.cellbounds.GetBoundsJ(IndexDomain::interior).s + 1;
+    const auto k = block.cellbounds.GetBoundsK(IndexDomain::interior).s + 1;
+    expected = target(0, k, j, i);
+  }
+#ifdef MPI_PARALLEL
+  PARTHENON_MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, &expected, 1, MPI_PARTHENON_REAL,
+                                    MPI_SUM, MPI_COMM_WORLD));
+#endif
+  REQUIRE(RezoneMesh(mesh, proposed));
+  const auto remapped = totals();
+  for (int n = 0; n < 4; ++n)
+    CHECK(remapped[n] == Approx(initial[n]).epsilon(1e-6));
+  CHECK(remapped[4] > initial[4]);
+
+  for (int b = 0; b < mesh.block_list.size(); ++b) {
+    auto &block = *mesh.block_list[b];
+    auto view = GetPhysicalCoordinates(block);
+    const auto px = view.nodes.GetHostMirrorAndCopy();
+    const auto ib = block.cellbounds.GetBoundsI(IndexDomain::interior);
+    const bool left = block.boundary_flag[outer_x1] == BoundaryFlag::block;
+    const auto j = block.cellbounds.GetBoundsJ(IndexDomain::interior).s + 1;
+    const auto k = block.cellbounds.GetBoundsK(IndexDomain::interior).s + 1;
+    CHECK(px(0, k, j, left ? ib.e + 1 : ib.s) == expected);
+    proposed[b].DeepCopy(view.nodes);
+    if (!left) {
+      const auto target = proposed[b];
+      Kokkos::parallel_for(
+          "Invalidate one block proposal", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+          KOKKOS_LAMBDA(int) { target(0, k, j, ib.e + 1) += 1; });
+    }
+  }
+  CHECK_FALSE(RezoneMesh(mesh, proposed));
+  const auto rejected = totals();
+  for (int n = 0; n < 5; ++n)
+    CHECK(rejected[n] == Approx(remapped[n]));
+
+  for (int b = 0; b < mesh.block_list.size(); ++b) {
+    auto &block = *mesh.block_list[b];
+    proposed[b].DeepCopy(GetPhysicalCoordinates(block).nodes);
+    if (block.boundary_flag[inner_x1] == BoundaryFlag::block) {
+      const auto i = block.cellbounds.GetBoundsI(IndexDomain::interior).s + 1;
+      const auto j = block.cellbounds.GetBoundsJ(IndexDomain::interior).s + 1;
+      const auto k = block.cellbounds.GetBoundsK(IndexDomain::interior).s + 1;
+      const auto target = proposed[b];
+      Kokkos::parallel_for(
+          "Invert a cell on one block", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+          KOKKOS_LAMBDA(int) { target(0, k, j, i) += 8; });
+    }
+  }
+  CHECK_FALSE(RezoneMesh(mesh, proposed));
+  const auto after_inversion = totals();
+  for (int n = 0; n < 5; ++n)
+    CHECK(after_inversion[n] == Approx(remapped[n]));
+}
+
+TEST_CASE("Mesh rezoning uses one owner at an eight-block corner",
+          "[geometry][remap][MPI][remap-seam]") {
+  if (Globals::nranks > 8) return;
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true, {2, 2, 2});
+  Packages_t packages;
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+
+  auto corner = [](const MeshBlock &block) {
+    const bool upper_i = block.boundary_flag[outer_x1] == BoundaryFlag::block;
+    const bool upper_j = block.boundary_flag[outer_x2] == BoundaryFlag::block;
+    const bool upper_k = block.boundary_flag[outer_x3] == BoundaryFlag::block;
+    const auto &bounds = block.cellbounds;
+    const auto ib = bounds.GetBoundsI(IndexDomain::interior);
+    const auto jb = bounds.GetBoundsJ(IndexDomain::interior);
+    const auto kb = bounds.GetBoundsK(IndexDomain::interior);
+    const bool owner =
+        block.ownership(upper_i ? 1 : -1, upper_j ? 1 : -1, upper_k ? 1 : -1);
+    return std::make_tuple(upper_k ? kb.e + 1 : kb.s, upper_j ? jb.e + 1 : jb.s,
+                           upper_i ? ib.e + 1 : ib.s, owner);
+  };
+  std::vector<ParArrayND<Real, VariableState>> proposed;
+  Real expected = 0;
+  int owners = 0;
+  for (const auto &ptr : mesh.block_list) {
+    auto &block = *ptr;
+    const auto [k, j, i, owner] = corner(block);
+    auto px = GetPhysicalCoordinates(block).nodes;
+    auto &target = proposed.emplace_back("target corner px", 3, px.GetDim(3),
+                                         px.GetDim(2), px.GetDim(1));
+    target.DeepCopy(px);
+    const auto moved = target;
+    const Real shift = Real{0.002} * (1 + block.gid);
+    Kokkos::parallel_for(
+        "Propose motion at the shared corner", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+        KOKKOS_LAMBDA(int) { moved(0, k, j, i) += shift; });
+    if (owner) {
+      ++owners;
+      expected = target.GetHostMirrorAndCopy()(0, k, j, i);
+    }
+  }
+#ifdef MPI_PARALLEL
+  PARTHENON_MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, &expected, 1, MPI_PARTHENON_REAL,
+                                    MPI_SUM, MPI_COMM_WORLD));
+  PARTHENON_MPI_CHECK(
+      MPI_Allreduce(MPI_IN_PLACE, &owners, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD));
+#endif
+  REQUIRE(owners == 1);
+  REQUIRE(RezoneMesh(mesh, proposed));
+  for (const auto &ptr : mesh.block_list) {
+    auto &block = *ptr;
+    const auto [k, j, i, owner] = corner(block);
+    auto px = GetPhysicalCoordinates(block).nodes;
+    CHECK(px.GetHostMirrorAndCopy()(0, k, j, i) == expected);
+  }
 }

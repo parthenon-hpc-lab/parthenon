@@ -10,6 +10,9 @@
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 
+#include <string>
+#include <vector>
+
 namespace parthenon {
 template <typename T>
 class MeshBlockData;
@@ -21,6 +24,13 @@ namespace geometry {
 // interior nodes. Invalid geometry or donor outflow returns false before commit.
 bool RezoneBlockInterior(MeshBlockData<Real> &state,
                          const ParArrayND<Real, VariableState> &proposed_nodes);
+
+// Collective over all ranks of mesh. Proposals follow mesh.block_list order.
+// The owner of a shared vertex supplies its position. Exterior and periodic
+// boundary vertices are held fixed. Commit only after all ranks accept the move.
+bool RezoneMesh(Mesh &mesh,
+                const std::vector<ParArrayND<Real, VariableState>> &proposed_nodes,
+                const std::string &stage = "base");
 
 } // namespace geometry
 } // namespace parthenon

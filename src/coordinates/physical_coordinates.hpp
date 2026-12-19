@@ -15,6 +15,7 @@
 #include "parthenon_arrays.hpp"
 
 namespace parthenon {
+class Mesh;
 class MeshBlock;
 class Packages_t;
 class ParameterInput;

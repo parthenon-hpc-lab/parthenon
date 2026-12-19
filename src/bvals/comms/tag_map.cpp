@@ -39,6 +39,14 @@ TagMap::rank_pair_t TagMap::MakeChannelPair(const MeshBlock *pmb,
   return UnorderedPair<BlockGeometricElementId>(bgei_me, bgei_nb);
 }
 
+void TagMap::AddNeighbor(const MeshBlock *pmb, const NeighborBlock &nb,
+                         int lanes_per_pair) {
+  auto &pair_map = map_[nb.rank];
+  const auto channel = MakeChannelPair(pmb, nb);
+  for (int lane = 0; lane < lanes_per_pair; ++lane)
+    pair_map[std::make_pair(channel, lane)] = -1;
+}
+
 template <BoundaryType BOUND>
 void TagMap::AddMeshDataToMap(std::shared_ptr<MeshData<Real>> &md, int lanes_per_pair) {
   for (int block = 0; block < md->NumBlocks(); ++block) {
@@ -66,14 +74,8 @@ void TagMap::AddMeshDataToMap(std::shared_ptr<MeshData<Real>> &md, int lanes_per
       }
       return pmb->GetNeighbors();
     }();
-    for (const auto &nb : neighbors) {
-      const int other_rank = nb.rank;
-      if (map_.count(other_rank) < 1) map_[other_rank] = rank_pair_map_t();
-      auto &pair_map = map_[other_rank];
-      // Add channel key with an invalid tag for each comm lane
-      for (int lane = 0; lane < lanes_per_pair; ++lane)
-        pair_map[std::make_pair(MakeChannelPair(pmb, nb), lane)] = -1;
-    }
+    for (const auto &nb : neighbors)
+      AddNeighbor(pmb, nb, lanes_per_pair);
   }
 }
 template void

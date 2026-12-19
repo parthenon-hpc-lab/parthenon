@@ -97,6 +97,7 @@ class TagMap {
 
  public:
   void clear() { map_.clear(); }
+  void AddNeighbor(const MeshBlock *pmb, const NeighborBlock &nb, int lanes_per_pair = 1);
 
   // Inserts all of the communication channels known about by MeshData md into the map
   template <BoundaryType BOUND>
