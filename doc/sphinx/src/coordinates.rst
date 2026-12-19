@@ -161,6 +161,12 @@ This call updates geometry ghosts across
 interior interfaces. Hold physical and periodic boundary vertices fixed.
 The entire mesh commits only after every rank accepts the proposal.
 
+For rezoning after each time step, an application can call ``RezoneMesh`` from
+``ApplicationInput::PostStepMeshUserWorkInLoop``. The callback runs after the
+driver's step tasks complete and before the next AMR pass. Compute end-of-step
+positions at ``tm.time + tm.dt``. Use the committed geometry when computing field
+boundary values, derived quantities, and timestep estimates for the next step.
+
 Tag a stored cell integral with ``Metadata::RemapExtensive`` and a volume average
 with ``Metadata::RemapVolumeWeighted``. To remap a mass average, use
 ``Metadata::RemapMassWeighted`` and tag a scalar mass density in the same
