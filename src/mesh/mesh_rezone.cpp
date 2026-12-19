@@ -73,13 +73,14 @@ struct BlockSweeps {
   ParArray4DRaw<FaceSweep> positive_faces;
   IndexRange ib, jb, kb;
   OpenFaces open;
+  int ndim;
 
   BoxPolicy Cells() const { return {{kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1}}; }
 
   template <typename Visit>
   KOKKOS_INLINE_FUNCTION void ForEachSweep(int k, int j, int i,
                                            const Visit &visit) const {
-    for (int axis = 0; axis < 3; ++axis) {
+    for (int axis = 0; axis < ndim; ++axis) {
       const int di = axis == 0;
       const int dj = axis == 1;
       const int dk = axis == 2;
@@ -186,7 +187,7 @@ bool IndependentLayout(const Array &old, const Array &proposed) {
   return true;
 }
 
-BlockSweeps AllocateSweeps(const IndexShape &bounds, const OpenFaces &open) {
+BlockSweeps AllocateSweeps(const IndexShape &bounds, const OpenFaces &open, int ndim) {
   const auto ni = bounds.ncellsi(IndexDomain::entire);
   const auto nj = bounds.ncellsj(IndexDomain::entire);
   const auto nk = bounds.ncellsk(IndexDomain::entire);
@@ -196,7 +197,8 @@ BlockSweeps AllocateSweeps(const IndexShape &bounds, const OpenFaces &open) {
           bounds.GetBoundsI(IndexDomain::interior),
           bounds.GetBoundsJ(IndexDomain::interior),
           bounds.GetBoundsK(IndexDomain::interior),
-          open};
+          open,
+          ndim};
 }
 
 bool FixedVerticesValid(const PhysicalCoordinatesView &old,
@@ -206,7 +208,8 @@ bool FixedVerticesValid(const PhysicalCoordinatesView &old,
   const auto nodes =
       check_ghosts ? BoxPolicy({0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)})
                    : BoxPolicy({sweeps.kb.s, sweeps.jb.s, sweeps.ib.s},
-                               {sweeps.kb.e + 2, sweeps.jb.e + 2, sweeps.ib.e + 2});
+                               {sweeps.kb.e + 1 + (sweeps.ndim == 3),
+                                sweeps.jb.e + 1 + (sweeps.ndim >= 2), sweeps.ib.e + 2});
   int invalid = 0;
   Kokkos::parallel_reduce(
       "Check fixed rezone vertices", nodes,
@@ -214,7 +217,7 @@ bool FixedVerticesValid(const PhysicalCoordinatesView &old,
         const int idx[] = {i, j, k};
         const IndexRange bounds[] = {sweeps.ib, sweeps.jb, sweeps.kb};
         bool fixed = false;
-        for (int axis = 0; axis < 3; ++axis) {
+        for (int axis = 0; axis < sweeps.ndim; ++axis) {
           const int low = bounds[axis].s;
           const int high = bounds[axis].e + 1;
           fixed |= idx[axis] < low || idx[axis] > high ||
@@ -236,7 +239,9 @@ bool OldVerticesAgree(const PhysicalCoordinatesView &old,
   const auto &ib = sweeps.ib;
   const auto &jb = sweeps.jb;
   const auto &kb = sweeps.kb;
-  const auto vertices = BoxPolicy({kb.s, jb.s, ib.s}, {kb.e + 2, jb.e + 2, ib.e + 2});
+  const int kn = kb.e + (sweeps.ndim == 3);
+  const int jn = jb.e + (sweeps.ndim >= 2);
+  const auto vertices = BoxPolicy({kb.s, jb.s, ib.s}, {kn + 1, jn + 1, ib.e + 2});
   constexpr Real eps = 64 * std::numeric_limits<Real>::epsilon();
   int invalid = 0;
   Kokkos::parallel_reduce(
@@ -244,8 +249,7 @@ bool OldVerticesAgree(const PhysicalCoordinatesView &old,
       KOKKOS_LAMBDA(int k, int j, int i, int &count) {
         const auto a = old(k, j, i);
         const auto b = shared(k, j, i);
-        const Real block_scale =
-            Norm(old(kb.e + 1, jb.e + 1, ib.e + 1) - old(kb.s, jb.s, ib.s));
+        const Real block_scale = Norm(old(kn, jn, ib.e + 1) - old(kb.s, jb.s, ib.s));
         if (!(Norm(a - b) <= eps * Kokkos::fmax(block_scale, Norm(a)))) ++count;
       },
       invalid);
@@ -264,10 +268,52 @@ KOKKOS_INLINE_FUNCTION Kokkos::Array<Point, 4> PositiveFace(const CellVertices<3
   return face;
 }
 
+template <int Dim, bool Split>
+bool MeasureEmbeddedMotion(const PhysicalCoordinatesView &old,
+                           const PhysicalCoordinatesView &proposed,
+                           const BlockSweeps &sweeps, const CornerIndex &mapping) {
+  int invalid = 0;
+  Kokkos::parallel_reduce(
+      "Measure embedded rezoned cells and swept faces", sweeps.Cells(),
+      KOKKOS_LAMBDA(int k, int j, int i, int &count) {
+        const CornerIndex::Indices index{k, j, i};
+        const auto parent = Split ? mapping.Parent(index) : index;
+        const int inherited = old.InheritedCorner<Dim>(parent[0], parent[1], parent[2]);
+        auto a = LoadCell<Dim>(old, parent[0], parent[1], parent[2]);
+        auto b = LoadCell<Dim>(proposed, parent[0], parent[1], parent[2]);
+        int corner = inherited;
+        if constexpr (Split) {
+          corner = mapping.ChildBits(index);
+          a = CornerCell(a, corner, inherited);
+          b = CornerCell(b, corner, inherited);
+        }
+        const auto result = SweepEmbeddedCell(a, b, corner);
+        if (!result.valid) {
+          ++count;
+          return;
+        }
+        sweeps.old_volume(k, j, i) = result.before;
+        sweeps.new_volume(k, j, i) = result.after;
+        for (int axis = 0; axis < Dim; ++axis) {
+          const bool at_lower = axis == 0 ? i == sweeps.ib.s : j == sweeps.jb.s;
+          if (at_lower && sweeps.open[2 * axis])
+            sweeps.positive_faces(axis, k, j - (axis == 1), i - (axis == 0)) =
+                result.faces[2 * axis];
+          sweeps.positive_faces(axis, k, j, i) = result.faces[2 * axis + 1];
+        }
+      },
+      invalid);
+  return invalid == 0;
+}
+
 template <bool Split = false>
 bool MeasureMotion(const PhysicalCoordinatesView &old,
                    const PhysicalCoordinatesView &proposed, const BlockSweeps &sweeps,
                    const CornerIndex &mapping = {}) {
+  if (sweeps.ndim == 1)
+    return MeasureEmbeddedMotion<1, Split>(old, proposed, sweeps, mapping);
+  if (sweeps.ndim == 2)
+    return MeasureEmbeddedMotion<2, Split>(old, proposed, sweeps, mapping);
   int invalid = 0;
   Kokkos::parallel_reduce(
       "Measure rezoned cells and swept faces", sweeps.Cells(),
@@ -446,7 +492,8 @@ struct CornerRezone {
 
 BoxPolicy BaseElements(const BlockSweeps &base, bool nodal) {
   return {{base.kb.s, base.jb.s, base.ib.s},
-          {base.kb.e + 1 + nodal, base.jb.e + 1 + nodal, base.ib.e + 1 + nodal}};
+          {base.kb.e + 1 + (nodal && base.ndim == 3),
+           base.jb.e + 1 + (nodal && base.ndim >= 2), base.ib.e + 1 + nodal}};
 }
 
 void PrepareCornerDensity(CornerRezone &corners, const BlockRezone &base) {
@@ -619,8 +666,9 @@ bool StageCornerRemap(const Mesh &mesh, detail::RezoneExchange &exchange,
     const auto &block = *mesh.block_list[b];
     auto &base = blocks[b];
     const auto &fine = block.GetCellBounds(CellLevel::fine);
-    auto &corner = corners.emplace_back(CornerRezone{
-        CornerIndex(block.cellbounds, fine), AllocateSweeps(fine, exchange.Faces(b))});
+    auto &corner = corners.emplace_back(
+        CornerRezone{CornerIndex(block.cellbounds, fine),
+                     AllocateSweeps(fine, exchange.Faces(b), mesh.ndim)});
     const auto &data = block.meshblock_data.Get();
     if (data->HasVariable(rezone_corner_mass_field))
       corner.saved_mass = data->GetVarPtr(rezone_corner_mass_field)->data;
@@ -706,13 +754,11 @@ void Commit(BlockRezone &block) {
 
 bool RezoneBlockInterior(MeshBlockData<Real> &state, const Array &proposed_nodes) {
   auto &block = *state.GetBlockPointer();
-  PARTHENON_REQUIRE_THROWS(block.pmy_mesh->ndim == 3,
-                           "Interior rezoning requires a 3D leaf block");
   const auto old = GetPhysicalCoordinates(block);
   PARTHENON_REQUIRE_THROWS(IndependentLayout(old.nodes, proposed_nodes),
                            "Proposed vertices require independent storage matching px");
   BlockRezone rezone{old, WithPositions(old, proposed_nodes),
-                     AllocateSweeps(block.cellbounds, {})};
+                     AllocateSweeps(block.cellbounds, {}, block.pmy_mesh->ndim)};
   rezone.fields = GetRemapFields(state, rezone.density, false);
   if (!FixedVerticesValid(rezone.old, rezone.proposed, rezone.sweeps) ||
       !MeasureMotion(rezone.old, rezone.proposed, rezone.sweeps) ||
@@ -727,10 +773,9 @@ bool RezoneBlockInterior(MeshBlockData<Real> &state, const Array &proposed_nodes
 
 bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
                 const std::string &stage) {
-  PARTHENON_REQUIRE_THROWS(
-      mesh.ndim == 3 && Globals::nghost >= 1 &&
-          mesh.packages.AllPackages().count(physical_coordinates_package) != 0,
-      "Mesh rezoning requires a 3D px mesh with ghost cells");
+  PARTHENON_REQUIRE_THROWS(Globals::nghost >= 1 && mesh.packages.AllPackages().count(
+                                                       physical_coordinates_package) != 0,
+                           "Mesh rezoning requires px and ghost cells");
   detail::RezoneExchange exchange(mesh);
   if (!exchange.AllRanksAccept(proposed_nodes.size() == mesh.block_list.size()))
     return false;
@@ -760,7 +805,7 @@ bool RezoneMesh(Mesh &mesh, const std::vector<Array> &proposed_nodes,
     new_halo.push_back(Clone(proposed_nodes[b], "proposed rezone vertices"));
     auto &rezone = blocks.emplace_back(
         BlockRezone{old, WithPositions(old, new_halo.back()),
-                    AllocateSweeps(block.cellbounds, exchange.Faces(b))});
+                    AllocateSweeps(block.cellbounds, exchange.Faces(b), mesh.ndim)});
     try {
       rezone.fields =
           GetRemapFields(*block.meshblock_data.Get(stage), rezone.density, true);

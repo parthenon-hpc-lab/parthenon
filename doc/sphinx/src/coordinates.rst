@@ -140,12 +140,13 @@ mass-weighted field uses the tagged cell density and carries the corner masses
 through AMR and restart. The tagged density is synchronized with the transferred
 corner masses. Multigrid geometry is pending.
 
-To rezone vertices inside a 3D leaf block, include ``mesh/mesh_rezone.hpp`` and pass the current
+To rezone vertices inside a leaf block, include ``mesh/mesh_rezone.hpp`` and pass the current
 ``MeshBlockData`` and a separate copy of ``px`` with the proposed positions to
 ``parthenon::geometry::RezoneBlockInterior``. Keep the block's boundary and ghost
 vertices fixed. The call commits the new coordinates and tagged cell fields
 together. A rejected geometry or excessive donor outflow returns ``false``.
 Use the normal field boundary exchange before consuming the remapped ghosts.
+In 1D and 2D the vertices move within their original line or plane.
 
 Use ``parthenon::geometry::RezoneMesh`` to move vertices across aligned block
 interfaces, including coarse/fine interfaces. Call it on every rank with

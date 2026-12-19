@@ -117,6 +117,86 @@ KOKKOS_INLINE_FUNCTION FaceSweep SweepPoint(const Point &old_point,
   return {Kokkos::fmax(Real{0}, sweep), Kokkos::fmax(Real{0}, -sweep)};
 }
 
+template <int Dim>
+struct EmbeddedCellSweep {
+  Real before = 0, after = 0;
+  Kokkos::Array<FaceSweep, 2 * Dim> faces{};
+  bool valid = false;
+};
+
+// Conservative reduced-dimensional motion stays within the original line or plane.
+// Face sweeps are oriented in the positive logical direction on both sides.
+template <int Dim>
+KOKKOS_INLINE_FUNCTION EmbeddedCellSweep<Dim>
+SweepEmbeddedCell(const CellVertices<Dim> &old_cell, const CellVertices<Dim> &new_cell,
+                  int corner = -1) {
+  static_assert(Dim == 1 || Dim == 2);
+  EmbeddedCellSweep<Dim> result;
+  const auto origin = old_cell.vertices[0];
+  Point orientation{};
+  if constexpr (Dim == 1) {
+    orientation = old_cell.vertices[1] - origin;
+  } else {
+    const auto center = CellFanCenter(old_cell, corner);
+    for (int axis = 0; axis < 2; ++axis)
+      for (int side = 0; side < 2; ++side) {
+        const auto face = old_cell.Face(axis, side);
+        orientation = orientation + Cross(face[0] - center, face[1] - center);
+      }
+  }
+  const Real norm = Norm(orientation);
+  if (!(norm > 0)) return result;
+  const auto unit = (Real{1} / norm) * orientation;
+  Real scale = 0;
+  for (int v = 0; v < (1 << Dim); ++v)
+    scale = Kokkos::max(scale, Norm(old_cell.vertices[v]));
+  const Real tolerance = 64 * std::numeric_limits<Real>::epsilon() * scale;
+  for (int v = 0; v < (1 << Dim); ++v) {
+    const auto offset = new_cell.vertices[v] - origin;
+    if constexpr (Dim == 1) {
+      const auto residual = offset - Dot(offset, unit) * unit;
+      if (!(Norm(residual) <= tolerance)) return result;
+    } else {
+      if (!(Kokkos::abs(Dot(old_cell.vertices[v] - origin, unit)) <= tolerance &&
+            Kokkos::abs(Dot(offset, unit)) <= tolerance))
+        return result;
+    }
+  }
+
+  if constexpr (Dim == 1) {
+    result.before = norm;
+    result.after = Dot(new_cell.vertices[1] - new_cell.vertices[0], unit);
+    for (int side = 0; side < 2; ++side)
+      result.faces[side] =
+          SweepPoint(old_cell.vertices[side], new_cell.vertices[side], unit);
+  } else {
+    const auto old_center = CellFanCenter(old_cell, corner);
+    const auto new_center = CellFanCenter(new_cell, corner);
+    for (int axis = 0; axis < 2; ++axis) {
+      for (int side = 0; side < 2; ++side) {
+        const auto a = old_cell.Face(axis, side);
+        const auto b = new_cell.Face(axis, side);
+        const auto a0 = a[0] - old_center, a1 = a[1] - old_center;
+        const auto b0 = b[0] - new_center, b1 = b[1] - new_center;
+        const Real before = Dot(Cross(a0, a1), unit);
+        const Real after = Dot(Cross(b0, b1), unit);
+        const Real mixed = Dot(Cross(a0, b1) + Cross(b0, a1), unit);
+        // Nonnegative quadratic Bernstein coefficients certify the triangle
+        // orientation throughout linear vertex motion.
+        if (!(before >= 0 && after >= 0 && mixed >= 0)) return result;
+        result.before += Real{0.5} * before;
+        result.after += Real{0.5} * after;
+        const Kokkos::Array<Point, 2> old_edge{a[!side], a[side]};
+        const Kokkos::Array<Point, 2> new_edge{b[!side], b[side]};
+        result.faces[2 * axis + side] = SweepEdge(old_edge, new_edge, unit);
+      }
+    }
+  }
+  result.valid = result.before > 0 && result.after > 0 &&
+                 Kokkos::isfinite(result.before) && Kokkos::isfinite(result.after);
+  return result;
+}
+
 } // namespace parthenon::geometry
 
 #endif // COORDINATES_SWEPT_GEOMETRY_HPP_

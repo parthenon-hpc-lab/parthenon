@@ -19,7 +19,7 @@ class MeshBlockData;
 
 namespace geometry {
 
-// Conservatively rezone tagged cell fields inside a 3D mesh block with fixed boundary
+// Conservatively rezone tagged cell fields inside a mesh block with fixed boundary
 // vertices. Supply independent storage initialized from the current px, then edit its
 // interior nodes. Invalid geometry or donor outflow returns false before commit.
 bool RezoneBlockInterior(MeshBlockData<Real> &state,

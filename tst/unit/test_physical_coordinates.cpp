@@ -537,6 +537,152 @@ TEST_CASE("Swept faces transfer cell-centered fields across a moving AMR interfa
   }
 }
 
+TEST_CASE("Rezone embedded one- and two-dimensional AMR meshes",
+          "[geometry][remap][MPI][remap-seam]") {
+  if (Globals::nranks > 2) return;
+  const int ndim = GENERATE(1, 2);
+  const bool nodal = GENERATE(false, true);
+  CAPTURE(ndim, nodal);
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true, {2, 1, 1});
+  for (int d = ndim + 1; d <= 3; ++d) {
+    pin.SetInteger("parthenon/mesh", "nx" + std::to_string(d), 1);
+    pin.SetInteger("parthenon/meshblock", "nx" + std::to_string(d), 1);
+  }
+  pin.SetString("parthenon/mesh", "refinement", "static");
+  constexpr char refined[] = "parthenon/static_refinement0";
+  pin.SetInteger(refined, "level", 1);
+  pin.SetReal(refined, "x1min", 1.01);
+  pin.SetReal(refined, "x1max", 1.49);
+  pin.SetReal(refined, "x2min", 0.25);
+  pin.SetReal(refined, "x2max", 0.75);
+  Packages_t packages;
+  auto pkg = std::make_shared<StateDescriptor>("embedded_rezone_test");
+  pkg->AddField("rho", Metadata({Metadata::Cell, Metadata::RemapDensity}));
+  pkg->AddField("integral", Metadata({Metadata::Cell, Metadata::RemapExtensive}));
+  if (nodal)
+    pkg->AddField("average", Metadata({Metadata::Node, Metadata::RemapMassWeighted}));
+  packages.Add(pkg);
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+  mesh.Initialize(false, &pin, &app);
+  REQUIRE(mesh.nbtotal == (1 << ndim) + 1);
+  std::vector<ParArrayND<Real, VariableState>> proposed;
+  for (const auto &block : mesh.block_list) {
+    const auto state = block->meshblock_data.Get();
+    const auto view = GetPhysicalCoordinates(*block);
+    const auto px = view.nodes;
+    const auto coord = block->coords;
+    const auto ni = block->cellbounds.GetBoundsI(IndexDomain::interior, TE::NN);
+    const auto nj = block->cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
+    auto &target = proposed.emplace_back("embedded px proposal", 3, px.GetDim(3),
+                                         px.GetDim(2), px.GetDim(1));
+    const Kokkos::MDRangePolicy<Kokkos::Rank<3>> all_nodes(
+        {0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)});
+    Kokkos::parallel_for(
+        "Place mesh vertices in an embedded plane", all_nodes,
+        KOKKOS_LAMBDA(int k, int j, int i) {
+          const Real x = coord.Xf<X1DIR>(i);
+          const Real y = ndim == 2 ? coord.Xf<X2DIR>(j) : 0;
+          const Point point{x, y, x / 4 + y / 2};
+          const Point ref{8 * (x - 1), ndim == 2 ? 8 * (y - Real{0.25}) : 0, 0};
+          const Point base{Kokkos::floor(ref[0]), Kokkos::floor(ref[1]), 0};
+          auto value = [&](int, int q, int p) {
+            return Point{
+                (base[0] + p == 4 && (ndim == 1 || base[1] + q == 2)) ? -Real{0.02} : 0,
+                0, 0};
+          };
+          const bool active_x = i >= ni.s && i <= ni.e && x > 1 && x < 2;
+          const bool active_y =
+              j >= nj.s && j <= nj.e && (ndim == 1 || (y > Real{0.25} && y < Real{0.75}));
+          Real displacement = 0;
+          if (active_x && active_y) {
+            displacement = ndim == 2
+                               ? MapCellPoint(LoadCell<2>(value, 0, 0, 0), ref - base)[0]
+                               : MapCellPoint(LoadCell<1>(value, 0, 0, 0), ref - base)[0];
+          }
+          for (int d = 0; d < 3; ++d)
+            px(d, k, j, i) = point[d];
+          target(0, k, j, i) = x + displacement;
+          target(1, k, j, i) = y;
+          target(2, k, j, i) = point[2] + displacement / 4;
+        });
+    if (nodal) Kokkos::deep_copy(state->Get("average").data.KokkosView(), Real{9});
+  }
+
+  auto totals = [&](bool initialize) {
+    std::array<Real, 3> sum{};
+    for (const auto &block : mesh.block_list) {
+      const auto state = block->meshblock_data.Get();
+      const auto view = GetPhysicalCoordinates(*block);
+      const auto rho = state->Get("rho").data;
+      const auto integral = state->Get("integral").data;
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
+                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+      if (initialize) {
+        Kokkos::parallel_for(
+            "Initialize embedded remap fields", cells,
+            KOKKOS_LAMBDA(int k, int j, int i) {
+              const Real volume = ndim == 2 ? view.Cell<2>(k, j, i).measure
+                                            : view.Cell<1>(k, j, i).measure;
+              rho(k, j, i) = view.inherited_fan ? 2 : 1;
+              integral(k, j, i) = 3 * rho(k, j, i) * volume;
+            });
+      }
+      Real mass = 0, amount = 0;
+      Kokkos::parallel_reduce(
+          "Check conservation on embedded mesh", cells,
+          KOKKOS_LAMBDA(int k, int j, int i, Real &m, Real &q) {
+            const Real volume =
+                ndim == 2 ? view.Cell<2>(k, j, i).measure : view.Cell<1>(k, j, i).measure;
+            m += rho(k, j, i) * volume;
+            q += integral(k, j, i);
+          },
+          mass, amount);
+      sum[0] += mass;
+      sum[1] += amount;
+      if (!view.inherited_fan) sum[2] += mass;
+      if (nodal && !initialize) {
+        const auto average = state->Get("average").data.GetHostMirrorAndCopy();
+        for (int j = jb.s; j <= jb.e + (ndim == 2); ++j)
+          for (int i = ib.s; i <= ib.e + 1; ++i)
+            CHECK(average(kb.s, j, i) == Approx(9));
+      }
+    }
+#ifdef MPI_PARALLEL
+    PARTHENON_MPI_CHECK(MPI_Allreduce(MPI_IN_PLACE, sum.data(), sum.size(),
+                                      MPI_PARTHENON_REAL, MPI_SUM, MPI_COMM_WORLD));
+#endif
+    return sum;
+  };
+  const auto initial = totals(true);
+  auto move_off_surface = [&](Real displacement) {
+    for (int b = 0; b < mesh.block_list.size(); ++b) {
+      const auto &block = *mesh.block_list[b];
+      if (block.gid != 0) continue;
+      const auto &shape = block.cellbounds;
+      const int i = shape.GetBoundsI(IndexDomain::interior).s + 1;
+      const int j = shape.GetBoundsJ(IndexDomain::interior).s + (ndim == 2);
+      const auto target = proposed[b];
+      Kokkos::parallel_for(
+          "Move a vertex out of the embedded surface", 1,
+          KOKKOS_LAMBDA(int) { target(2, 0, j, i) += displacement; });
+    }
+  };
+  move_off_surface(Real{0.01});
+  REQUIRE_FALSE(RezoneMesh(mesh, proposed));
+  move_off_surface(Real{-0.01});
+  REQUIRE(RezoneMesh(mesh, proposed));
+  const auto result = totals(false);
+  CHECK(result[0] == Approx(initial[0]).epsilon(2e-6));
+  CHECK(result[1] == Approx(initial[1]).epsilon(2e-6));
+  CHECK(result[2] > initial[2]);
+}
+
 TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
           "[geometry][remap][MPI][remap-nodal]") {
   const int transverse_blocks = GENERATE(1, 2);
@@ -544,6 +690,7 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
   const bool refined = refinement_case > 0;
   const bool mixed = refinement_case >= 2;
   const bool normal_motion = refinement_case == 3;
+  CAPTURE(transverse_blocks, refinement_case);
   if (Globals::nranks > 2 * transverse_blocks * transverse_blocks) return;
   const GhostCells ghosts;
   ParameterInput pin;
@@ -711,7 +858,10 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
   };
 
   const auto initial = totals();
-  for (const Real shift : {Real{0.017}, Real{-0.008}}) {
+  // The azimuthal cells in the spherical chart narrow toward the pole.
+  constexpr Real step_scale = IsCoord<UniformSpherical>() ? Real{0.25} : Real{1};
+  for (const Real shift : {step_scale * Real{0.017}, step_scale * Real{-0.008}}) {
+    CAPTURE(shift);
     for (int b = 0; b < mesh.block_list.size(); ++b) {
       auto &block = *mesh.block_list[b];
       auto &target = proposed[b];

@@ -118,6 +118,8 @@ MixedFaceIndex GetMixedFaceIndex(const MeshBlock &block, const NeighborBlock &nb
     if (axis == index.axis) {
       if (index.upper) lo = hi;
       hi = lo;
+    } else if (axis >= block.pmy_mesh->ndim) {
+      hi = lo;
     } else if (index.fine) {
       index.stride[axis] = 2;
     } else {
@@ -318,9 +320,17 @@ bool RezoneExchange::CheckAMRInterfaces(const std::vector<FieldArray> &positions
             // Preserve the subdivision as the coarse vertices move. Work on the
             // staged proposal so a later rejection leaves the current px intact.
             const auto to = [&](int b) { return vertex(px, b); };
-            const auto aligned = SubdivisionVertex(to, varying, inherited, parity);
-            for (int d = 0; d < 3; ++d)
-              px(d, k, j, i) = aligned[d];
+            bool moved_here = Norm(to(0) - from(0)) > 0;
+            for (int bits = varying; bits != 0; bits = (bits - 1) & varying)
+              moved_here |= Norm(to(bits) - from(bits)) > 0;
+            if (moved_here) {
+              const auto aligned = SubdivisionVertex(to, varying, inherited, parity);
+              for (int d = 0; d < 3; ++d)
+                px(d, k, j, i) = aligned[d];
+            } else {
+              for (int d = 0; d < 3; ++d)
+                px(d, k, j, i) = actual[d];
+            }
           }
         },
         invalid);
