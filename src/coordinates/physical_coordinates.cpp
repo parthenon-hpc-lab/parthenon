@@ -33,7 +33,7 @@ Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *p
                            "physical_coordinates currently requires a single mesh level");
   auto pkg = std::make_shared<StateDescriptor>(physical_coordinates_package);
   pkg->AddField(physical_coordinates_field,
-                Metadata({Metadata::Node, Metadata::Independent, Metadata::OneCopy,
+                Metadata({Metadata::Node, Metadata::Derived, Metadata::OneCopy,
                           Metadata::Restart, Metadata::CoordinatesVec},
                          std::vector<int>{3}));
   auto result = packages;

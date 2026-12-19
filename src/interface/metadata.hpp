@@ -35,6 +35,20 @@
 #include "prolong_restrict/prolong_restrict.hpp"
 #include "utils/error_checking.hpp"
 
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+#define PARTHENON_INTERNAL_FOREACH_REMAP_FLAG                                           \
+  /** remap the stored integral using donors reconstructed per unit volume */           \
+  PARTHENON_INTERNAL_FOR_FLAG(RemapExtensive)                                            \
+  /** remap the variable's volume-weighted average */                                    \
+  PARTHENON_INTERNAL_FOR_FLAG(RemapVolumeWeighted)                                       \
+  /** remap the variable's mass-weighted average */                                      \
+  PARTHENON_INTERNAL_FOR_FLAG(RemapMassWeighted)                                         \
+  /** remap a mass density and use it as the weight for mass-weighted variables */        \
+  PARTHENON_INTERNAL_FOR_FLAG(RemapDensity)
+#else
+#define PARTHENON_INTERNAL_FOREACH_REMAP_FLAG
+#endif
+
 /// The point of this macro is to generate code for each built-in flag using the
 /// `PARTHENON_INTERNAL_FOR_FLAG` macro. This is to accomplish the following goals:
 /// - Generate a unique value for each flag using an enum
@@ -137,7 +151,8 @@
   /************************************************/                                     \
   /** Vars specifying coordinates for visualization purposes **/                         \
   /** You can specify a single 3D var **/                                                \
-  PARTHENON_INTERNAL_FOR_FLAG(CoordinatesVec)
+  PARTHENON_INTERNAL_FOR_FLAG(CoordinatesVec)                                             \
+  PARTHENON_INTERNAL_FOREACH_REMAP_FLAG
 namespace parthenon {
 
 namespace internal {

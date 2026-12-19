@@ -77,12 +77,12 @@ Here, `dir` and `face` specify a direction and should be `X1DIR`, `X2DIR`, or `X
 Experimental physical vertex coordinates
 ----------------------------------------
 
-Build with `-DPARTHENON_ENABLE_PHYSICAL_COORDINATES=ON` and set
+Build with ``-DPARTHENON_ENABLE_PHYSICAL_COORDINATES=ON`` and set
 ``physical_coordinates = true`` in ``<parthenon/mesh>`` to enroll the node-centered
 ``px`` field. Its three components store Cartesian physical positions. The initial
 positions come from the configured Cartesian, cylindrical, or spherical chart. The
 field is initialized when each block is created and is shared across integration
-stages. A checkpoint of an enabled mesh includes ``px``.
+stages. An HDF5 checkpoint of an enabled mesh includes ``px``.
 
 In a block callback, include ``coordinates/physical_coordinates.hpp`` and obtain a
 device-accessible view with ``parthenon::geometry::GetPhysicalCoordinates(*pmb)``.
@@ -91,6 +91,17 @@ the current vertices using the simplex decomposition. Geometry measures are leng
 in 1D, area in 2D, and volume in 3D. Existing coordinate accessors continue to
 use the analytic coordinate object.
 
-This experimental interface currently supports a single mesh level. The
-geometry view is intended for callers that explicitly consume physical vertex
-positions and measures.
+The experimental interface currently supports a single mesh level. To rezone
+vertices inside a 3D block, include ``mesh/mesh_rezone.hpp`` and pass the current
+``MeshBlockData`` and a separate copy of ``px`` with the proposed positions to
+``parthenon::geometry::RezoneBlockInterior``. Keep the block's boundary and ghost
+vertices fixed. The call commits the new coordinates and tagged cell fields
+together. A rejected geometry or excessive donor outflow returns ``false``.
+Use the normal field boundary exchange before consuming the remapped ghosts.
+
+Tag a stored cell integral with ``Metadata::RemapExtensive`` and a volume average
+with ``Metadata::RemapVolumeWeighted``. To remap a mass average, use
+``Metadata::RemapMassWeighted`` and tag a scalar mass density in the same
+state with ``Metadata::RemapDensity``. The mass average uses the same donor mass
+as the density update. A cell with zero remapped mass receives a mass average
+of zero.
