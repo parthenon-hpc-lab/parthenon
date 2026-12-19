@@ -418,3 +418,155 @@ TEST_CASE("Mesh rezoning uses one owner at an eight-block corner",
     CHECK(px.GetHostMirrorAndCopy()(0, k, j, i) == expected);
   }
 }
+
+TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
+          "[geometry][remap][MPI][remap-nodal]") {
+  const int transverse_blocks = GENERATE(1, 2);
+  if (Globals::nranks > 2 * transverse_blocks * transverse_blocks) return;
+  const GhostCells ghosts;
+  ParameterInput pin;
+  LoadInput(pin, true, {2, transverse_blocks, transverse_blocks});
+  Packages_t packages;
+  auto pkg = std::make_shared<StateDescriptor>("nodal_remap_test");
+  pkg->AddField("rho", Metadata({Metadata::Cell, Metadata::RemapDensity}));
+  pkg->AddField("cell_integral", Metadata({Metadata::Cell, Metadata::RemapExtensive}));
+  pkg->AddField("node_integral", Metadata({Metadata::Node, Metadata::RemapExtensive}));
+  pkg->AddField("mass_average", Metadata({Metadata::Node, Metadata::RemapMassWeighted}));
+  pkg->AddField("volume_average",
+                Metadata({Metadata::Node, Metadata::RemapVolumeWeighted}));
+  packages.Add(pkg);
+  ApplicationInput app;
+  Mesh mesh(&pin, &app, packages, 0);
+
+  using Fields = Kokkos::Array<Real, 5>;
+  std::vector<ParArrayND<Real, VariableState>> proposed;
+  for (const auto &block : mesh.block_list) {
+    auto &state = *block->meshblock_data.Get();
+    CHECK(state.Get(rezone_corner_mass_field).IsSet(Metadata::Fine));
+    CHECK(state.Get(rezone_corner_mass_field).IsSet(Metadata::Restart));
+    const auto px = GetPhysicalCoordinates(*block).nodes;
+    auto &target = proposed.emplace_back("target nodal remap px", 3, px.GetDim(3),
+                                         px.GetDim(2), px.GetDim(1));
+    target.DeepCopy(px);
+    const auto &bounds = block->cellbounds;
+    const auto ib = bounds.GetBoundsI(IndexDomain::interior);
+    const auto jb = bounds.GetBoundsJ(IndexDomain::interior);
+    const auto kb = bounds.GetBoundsK(IndexDomain::interior);
+    const auto rho = state.Get("rho").data;
+    const auto cell_integral = state.Get("cell_integral").data;
+    const auto node_integral = state.Get("node_integral").data;
+    const auto mass_average = state.Get("mass_average").data;
+    const auto volume_average = state.Get("volume_average").data;
+    const Real offset = block->boundary_flag[outer_x1] == BoundaryFlag::block ? 0 : 2;
+    const Kokkos::MDRangePolicy<Kokkos::Rank<3>> nodes({kb.s, jb.s, ib.s},
+                                                       {kb.e + 2, jb.e + 2, ib.e + 2});
+    Kokkos::parallel_for(
+        "Initialize corner remap fields", nodes, KOKKOS_LAMBDA(int k, int j, int i) {
+          node_integral(k, j, i) = 1 + px(0, k, j, i);
+          mass_average(k, j, i) = 2 + px(0, k, j, i) + px(1, k, j, i);
+          volume_average(k, j, i) = 5;
+          if (i <= ib.e && j <= jb.e && k <= kb.e) {
+            rho(k, j, i) = 1 + offset + Real{0.125} * (j - jb.s);
+            cell_integral(k, j, i) = 3 + i - ib.s;
+          }
+        });
+  }
+
+  // Seed the corner masses and capture the integrated cell and dual-node state.
+  REQUIRE(RezoneMesh(mesh, proposed));
+  auto totals = [&]() {
+    Fields local{};
+    for (const auto &block : mesh.block_list) {
+      auto &state = *block->meshblock_data.Get();
+      auto view = GetPhysicalCoordinates(*block);
+      const auto px = view.nodes.GetHostMirrorAndCopy();
+      const auto rho = state.Get("rho").data.GetHostMirrorAndCopy();
+      const auto cell_integral = state.Get("cell_integral").data.GetHostMirrorAndCopy();
+      const auto node_integral = state.Get("node_integral").data.GetHostMirrorAndCopy();
+      const auto mass_average = state.Get("mass_average").data.GetHostMirrorAndCopy();
+      const auto volume_average = state.Get("volume_average").data.GetHostMirrorAndCopy();
+      const auto mass = state.Get(rezone_corner_mass_field).data.GetHostMirrorAndCopy();
+      const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
+      const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
+      const auto &fine = block->GetCellBounds(CellLevel::fine);
+      const auto fi = fine.GetBoundsI(IndexDomain::interior).s;
+      const auto fj = fine.GetBoundsJ(IndexDomain::interior).s;
+      const auto fk = fine.GetBoundsK(IndexDomain::interior).s;
+      auto node = [&](int k, int j, int i) {
+        return Point{px(0, k, j, i), px(1, k, j, i), px(2, k, j, i)};
+      };
+
+      for (int k = kb.s; k <= kb.e + 1; ++k) {
+        for (int j = jb.s; j <= jb.e + 1; ++j) {
+          for (int i = ib.s; i <= ib.e + 1; ++i) {
+            CHECK(volume_average(k, j, i) == Approx(5).epsilon(1e-6));
+            if (block->ownership((i == ib.e + 1) - (i == ib.s),
+                                 (j == jb.e + 1) - (j == jb.s),
+                                 (k == kb.e + 1) - (k == kb.s))) {
+              local[0] += node_integral(k, j, i);
+            }
+            if (i > ib.e || j > jb.e || k > kb.e) continue;
+            const auto cell = LoadCell<3>(node, k, j, i);
+            Real cell_mass = 0;
+            for (int b = 0; b < 8; ++b) {
+              const int di = b & 1, dj = (b >> 1) & 1, dk = b >> 2;
+              const Real weight = mass(fk + 2 * (k - kb.s) + dk, fj + 2 * (j - jb.s) + dj,
+                                       fi + 2 * (i - ib.s) + di);
+              const auto child = CornerCell(cell, b);
+              const auto centers = CornerFanCenters(child, b);
+              const Real volume =
+                  MeasureCell(child, centers.cell, centers.faces, view.handedness)
+                      .measure;
+              local[1] += weight * mass_average(k + dk, j + dj, i + di);
+              local[2] += volume * volume_average(k + dk, j + dj, i + di);
+              cell_mass += weight;
+            }
+            CHECK(cell_mass ==
+                  Approx(MeasureCell(cell, view.handedness).measure * rho(k, j, i))
+                      .epsilon(1e-6));
+            local[3] += cell_mass;
+            local[4] += cell_integral(k, j, i);
+          }
+        }
+      }
+    }
+#ifdef MPI_PARALLEL
+    Fields global{};
+    PARTHENON_MPI_CHECK(MPI_Allreduce(local.data(), global.data(), local.size(),
+                                      MPI_PARTHENON_REAL, MPI_SUM, MPI_COMM_WORLD));
+    return global;
+#else
+    return local;
+#endif
+  };
+
+  const auto initial = totals();
+  for (const Real shift : {Real{0.017}, Real{-0.008}}) {
+    for (int b = 0; b < mesh.block_list.size(); ++b) {
+      auto &block = *mesh.block_list[b];
+      auto &target = proposed[b];
+      target.DeepCopy(GetPhysicalCoordinates(block).nodes);
+      const auto &bounds = block.cellbounds;
+      const auto ib = bounds.GetBoundsI(IndexDomain::interior);
+      const bool left = block.boundary_flag[outer_x1] == BoundaryFlag::block;
+      const int seam = left ? ib.e + 1 : ib.s;
+      const auto jb = bounds.GetBoundsJ(IndexDomain::interior);
+      const auto kb = bounds.GetBoundsK(IndexDomain::interior);
+      const int j = transverse_blocks == 1                                 ? jb.s + 1
+                    : block.boundary_flag[outer_x2] == BoundaryFlag::block ? jb.e + 1
+                                                                           : jb.s;
+      const int k = transverse_blocks == 1                                 ? kb.s + 1
+                    : block.boundary_flag[outer_x3] == BoundaryFlag::block ? kb.e + 1
+                                                                           : kb.s;
+      const auto moved = target;
+      Kokkos::parallel_for(
+          "Move nodal-remap seam", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+          KOKKOS_LAMBDA(int) { moved(0, k, j, seam) += shift; });
+    }
+    REQUIRE(RezoneMesh(mesh, proposed));
+    const auto remapped = totals();
+    for (int n = 0; n < initial.size(); ++n)
+      CHECK(remapped[n] == Approx(initial[n]).epsilon(1e-6));
+  }
+}

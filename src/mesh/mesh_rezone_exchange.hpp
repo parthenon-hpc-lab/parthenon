@@ -26,7 +26,9 @@ class RezoneExchange {
 
   bool AllRanksAccept(bool accepted) const;
   const OpenFaces &Faces(int block) const { return faces_[block]; }
-  void Exchange(const std::vector<FieldArray> &arrays, TopologicalElement element);
+  void Exchange(const std::vector<FieldArray> &arrays, TopologicalElement element,
+                CellLevel level = CellLevel::same);
+  void SumSharedNodes(const std::vector<FieldArray> &arrays);
 
  private:
   struct Link {
@@ -38,6 +40,8 @@ class RezoneExchange {
   std::vector<OpenFaces> faces_;
   std::vector<Link> links_;
   TagMap tags_;
+  void Transfer(const std::vector<FieldArray> &arrays, TopologicalElement element,
+                CellLevel level, bool sum);
 };
 
 } // namespace parthenon::geometry::detail

@@ -222,6 +222,7 @@ add_library(parthenon
   mesh/mesh_refinement.hpp
   mesh/mesh_rezone.cpp
   mesh/mesh_rezone.hpp
+  mesh/mesh_rezone_corners.hpp
   mesh/mesh_rezone_exchange.cpp
   mesh/mesh_rezone_exchange.hpp
   mesh/mesh-amr_loadbalance.cpp

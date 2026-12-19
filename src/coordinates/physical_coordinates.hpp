@@ -23,6 +23,7 @@ class ParameterInput;
 namespace geometry {
 
 inline constexpr char physical_coordinates_field[] = "px";
+inline constexpr char rezone_corner_mass_field[] = "parthenon_rezone_corner_mass";
 inline constexpr char physical_coordinates_package[] = "ParthenonPhysicalCoordinates";
 
 struct PhysicalCoordinatesView {

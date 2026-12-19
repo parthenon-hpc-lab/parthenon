@@ -23,10 +23,12 @@ using HostBuffer = Kokkos::View<Real *, LayoutWrapper, Kokkos::HostSpace>;
 struct HaloField {
   const FieldArray &array;
   TopologicalElement element;
+  CellLevel level;
 
   int GetDim(int d) const { return array.GetDim(d); }
   bool IsSet(MetadataFlag flag) const {
-    return flag == Metadata::CommunicateOne && element == TopologicalElement::CC;
+    return (flag == Metadata::CommunicateOne && element == TopologicalElement::CC) ||
+           (flag == Metadata::Fine && level == CellLevel::fine);
   }
 };
 
@@ -94,7 +96,16 @@ bool RezoneExchange::AllRanksAccept(bool accepted) const {
 }
 
 void RezoneExchange::Exchange(const std::vector<FieldArray> &arrays,
-                              TopologicalElement element) {
+                              TopologicalElement element, CellLevel level) {
+  Transfer(arrays, element, level, false);
+}
+
+void RezoneExchange::SumSharedNodes(const std::vector<FieldArray> &arrays) {
+  Transfer(arrays, TopologicalElement::NN, CellLevel::same, true);
+}
+
+void RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
+                              TopologicalElement element, CellLevel level, bool sum) {
   if (links_.empty()) return;
   const bool donors = element == TopologicalElement::CC;
   std::vector<HaloBuffer> buffers(links_.size());
@@ -104,12 +115,14 @@ void RezoneExchange::Exchange(const std::vector<FieldArray> &arrays,
     if (donors && !neighbor.offsets.IsFace()) continue;
     const BlockInfo block(mesh_.block_list[link.block].get());
     const auto data = arrays[link.block];
-    const HaloField field{data, element};
-    const auto send = CalcIndices(neighbor, block, &field, element,
-                                  IndexRangeType::BoundaryInteriorSend, false);
+    const HaloField field{data, element, level};
+    const auto send = CalcIndices(
+        neighbor, block, &field, element,
+        sum ? IndexRangeType::InteriorSend : IndexRangeType::BoundaryInteriorSend, false);
     auto &buffer = buffers[n];
-    buffer.receive = CalcIndices(neighbor, block, &field, element,
-                                 IndexRangeType::BoundaryExteriorRecv, false);
+    buffer.receive = CalcIndices(
+        neighbor, block, &field, element,
+        sum ? IndexRangeType::InteriorRecv : IndexRangeType::BoundaryExteriorRecv, false);
     buffer.send = DeviceBuffer("rezone halo send", send.size());
     const auto values = buffer.send;
     Kokkos::parallel_for(
@@ -167,7 +180,13 @@ void RezoneExchange::Exchange(const std::vector<FieldArray> &arrays,
         "Unpack rezone halo", Kokkos::RangePolicy<DevExecSpace>(0, receive.size()),
         KOKKOS_LAMBDA(int q) {
           const auto [l, m, c, k, j, i] = receive(q);
-          if (receive.IsActive(k, j, i)) data(l, m, c, k, j, i) = incoming(q);
+          // Every neighbor supplies its local contribution once in a sum. The buffers
+          // hold the values packed before any receiving block has accumulated them.
+          if (sum) {
+            Kokkos::atomic_add(&data(l, m, c, k, j, i), incoming(q));
+          } else if (receive.IsActive(k, j, i)) {
+            data(l, m, c, k, j, i) = incoming(q);
+          }
         });
   }
   Kokkos::fence("Finish exchanging rezone halos");

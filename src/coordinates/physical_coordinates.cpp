@@ -32,11 +32,22 @@ Packages_t WithPhysicalCoordinates(const Packages_t &packages, ParameterInput *p
   PARTHENON_REQUIRE_THROWS(!multilevel,
                            "physical_coordinates currently requires a single mesh level");
   auto pkg = std::make_shared<StateDescriptor>(physical_coordinates_package);
-  pkg->AddField(physical_coordinates_field,
-                Metadata({Metadata::Node, Metadata::Derived, Metadata::OneCopy,
-                          Metadata::Restart, Metadata::CoordinatesVec,
-                          Metadata::ForceRemeshComm},
-                         std::vector<int>{3}));
+  pkg->AddField(
+      physical_coordinates_field,
+      Metadata({Metadata::Node, Metadata::Derived, Metadata::OneCopy, Metadata::Restart,
+                Metadata::CoordinatesVec, Metadata::ForceRemeshComm},
+               std::vector<int>{3}));
+  bool save_corner_mass = false;
+  for (const auto &[name, package] : packages.AllPackages()) {
+    for (const auto &[id, md] : package->AllFields()) {
+      save_corner_mass |= md.AllFlagsSet(Metadata::Node, Metadata::RemapMassWeighted);
+    }
+  }
+  if (save_corner_mass) {
+    pkg->AddField(rezone_corner_mass_field,
+                  Metadata({Metadata::Cell, Metadata::Fine, Metadata::Derived,
+                            Metadata::OneCopy, Metadata::Restart}));
+  }
   auto result = packages;
   result.Add(pkg);
   return result;

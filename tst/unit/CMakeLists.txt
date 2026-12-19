@@ -85,7 +85,7 @@ catch_discover_tests(unit_tests TEST_SPEC "[performance]" PROPERTIES LABELS "per
 if (PARTHENON_ENABLE_PHYSICAL_COORDINATES AND ENABLE_MPI)
   add_test(NAME mesh_rezone_two_ranks
     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
-      $<TARGET_FILE:unit_tests> ${MPIEXEC_POSTFLAGS} "[remap-seam]")
+      $<TARGET_FILE:unit_tests> ${MPIEXEC_POSTFLAGS} "[remap-seam],[remap-nodal]")
   set_tests_properties(mesh_rezone_two_ranks PROPERTIES LABELS "unit" PROCESSORS 2)
 endif()
 if (PARTHENON_ENABLE_RAW_OPENMP)

@@ -113,3 +113,18 @@ with ``Metadata::RemapVolumeWeighted``. To remap a mass average, use
 state with ``Metadata::RemapDensity``. The mass average uses the same donor mass
 as the density update. A cell with zero remapped mass receives a mass average
 of zero.
+
+``RezoneMesh`` also accepts dense, base-resolution ``Metadata::Node`` fields
+with these remap policies. When a nodal field participates, the remap uses the
+Fine layout to divide each hexahedron into eight corner cells that partition the
+parent's simplex geometry. A nodal control volume is the union of its incident
+corner cells. The remap transports corner integrals, adds contributions from
+every incident block, then normalizes intensive fields by the new nodal volume
+or mass. Cell fields in the same stage use the same corner sweeps.
+
+For a mass-weighted nodal field, the mesh stores the transported corner masses
+in a restart field. The next remap uses those masses for the nodal weights and
+rescales each cell's corner masses to its current density if the physics update
+changed the cell mass. An older restart without corner masses starts with the
+cell density distributed uniformly over its corners. A node with zero remapped
+mass receives a mass average of zero.

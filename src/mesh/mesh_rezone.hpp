@@ -28,6 +28,7 @@ bool RezoneBlockInterior(MeshBlockData<Real> &state,
 // Collective over all ranks of mesh. Proposals follow mesh.block_list order.
 // The owner of a shared vertex supplies its position. Exterior and periodic
 // boundary vertices are held fixed. Commit only after all ranks accept the move.
+// Tagged nodal fields use the Fine corner cells to form their dual volumes.
 bool RezoneMesh(Mesh &mesh,
                 const std::vector<ParArrayND<Real, VariableState>> &proposed_nodes,
                 const std::string &stage = "base");
