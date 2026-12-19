@@ -135,6 +135,8 @@ add_library(parthenon
   bvals/boundary_flag.cpp
 
   coordinates/coordinates.hpp
+  coordinates/physical_coordinates.cpp
+  coordinates/physical_coordinates.hpp
   coordinates/simplex_geometry.hpp
   coordinates/uniform_cartesian.hpp
   coordinates/uniform_coordinates.hpp

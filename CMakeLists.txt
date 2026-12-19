@@ -67,6 +67,7 @@ option(ENABLE_ASAN "Turn on ASAN" OFF)
 option(ENABLE_HWASAN "Turn on HWASAN (currently ARM-only)" OFF)
 option(PARTHENON_USE_SERIAL_POOL "Disable threaded tasking" ON)
 option(PARTHENON_DEBUG_SCRATCH "Enable debugging for scratch variables" OFF)
+option(PARTHENON_ENABLE_PHYSICAL_COORDINATES "Enable the experimental nodal px field" OFF)
 
 option(PARTHENON_USE_SYSTEM_PACKAGES "Enables search for system packages when available" OFF)
 if (PARTHENON_USE_SYSTEM_PACKAGES)

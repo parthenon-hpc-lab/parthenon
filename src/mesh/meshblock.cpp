@@ -33,6 +33,7 @@
 
 #include "bvals/bvals.hpp"
 #include "coordinates/coordinates.hpp"
+#include "coordinates/physical_coordinates.hpp"
 #include "defs.hpp"
 #include "globals.hpp"
 #include "interface/metadata.hpp"
@@ -148,6 +149,11 @@ void MeshBlock::Initialize(int igid, int ilid, LogicalLocation iloc,
   // Resolve issues.
 
   auto &real_container = meshblock_data.Add("base", shared_from_this());
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+  if (packages.AllPackages().count(geometry::physical_coordinates_package) != 0) {
+    geometry::InitializePhysicalCoordinates(*this);
+  }
+#endif
 
   // TODO(jdolence): Should these loops be moved to Variable creation
   // TODO(JMM): What variables should be in vars_cc_? They are used

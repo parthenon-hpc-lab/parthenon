@@ -23,6 +23,7 @@
 //  file contains Athena++ specific cpp macros and definitions set by configure.
 
 #define COORDINATE_TYPE @COORDINATE_TYPE@
+#cmakedefine PARTHENON_ENABLE_PHYSICAL_COORDINATES
 
 //----------------------------------------------------------------------------------------
 // macros which define physics and algorithms

@@ -75,7 +75,7 @@ struct CellVertices {
   static_assert(Dim >= 1 && Dim <= 3);
   Kokkos::Array<Point, 1 << Dim> vertices{};
 
-  // In 3D the vertices are counterclockwise as seen from outside the cell.
+  // In 3D the vertices are counterclockwise as seen from outside a right-handed cell.
   // In 2D the edge runs counterclockwise around the cell.
   KOKKOS_INLINE_FUNCTION Kokkos::Array<Point, 1 << (Dim - 1)> Face(int axis,
                                                                    int side) const {
@@ -137,7 +137,7 @@ KOKKOS_INLINE_FUNCTION FaceGeometry MeasureFace(const Kokkos::Array<Point, 4> &f
 template <int Dim>
 KOKKOS_INLINE_FUNCTION CellGeometry
 MeasureCell(const CellVertices<Dim> &cell, const Point &center,
-            const Kokkos::Array<Point, 2 * Dim> &face_centers) {
+            const Kokkos::Array<Point, 2 * Dim> &face_centers, Real handedness = 1) {
   if constexpr (Dim == 1) {
     const auto edge = MeasureEdge(cell.vertices[0], cell.vertices[1]);
     return {edge, edge.measure};
@@ -171,7 +171,8 @@ MeasureCell(const CellVertices<Dim> &cell, const Point &center,
           ForEachFaceTriangle(
               face, face_centers[2 * axis + side],
               [&](const Point &c, const Point &a, const Point &b) {
-                const Real measure = Dot(c - center, Cross(a - c, b - c)) / 6;
+                const Real measure =
+                    handedness * Dot(c - center, Cross(a - c, b - c)) / 6;
                 add(measure, Real{0.25} * ((c - center) + (a - center) + (b - center)));
               });
         }
@@ -184,14 +185,15 @@ MeasureCell(const CellVertices<Dim> &cell, const Point &center,
 }
 
 template <int Dim>
-KOKKOS_INLINE_FUNCTION CellGeometry MeasureCell(const CellVertices<Dim> &cell) {
+KOKKOS_INLINE_FUNCTION CellGeometry MeasureCell(const CellVertices<Dim> &cell,
+                                                Real handedness = 1) {
   Kokkos::Array<Point, 2 * Dim> face_centers{};
   if constexpr (Dim == 3) {
     for (int axis = 0; axis < Dim; ++axis)
       for (int side = 0; side < 2; ++side)
         face_centers[2 * axis + side] = Mean(cell.Face(axis, side));
   }
-  return MeasureCell(cell, Mean(cell.vertices), face_centers);
+  return MeasureCell(cell, Mean(cell.vertices), face_centers, handedness);
 }
 
 } // namespace parthenon::geometry

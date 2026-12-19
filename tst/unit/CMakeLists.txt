@@ -63,6 +63,10 @@ list(APPEND unit_tests_SOURCES
     test_linalg_device.cpp
 )
 
+if (PARTHENON_ENABLE_PHYSICAL_COORDINATES)
+    list(APPEND unit_tests_SOURCES test_physical_coordinates.cpp)
+endif()
+
 add_executable(unit_tests "${unit_tests_SOURCES}")
 
 target_link_libraries(unit_tests PRIVATE Parthenon::parthenon catch2_define Kokkos::kokkos)

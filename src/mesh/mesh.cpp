@@ -47,6 +47,7 @@
 #include "bvals/boundary_conditions.hpp"
 #include "bvals/bvals.hpp"
 #include "bvals/comms/coalesced_buffers.hpp"
+#include "coordinates/physical_coordinates.hpp"
 #include "defs.hpp"
 #include "globals.hpp"
 #include "interface/packages.hpp"
@@ -85,7 +86,12 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
       do_coalesced_comms{pin->GetOrAddBoolean(
           "parthenon/mesh", "do_coalesced_comms", false,
           "Use coalesced MPI messages for inter-block communication")},
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+      packages(geometry::WithPhysicalCoordinates(packages, pin, multilevel)),
+      resolved_packages(ResolvePackages(this->packages)),
+#else
       packages(packages), resolved_packages(ResolvePackages(packages)),
+#endif
       minimum_number_of_teams_for_boundary_kernel(pin->GetOrAddInteger(
           "parthenon/mesh", "minimum_number_of_teams_for_boundary_kernel", 1,
           "Minimum number of teams to launch when filling or applying boundary "
@@ -286,7 +292,7 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
   forest.EnrollBndryFncts(app_in, mesh_bc_names, mesh_swarm_bc_names,
                           resolved_packages->UserBoundaryFunctions,
                           resolved_packages->UserSwarmBoundaryFunctions);
-  BuildBlockList(pin, app_in, packages, 0);
+  BuildBlockList(pin, app_in, 0);
 }
 
 //----------------------------------------------------------------------------------------
@@ -300,7 +306,7 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, Packages_t &packages,
   if (multilevel) DoStaticRefinement(pin);
 
   // initial mesh hierarchy construction is completed here
-  BuildBlockList(pin, app_in, packages, mesh_test);
+  BuildBlockList(pin, app_in, mesh_test);
 }
 
 //----------------------------------------------------------------------------------------
@@ -376,11 +382,11 @@ Mesh::Mesh(ParameterInput *pin, ApplicationInput *app_in, RestartReader &rr,
     PARTHENON_FAIL(msg);
   }
 
-  BuildBlockList(pin, app_in, packages, mesh_test, dealloc_count);
+  BuildBlockList(pin, app_in, mesh_test, dealloc_count);
 }
 
 void Mesh::BuildBlockList(ParameterInput *pin, ApplicationInput *app_in,
-                          Packages_t &packages, int mesh_test,
+                          int mesh_test,
                           const std::unordered_map<LogicalLocation, int> &dealloc_count) {
   // LFR: This routine should work for general block lists
   std::stringstream msg;

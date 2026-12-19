@@ -73,3 +73,24 @@ Coordinate objects provide the following API:
 
 Here, `dir` and `face` specify a direction and should be `X1DIR`, `X2DIR`, or `X3DIR`.  ``TopologicalElement`` is an enum class with elements ``CC``, ``F1``, ``F2``, ``F3``, ``E1``, ``E2``, ``E3``, ``NN``, corresponding to cells, faces, edges, and nodes, with appropriate numbers to indicate directions.  For Parthenon's restricted set of supported coordinate systems, functions that take a single integer index `idx` are understood to correspond with the appropriate dimension's index, i.e. `idx` -> `i` for `dir = X1DIR`, `idx` -> `j` for `dir = X2DIR`, and `idx` -> `k` for `dir = X3DIR`.
 
+
+Experimental physical vertex coordinates
+----------------------------------------
+
+Build with `-DPARTHENON_ENABLE_PHYSICAL_COORDINATES=ON` and set
+``physical_coordinates = true`` in ``<parthenon/mesh>`` to enroll the node-centered
+``px`` field. Its three components store Cartesian physical positions. The initial
+positions come from the configured Cartesian, cylindrical, or spherical chart. The
+field is initialized when each block is created and is shared across integration
+stages. A checkpoint of an enabled mesh includes ``px``.
+
+In a block callback, include ``coordinates/physical_coordinates.hpp`` and obtain a
+device-accessible view with ``parthenon::geometry::GetPhysicalCoordinates(*pmb)``.
+The view reads vertices by ``(k, j, i)``, and ``Cell<Dim>(k, j, i)`` measures
+the current vertices using the simplex decomposition. Geometry measures are length
+in 1D, area in 2D, and volume in 3D. Existing coordinate accessors continue to
+use the analytic coordinate object.
+
+This experimental interface currently supports a single mesh level. The
+geometry view is intended for callers that explicitly consume physical vertex
+positions and measures.

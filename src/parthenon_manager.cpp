@@ -34,6 +34,7 @@
 #include "amr_criteria/amr_criteria.hpp"
 #include "amr_criteria/refinement_package.hpp"
 #include "config.hpp"
+#include "coordinates/physical_coordinates.hpp"
 #include FS_HEADER
 #include "globals.hpp"
 #include "mesh/domain.hpp"
@@ -355,6 +356,13 @@ void ParthenonManager::RestartPackages(Mesh &rm, RestartReader &resfile) {
 
     auto var_missing_on_disk =
         !resfile.VariableExists(label, RestartReader::DataType::Field);
+#ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
+    if (label == geometry::physical_coordinates_field &&
+        rm.packages.AllPackages().count(geometry::physical_coordinates_package) != 0) {
+      PARTHENON_REQUIRE_THROWS(!var_missing_on_disk,
+                               "A physical-coordinate restart must contain px");
+    }
+#endif
     if (Globals::my_rank == 0) {
       std::cout << "Var: " << label << ":" << vlen
                 << (var_missing_on_disk ? " missing on disk\n" : "\n");
