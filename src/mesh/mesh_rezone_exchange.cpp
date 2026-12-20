@@ -272,12 +272,11 @@ bool RezoneExchange::CheckAMRInterfaces(const std::vector<FieldArray> &positions
     }
     const auto px = positions[link.block];
     const auto old = previous ? (*previous)[link.block] : px;
-    const auto nodes = Kokkos::MDRangePolicy<DevExecSpace, Kokkos::Rank<3>>(
-        {kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1});
     int moved = 0;
     if (previous) {
-      Kokkos::parallel_reduce(
-          "Check coarse vertex motion at AMR interfaces", nodes,
+      par_reduce(
+          loop_pattern_mdrange_tag, "Check coarse vertex motion at AMR interfaces",
+          DevExecSpace(), kb, jb, ib,
           KOKKOS_LAMBDA(int k, int j, int i, int &count) {
             if (((i - i0) | (j - j0) | (k - k0)) & 1) return;
             for (int d = 0; d < 3; ++d)
@@ -287,8 +286,10 @@ bool RezoneExchange::CheckAMRInterfaces(const std::vector<FieldArray> &positions
     }
     const bool strict = moved > 0;
     int invalid = 0;
-    Kokkos::parallel_reduce(
-        "Check hanging vertices on coarse/fine rezone interfaces", nodes,
+    par_reduce(
+        loop_pattern_mdrange_tag,
+        "Check hanging vertices on coarse/fine rezone interfaces", DevExecSpace(), kb, jb,
+        ib,
         KOKKOS_LAMBDA(int k, int j, int i, int &count) {
           const int di = (i - i0) & 1, dj = (j - j0) & 1, dk = (k - k0) & 1;
           const int varying = di + 2 * dj + 4 * dk;
@@ -379,9 +380,9 @@ bool RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
     if (mixed_donor) {
       const auto face = buffer.mixed;
       const auto swept = (*sweeps)[link.block];
-      Kokkos::parallel_for(
-          "Pack mixed-level swept-face donors",
-          Kokkos::RangePolicy<DevExecSpace>(0, send.size()), KOKKOS_LAMBDA(int q) {
+      par_for(
+          loop_pattern_flatrange_tag, "Pack mixed-level swept-face donors",
+          DevExecSpace(), 0, static_cast<int>(send.size()) - 1, KOKKOS_LAMBDA(int q) {
             const auto [l, m, c, k, j, i] = send(q);
             const int x = face.start[0] + face.stride[0] * i;
             const int y = face.start[1] + face.stride[1] * j;
@@ -409,9 +410,9 @@ bool RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
       continue;
     }
     const auto shared = buffer.shared;
-    Kokkos::parallel_for(
-        "Pack rezone halo", Kokkos::RangePolicy<DevExecSpace>(0, send.size()),
-        KOKKOS_LAMBDA(int q) {
+    par_for(
+        loop_pattern_flatrange_tag, "Pack rezone halo", DevExecSpace(), 0,
+        static_cast<int>(send.size()) - 1, KOKKOS_LAMBDA(int q) {
           const auto [l, m, c, k, j, i] = send(q);
           if (shared_nodes) {
             values(q) =
@@ -469,9 +470,9 @@ bool RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
     if (sweeps && !link.same_level) {
       const auto face = buffer.mixed;
       const auto swept = (*sweeps)[link.block];
-      Kokkos::parallel_for(
-          "Unpack mixed-level swept-face donors",
-          Kokkos::RangePolicy<DevExecSpace>(0, receive.size()), KOKKOS_LAMBDA(int q) {
+      par_for(
+          loop_pattern_flatrange_tag, "Unpack mixed-level swept-face donors",
+          DevExecSpace(), 0, static_cast<int>(receive.size()) - 1, KOKKOS_LAMBDA(int q) {
             const auto [l, m, c, k, j, i] = receive(q);
             Kokkos::Array<int, 3> cell{face.start[0] + face.stride[0] * i,
                                        face.start[1] + face.stride[1] * j,
@@ -505,9 +506,9 @@ bool RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
       const auto jb = bounds.GetBoundsJ(interior, TE::NN);
       const auto kb = bounds.GetBoundsK(interior, TE::NN);
       int inconsistent = 0;
-      Kokkos::parallel_reduce(
-          "Compare coarse/fine interface positions",
-          Kokkos::RangePolicy<DevExecSpace>(0, receive.size()),
+      par_reduce(
+          loop_pattern_flatrange_tag, "Compare coarse/fine interface positions",
+          DevExecSpace(), 0, static_cast<int>(receive.size()) - 1,
           KOKKOS_LAMBDA(int q, int &count) {
             const auto [l, m, c, k, j, i] = receive(q);
             const auto x = shared.Map(0, i);
@@ -528,9 +529,9 @@ bool RezoneExchange::Transfer(const std::vector<FieldArray> &arrays,
       agree &= inconsistent == 0;
       continue;
     }
-    Kokkos::parallel_for(
-        "Unpack rezone halo", Kokkos::RangePolicy<DevExecSpace>(0, receive.size()),
-        KOKKOS_LAMBDA(int q) {
+    par_for(
+        loop_pattern_flatrange_tag, "Unpack rezone halo", DevExecSpace(), 0,
+        static_cast<int>(receive.size()) - 1, KOKKOS_LAMBDA(int q) {
           const auto [l, m, c, k, j, i] = receive(q);
           // Every neighbor supplies its local contribution once in a sum. The buffers
           // hold the values packed before any receiving block has accumulated them.

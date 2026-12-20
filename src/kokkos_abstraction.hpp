@@ -107,6 +107,9 @@ struct InnerLoopThreadVec {};
 // Translate to a Kokkos::TeamVectorRange as innermost loop (single index)
 using InnerLoopPatternTVR = InnerLoopThreadVec<1>;
 constexpr InnerLoopPatternTVR inner_loop_pattern_tvr_tag;
+// Vector lanes of the calling team thread, for loops nested inside a team-thread loop.
+struct InnerLoopPatternThreadVectorRange {};
+constexpr InnerLoopPatternThreadVectorRange inner_loop_pattern_thread_vector_range_tag;
 // Translates to a Kokkos::TeamThreadRange as innermost loop
 using InnerLoopPatternTTR = InnerLoopThreadVec<0>;
 constexpr InnerLoopPatternTTR inner_loop_pattern_ttr_tag;
@@ -666,6 +669,14 @@ template <typename Pattern, typename... AllArgs>
 KOKKOS_FORCEINLINE_FUNCTION void par_for_inner(Pattern, team_mbr_t team_member,
                                                AllArgs &&...args) {
   par_disp_inner(Pattern(), team_member, std::forward<AllArgs>(args)...);
+}
+
+template <typename Function>
+KOKKOS_FORCEINLINE_FUNCTION void
+par_for_inner(InnerLoopPatternThreadVectorRange, team_mbr_t team_member, int lower,
+              int upper, Function &&function) {
+  Kokkos::parallel_for(Kokkos::ThreadVectorRange(team_member, lower, upper + 1),
+                       std::forward<Function>(function));
 }
 
 template <typename... Args>

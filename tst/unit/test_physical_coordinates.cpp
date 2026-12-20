@@ -80,11 +80,9 @@ void MoveMixedFace(const MeshBlock &block, const ParArrayND<Real, VariableState>
   const auto jb = block.cellbounds.GetBoundsJ(IndexDomain::interior);
   const auto kb = block.cellbounds.GetBoundsK(IndexDomain::interior);
   const auto moved = target;
-  Kokkos::parallel_for(
-      "Move a coarse/fine face through its common simplex map",
-      Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
-                                             {kb.e + 2, jb.e + 2, ib.e + 2}),
-      KOKKOS_LAMBDA(int k, int j, int i) {
+  parthenon::par_for(
+      "Move a coarse/fine face through its common simplex map", kb.s, kb.e + 1, jb.s,
+      jb.e + 1, ib.s, ib.e + 1, KOKKOS_LAMBDA(int k, int j, int i) {
         const Point reference{8 * (coords.Xf<X1DIR>(i) - 1),
                               8 * transverse_blocks * (coords.Xf<X2DIR>(j) - Real{0.25}),
                               4 * transverse_blocks * (coords.Xf<X3DIR>(k) - Real{0.5})};
@@ -142,8 +140,9 @@ TEST_CASE("Physical coordinates are enrolled and initialized on opt-in meshes",
     CHECK(nodes(d, k, j, i) == Approx(expected[d]).margin(1e-6));
 
   Kokkos::View<CellGeometry, DevMemSpace> result("physical_cell");
-  Kokkos::parallel_for(
-      "Measure physical cell", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+  parthenon::par_for(
+      parthenon::loop_pattern_flatrange_tag, "Measure physical cell",
+      parthenon::DevExecSpace(), 0, 0,
       KOKKOS_LAMBDA(int) { result() = view.Cell<3>(k, j, i); });
   const auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), result);
   CHECK(host().measure > 0);
@@ -177,10 +176,9 @@ TEST_CASE("Interior rezoning conserves cell totals and a uniform intensive field
   const auto ib = block.cellbounds.GetBoundsI(IndexDomain::interior);
   const auto jb = block.cellbounds.GetBoundsJ(IndexDomain::interior);
   const auto kb = block.cellbounds.GetBoundsK(IndexDomain::interior);
-  const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
-                                                     {kb.e + 1, jb.e + 1, ib.e + 1});
-  Kokkos::parallel_for(
-      "Initialize remap fields", cells, KOKKOS_LAMBDA(int k, int j, int i) {
+
+  parthenon::par_for(
+      "Initialize remap fields", kb, jb, ib, KOKKOS_LAMBDA(int k, int j, int i) {
         rho(k, j, i) = 1 + i - ib.s;
         mass_average(k, j, i) = 2 + j - jb.s;
         volume_average(k, j, i) = 5;
@@ -220,9 +218,9 @@ TEST_CASE("Interior rezoning conserves cell totals and a uniform intensive field
                                            px.GetDim(1));
   proposed.DeepCopy(px);
   const int i = ib.s + 1, j = jb.s + 1, k = kb.s + 1;
-  Kokkos::parallel_for(
-      "Move interior vertex", Kokkos::RangePolicy<DevExecSpace>(0, 3),
-      KOKKOS_LAMBDA(int d) {
+  parthenon::par_for(
+      parthenon::loop_pattern_flatrange_tag, "Move interior vertex",
+      parthenon::DevExecSpace(), 0, 2, KOKKOS_LAMBDA(int d) {
         proposed(d, k, j, i) += Real{0.125} * (px(d, k, j, i + 1) - px(d, k, j, i));
       });
   REQUIRE(RezoneBlockInterior(state, proposed));
@@ -234,8 +232,9 @@ TEST_CASE("Interior rezoning conserves cell totals and a uniform intensive field
   for (int d = 0; d < 3; ++d)
     CHECK(accepted(d, k, j, i) == target(d, k, j, i));
 
-  Kokkos::parallel_for(
-      "Propose invalid boundary motion", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+  parthenon::par_for(
+      parthenon::loop_pattern_flatrange_tag, "Propose invalid boundary motion",
+      parthenon::DevExecSpace(), 0, 0,
       KOKKOS_LAMBDA(int) { proposed(0, kb.s, jb.s, ib.s) += 1; });
   CHECK_FALSE(RezoneBlockInterior(state, proposed));
   const auto rejected = totals();
@@ -243,9 +242,9 @@ TEST_CASE("Interior rezoning conserves cell totals and a uniform intensive field
     CHECK(rejected[n] == rezoned[n]);
 
   proposed.DeepCopy(px);
-  Kokkos::parallel_for(
-      "Propose an inverted interior cell", Kokkos::RangePolicy<DevExecSpace>(0, 3),
-      KOKKOS_LAMBDA(int d) {
+  parthenon::par_for(
+      parthenon::loop_pattern_flatrange_tag, "Propose an inverted interior cell",
+      parthenon::DevExecSpace(), 0, 2, KOKKOS_LAMBDA(int d) {
         proposed(d, k, j, i) += 8 * (px(d, k, j, i + 1) - px(d, k, j, i));
       });
   CHECK_FALSE(RezoneBlockInterior(state, proposed));
@@ -287,19 +286,18 @@ TEST_CASE("Mesh rezoning conserves across an owned block interface",
     const auto tracer = state.Get("tracer").data;
     const auto uniform = state.Get("uniform").data;
     const auto integral = state.Get("integral").data;
-    const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
-                                                       {kb.e + 1, jb.e + 1, ib.e + 1});
-    Kokkos::parallel_for(
-        "Initialize seam remap fields", cells, KOKKOS_LAMBDA(int k, int j, int i) {
+
+    parthenon::par_for(
+        "Initialize seam remap fields", kb, jb, ib, KOKKOS_LAMBDA(int k, int j, int i) {
           rho(k, j, i) = left ? 2 : 5;
           tracer(k, j, i) = left ? 1 : 4;
           uniform(k, j, i) = 3;
           integral(k, j, i) = left ? 7 : 9;
         });
     const auto moved = target;
-    Kokkos::parallel_for(
-        "Propose different copies of the seam vertex",
-        Kokkos::RangePolicy<DevExecSpace>(0, 1),
+    parthenon::par_for(
+        parthenon::loop_pattern_flatrange_tag,
+        "Propose different copies of the seam vertex", parthenon::DevExecSpace(), 0, 0,
         KOKKOS_LAMBDA(int) { moved(0, k, j, seam) += left ? Real{-0.01} : Real{0.02}; });
   }
 
@@ -380,8 +378,9 @@ TEST_CASE("Mesh rezoning conserves across an owned block interface",
     proposed[b].DeepCopy(view.nodes);
     if (!left) {
       const auto target = proposed[b];
-      Kokkos::parallel_for(
-          "Invalidate one block proposal", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+      parthenon::par_for(
+          parthenon::loop_pattern_flatrange_tag, "Invalidate one block proposal",
+          parthenon::DevExecSpace(), 0, 0,
           KOKKOS_LAMBDA(int) { target(0, k, j, ib.e + 1) += 1; });
     }
   }
@@ -398,8 +397,9 @@ TEST_CASE("Mesh rezoning conserves across an owned block interface",
       const auto j = block.cellbounds.GetBoundsJ(IndexDomain::interior).s + 1;
       const auto k = block.cellbounds.GetBoundsK(IndexDomain::interior).s + 1;
       const auto target = proposed[b];
-      Kokkos::parallel_for(
-          "Invert a cell on one block", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+      parthenon::par_for(
+          parthenon::loop_pattern_flatrange_tag, "Invert a cell on one block",
+          parthenon::DevExecSpace(), 0, 0,
           KOKKOS_LAMBDA(int) { target(0, k, j, i) += 8; });
     }
   }
@@ -444,8 +444,9 @@ TEST_CASE("Mesh rezoning uses one owner at an eight-block corner",
     target.DeepCopy(px);
     const auto moved = target;
     const Real shift = Real{0.002} * (1 + block.gid);
-    Kokkos::parallel_for(
-        "Propose motion at the shared corner", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+    parthenon::par_for(
+        parthenon::loop_pattern_flatrange_tag, "Propose motion at the shared corner",
+        parthenon::DevExecSpace(), 0, 0,
         KOKKOS_LAMBDA(int) { moved(0, k, j, i) += shift; });
     if (owner) {
       ++owners;
@@ -506,13 +507,14 @@ TEST_CASE("Swept faces transfer cell-centered fields across a moving AMR interfa
       const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
       const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
       const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
-      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
-                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+
       for (int f = 0; f < names.size(); ++f) {
         const auto field = state->GetVarPtr(names[f])->data;
         Real sum = 0;
-        Kokkos::parallel_reduce(
-            "Integrate cell fields on a moving AMR mesh", cells,
+        parthenon::par_reduce(
+            parthenon::loop_pattern_mdrange_tag,
+            "Integrate cell fields on a moving AMR mesh", parthenon::DevExecSpace(), kb,
+            jb, ib,
             KOKKOS_LAMBDA(int k, int j, int i, Real &value) {
               const Real volume = view.Cell<3>(k, j, i).measure;
               if (initialize) {
@@ -592,11 +594,10 @@ TEST_CASE("Rezone embedded one- and two-dimensional AMR meshes",
     const auto nj = block->cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
     auto &target = proposed.emplace_back("embedded px proposal", 3, px.GetDim(3),
                                          px.GetDim(2), px.GetDim(1));
-    const Kokkos::MDRangePolicy<Kokkos::Rank<3>> all_nodes(
-        {0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)});
-    Kokkos::parallel_for(
-        "Place mesh vertices in an embedded plane", all_nodes,
-        KOKKOS_LAMBDA(int k, int j, int i) {
+
+    parthenon::par_for(
+        "Place mesh vertices in an embedded plane", 0, px.GetDim(3) - 1, 0,
+        px.GetDim(2) - 1, 0, px.GetDim(1) - 1, KOKKOS_LAMBDA(int k, int j, int i) {
           const Real x = coord.Xf<X1DIR>(i);
           const Real y = ndim == 2 ? coord.Xf<X2DIR>(j) : 0;
           const Point point{x, y, x / 4 + y / 2};
@@ -635,11 +636,10 @@ TEST_CASE("Rezone embedded one- and two-dimensional AMR meshes",
       const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
       const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
       const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
-      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
-                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+
       if (initialize) {
-        Kokkos::parallel_for(
-            "Initialize embedded remap fields", cells,
+        parthenon::par_for(
+            "Initialize embedded remap fields", kb, jb, ib,
             KOKKOS_LAMBDA(int k, int j, int i) {
               const Real volume = ndim == 2 ? view.Cell<2>(k, j, i).measure
                                             : view.Cell<1>(k, j, i).measure;
@@ -648,8 +648,9 @@ TEST_CASE("Rezone embedded one- and two-dimensional AMR meshes",
             });
       }
       Real mass = 0, amount = 0;
-      Kokkos::parallel_reduce(
-          "Check conservation on embedded mesh", cells,
+      parthenon::par_reduce(
+          parthenon::loop_pattern_mdrange_tag, "Check conservation on embedded mesh",
+          parthenon::DevExecSpace(), kb, jb, ib,
           KOKKOS_LAMBDA(int k, int j, int i, Real &m, Real &q) {
             const Real volume =
                 ndim == 2 ? view.Cell<2>(k, j, i).measure : view.Cell<1>(k, j, i).measure;
@@ -682,8 +683,9 @@ TEST_CASE("Rezone embedded one- and two-dimensional AMR meshes",
       const int i = shape.GetBoundsI(IndexDomain::interior).s + 1;
       const int j = shape.GetBoundsJ(IndexDomain::interior).s + (ndim == 2);
       const auto target = proposed[b];
-      Kokkos::parallel_for(
-          "Move a vertex out of the embedded surface", 1,
+      parthenon::par_for(
+          parthenon::loop_pattern_flatrange_tag,
+          "Move a vertex out of the embedded surface", parthenon::DevExecSpace(), 0, 0,
           KOKKOS_LAMBDA(int) { target(2, 0, j, i) += displacement; });
     }
   };
@@ -759,10 +761,10 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
     const auto mass_average = state.Get("mass_average").data;
     const auto volume_average = state.Get("volume_average").data;
     const Real offset = block->boundary_flag[outer_x1] == BoundaryFlag::block ? 0 : 2;
-    const Kokkos::MDRangePolicy<Kokkos::Rank<3>> nodes({kb.s, jb.s, ib.s},
-                                                       {kb.e + 2, jb.e + 2, ib.e + 2});
-    Kokkos::parallel_for(
-        "Initialize corner remap fields", nodes, KOKKOS_LAMBDA(int k, int j, int i) {
+
+    parthenon::par_for(
+        "Initialize corner remap fields", kb.s, kb.e + 1, jb.s, jb.e + 1, ib.s, ib.e + 1,
+        KOKKOS_LAMBDA(int k, int j, int i) {
           node_integral(k, j, i) = 1 + px(0, k, j, i);
           mass_average(k, j, i) = 2 + px(0, k, j, i) + px(1, k, j, i);
           volume_average(k, j, i) = 5;
@@ -782,8 +784,10 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
       const auto kb = block.cellbounds.GetBoundsK(IndexDomain::interior);
       const auto moved =
           current ? GetPhysicalCoordinates(*mesh.block_list[b]).nodes : proposed[b];
-      Kokkos::parallel_for(
-          "Propose a displacement at a coarse/fine interface", 1,
+      parthenon::par_for(
+          parthenon::loop_pattern_flatrange_tag,
+          "Propose a displacement at a coarse/fine interface", parthenon::DevExecSpace(),
+          0, 0,
           KOKKOS_LAMBDA(int) { moved(0, kb.s + 1, jb.s + 1, ib.s) += displacement; });
     }
   };
@@ -897,9 +901,10 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
             box.xmin(X2DIR) <= Real{0.5} && box.xmax(X2DIR) >= Real{0.5} &&
             box.xmin(X3DIR) <= Real{1} && box.xmax(X3DIR) >= Real{1}) {
           const auto moved = target;
-          Kokkos::parallel_for(
-              "Displace a proposed hanging vertex from the inherited face", 1,
-              KOKKOS_LAMBDA(int) {
+          parthenon::par_for(
+              parthenon::loop_pattern_flatrange_tag,
+              "Displace a proposed hanging vertex from the inherited face",
+              parthenon::DevExecSpace(), 0, 0, KOKKOS_LAMBDA(int) {
                 moved(1, kb.s + 1, jb.s + 1, ib.e + 1) += Real{0.002};
               });
         }
@@ -909,11 +914,9 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
         const auto coords = block.coords;
         const auto moved = target;
         const Real x = mixed ? Real{1.25} : Real{1.5};
-        Kokkos::parallel_for(
-            "Move refined nodal-remap seam",
-            Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
-                                                   {kb.e + 2, jb.e + 2, ib.e + 2}),
-            KOKKOS_LAMBDA(int k, int j, int i) {
+        parthenon::par_for(
+            "Move refined nodal-remap seam", kb.s, kb.e + 1, jb.s, jb.e + 1, ib.s,
+            ib.e + 1, KOKKOS_LAMBDA(int k, int j, int i) {
               if (coords.Xf<X1DIR>(i) == x && coords.Xf<X2DIR>(j) == Real{0.5} &&
                   coords.Xf<X3DIR>(k) == Real{1}) {
                 moved(0, k, j, i) += shift;
@@ -922,8 +925,10 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
         if (mixed && IsCoord<UniformCartesian>() &&
             block.loc.level() > mesh.GetRootLevel() &&
             block.block_size.xmax(X1DIR) == Real{1.5}) {
-          Kokkos::parallel_for(
-              "Slide a hanging vertex along its planar coarse/fine face", 1,
+          parthenon::par_for(
+              parthenon::loop_pattern_flatrange_tag,
+              "Slide a hanging vertex along its planar coarse/fine face",
+              parthenon::DevExecSpace(), 0, 0,
               KOKKOS_LAMBDA(int) { moved(1, kb.s + 1, jb.s + 1, ib.e + 1) += shift; });
         }
         continue;
@@ -935,8 +940,9 @@ TEST_CASE("Fine corner remap conserves nodal integrals through repeated moves",
                     : block.boundary_flag[outer_x3] == BoundaryFlag::block ? kb.e + 1
                                                                            : kb.s;
       const auto moved = target;
-      Kokkos::parallel_for(
-          "Move nodal-remap seam", Kokkos::RangePolicy<DevExecSpace>(0, 1),
+      parthenon::par_for(
+          parthenon::loop_pattern_flatrange_tag, "Move nodal-remap seam",
+          parthenon::DevExecSpace(), 0, 0,
           KOKKOS_LAMBDA(int) { moved(0, k, j, seam) += shift; });
     }
     REQUIRE(RezoneMesh(mesh, proposed));
@@ -1013,10 +1019,10 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
   for (const auto &block : mesh.block_list) {
     auto px = GetPhysicalCoordinates(*block).nodes;
     const auto coords = block->coords;
-    const Kokkos::MDRangePolicy<Kokkos::Rank<3>> vertices(
-        {0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)});
-    Kokkos::parallel_for(
-        "Set warped root AMR vertices", vertices, KOKKOS_LAMBDA(int k, int j, int i) {
+
+    parthenon::par_for(
+        "Set warped root AMR vertices", 0, px.GetDim(3) - 1, 0, px.GetDim(2) - 1, 0,
+        px.GetDim(1) - 1, KOKKOS_LAMBDA(int k, int j, int i) {
           const auto p =
               warp(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j), coords.Xf<X3DIR>(k));
           for (int d = 0; d < 3; ++d)
@@ -1030,12 +1036,11 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
       const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
       const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
       const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
-      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
-                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+
       for (int f = 0; f < fields.size(); ++f) {
         const auto field = state->GetVarPtr(fields[f])->data;
-        Kokkos::parallel_for(
-            "Set physical AMR field", cells, KOKKOS_LAMBDA(int k, int j, int i) {
+        parthenon::par_for(
+            "Set physical AMR field", kb, jb, ib, KOKKOS_LAMBDA(int k, int j, int i) {
               const Real offset = varying ? Real{0.2} * (i + 2 * j + 3 * k) : 0;
               const Real volume = f == 0 ? view.Cell<3>(k, j, i).measure : 1;
               field(k, j, i) = (2 + f + offset) * volume;
@@ -1055,10 +1060,9 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
       const auto jb = fine.GetBoundsJ(IndexDomain::interior);
       const auto kb = fine.GetBoundsK(IndexDomain::interior);
       Real error = 0;
-      Kokkos::parallel_reduce(
-          "Check transferred physical corner masses",
-          Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
-                                                 {kb.e + 1, jb.e + 1, ib.e + 1}),
+      parthenon::par_reduce(
+          parthenon::loop_pattern_mdrange_tag, "Check transferred physical corner masses",
+          parthenon::DevExecSpace(), kb, jb, ib,
           KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
             const auto xyz = map.Parent({k, j, i});
             const int child = map.ChildBits({k, j, i});
@@ -1088,10 +1092,8 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
     const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
     for (int f = 0; f < nodal_fields.size(); ++f) {
       const auto data = state->GetVarPtr(nodal_fields[f])->data;
-      Kokkos::parallel_for(
-          "Initialize nodal AMR test field",
-          Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
-                                                 {kb.e + 1, jb.e + 1, ib.e + 1}),
+      parthenon::par_for(
+          "Initialize nodal AMR test field", kb, jb, ib,
           KOKKOS_LAMBDA(int k, int j, int i) {
             data(k, j, i) =
                 1 + f + coords.Xf<X1DIR>(i) + coords.Xf<X2DIR>(j) + coords.Xf<X3DIR>(k);
@@ -1138,10 +1140,10 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
       }
 
       Kokkos::View<Real, DevMemSpace> block_volume("AMR physical volume");
-      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
-                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
-      Kokkos::parallel_reduce(
-          "Measure px AMR volume", cells,
+
+      parthenon::par_reduce(
+          parthenon::loop_pattern_mdrange_tag, "Measure px AMR volume",
+          parthenon::DevExecSpace(), kb, jb, ib,
           KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
             sum += view.Cell<3>(k, j, i).measure;
           },
@@ -1164,13 +1166,13 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
       const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior);
       const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
       const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
-      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
-                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
+
       for (int f = 0; f < fields.size(); ++f) {
         const auto field = state->GetVarPtr(fields[f])->data;
         Real sum = 0;
-        Kokkos::parallel_reduce(
-            "Integrate physical AMR field", cells,
+        parthenon::par_reduce(
+            parthenon::loop_pattern_mdrange_tag, "Integrate physical AMR field",
+            parthenon::DevExecSpace(), kb, jb, ib,
             KOKKOS_LAMBDA(int k, int j, int i, Real &value) {
               const Real volume =
                   f > 0 || check_extensive ? view.Cell<3>(k, j, i).measure : 1;
@@ -1221,10 +1223,9 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
       const auto jb = block.cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
       const auto kb = block.cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
       Real nodal_integral = 0;
-      Kokkos::parallel_reduce(
-          "Sum unique physical AMR nodal integrals",
-          Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
-                                                 {kb.e + 1, jb.e + 1, ib.e + 1}),
+      parthenon::par_reduce(
+          parthenon::loop_pattern_mdrange_tag, "Sum unique physical AMR nodal integrals",
+          parthenon::DevExecSpace(), kb, jb, ib,
           KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
             sum += field(k, j, i) / num_copies(k, j, i);
           },
@@ -1242,10 +1243,9 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
       for (int f = 1; f < nodal_fields.size(); ++f) {
         const auto average = state->GetVarPtr(nodal_fields[f])->data;
         Real integral = 0;
-        Kokkos::parallel_reduce(
-            "Integrate physical AMR nodal average",
-            Kokkos::MDRangePolicy<Kokkos::Rank<3>>({fk.s, fj.s, fi.s},
-                                                   {fk.e + 1, fj.e + 1, fi.e + 1}),
+        parthenon::par_reduce(
+            parthenon::loop_pattern_mdrange_tag, "Integrate physical AMR nodal average",
+            parthenon::DevExecSpace(), fk, fj, fi,
             KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
               const auto cell = map.Parent({k, j, i});
               const auto node = map.Node({k, j, i});
@@ -1300,9 +1300,9 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
     const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
     const int i = coarse ? ib.s - 1 : ib.e + 1;
     Real error = 0;
-    Kokkos::parallel_reduce(
-        "Check coarse and fine extensive ghosts",
-        Kokkos::MDRangePolicy<Kokkos::Rank<2>>({kb.s, jb.s}, {kb.e + 1, jb.e + 1}),
+    parthenon::par_reduce(
+        parthenon::loop_pattern_mdrange_tag, "Check coarse and fine extensive ghosts",
+        parthenon::DevExecSpace(), kb, jb,
         KOKKOS_LAMBDA(int k, int j, Real &sum) {
           sum += Kokkos::abs(integral(k, j, i) - 2 * view.Cell<3>(k, j, i).measure);
         },
@@ -1323,10 +1323,8 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
     const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
     const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
     const auto coords = block->coords;
-    Kokkos::parallel_for(
-        "Set physical fine flux densities",
-        Kokkos::MDRangePolicy<Kokkos::Rank<2>>({kb.s, jb.s}, {kb.e + 1, jb.e + 1}),
-        KOKKOS_LAMBDA(int k, int j) {
+    parthenon::par_for(
+        "Set physical fine flux densities", kb, jb, KOKKOS_LAMBDA(int k, int j) {
           flux(0, 0, 0, 0, k, j, ib.e + 1) =
               profile(coords.Xc<X2DIR>(j), coords.Xc<X3DIR>(k));
         });
@@ -1449,8 +1447,9 @@ TEST_CASE("AMR transfers and synchronizes warped physical vertices",
       const auto view = GetPhysicalCoordinates(*block);
       const auto [i, j, k] = view.interior_start;
       const auto px = view.nodes;
-      Kokkos::parallel_for(
-          "Move a hanging face vertex", 1,
+      parthenon::par_for(
+          parthenon::loop_pattern_flatrange_tag, "Move a hanging face vertex",
+          parthenon::DevExecSpace(), 0, 0,
           KOKKOS_LAMBDA(int) { px(0, k, j + 1, i + 1) += displacement; });
     }
   };
@@ -1485,8 +1484,10 @@ TEST_CASE("Swarms can locate Cartesian particle positions on the physical mesh",
   swarm.SetBlockPointer(block);
   const auto locator = swarm.GetPhysicalParticleLocator();
   Kokkos::View<Real, DevMemSpace> error("physical particle lookup error");
-  Kokkos::parallel_for(
-      "Locate a physical particle on the simplex mesh", 1, KOKKOS_LAMBDA(int) {
+  parthenon::par_for(
+      parthenon::loop_pattern_flatrange_tag,
+      "Locate a physical particle on the simplex mesh", parthenon::DevExecSpace(), 0, 0,
+      KOKKOS_LAMBDA(int) {
         const int i = locator.ib.s + 1;
         const int j = locator.jb.s + 1;
         const int k = locator.kb.s + 1;
@@ -1535,10 +1536,8 @@ TEST_CASE("Multigrid inherits the current physical vertices from the leaf mesh",
       const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior, TE::NN);
       const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior, TE::NN);
       const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior, TE::NN);
-      Kokkos::parallel_for(
-          "Set the current leaf vertices for a multigrid solve",
-          Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
-                                                 {kb.e + 1, jb.e + 1, ib.e + 1}),
+      parthenon::par_for(
+          "Set the current leaf vertices for a multigrid solve", kb, jb, ib,
           KOKKOS_LAMBDA(int k, int j, int i) {
             const auto point = chart(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j),
                                      coords.Xf<X3DIR>(k), shear);
@@ -1572,10 +1571,10 @@ TEST_CASE("Multigrid inherits the current physical vertices from the leaf mesh",
               extrapolated[nb.offsets.Face()] = true;
           }
           Real error = 0;
-          Kokkos::parallel_reduce(
+          parthenon::par_reduce(
+              parthenon::loop_pattern_mdrange_tag,
               "Check current physical coordinates on a multigrid level",
-              Kokkos::MDRangePolicy<Kokkos::Rank<3>>({kb.s, jb.s, ib.s},
-                                                     {kb.e + 1, jb.e + 1, ib.e + 1}),
+              parthenon::DevExecSpace(), kb, jb, ib,
               KOKKOS_LAMBDA(int k, int j, int i, Real &max_error) {
                 const auto expected = chart(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j),
                                             coords.Xf<X3DIR>(k), shear);
@@ -1641,11 +1640,9 @@ TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
   for (auto &block : mesh.block_list) {
     const auto coords = block->coords;
     const auto px = GetPhysicalCoordinates(*block).nodes;
-    Kokkos::parallel_for(
-        "Shear physical swarm vertices",
-        Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-            {0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)}),
-        KOKKOS_LAMBDA(int k, int j, int i) {
+    parthenon::par_for(
+        "Shear physical swarm vertices", 0, px.GetDim(3) - 1, 0, px.GetDim(2) - 1, 0,
+        px.GetDim(1) - 1, KOKKOS_LAMBDA(int k, int j, int i) {
           const auto p =
               chart(coords.Xf<X1DIR>(i), coords.Xf<X2DIR>(j), coords.Xf<X3DIR>(k));
           for (int d = 0; d < 3; ++d)
@@ -1664,8 +1661,9 @@ TEST_CASE("Physical swarms migrate, sort, and follow AMR on a sheared mesh",
     auto py = swarm->template Get<Real>(swarm_position::y::name()).Get();
     auto pz = swarm->template Get<Real>(swarm_position::z::name()).Get();
     auto marker = swarm->template Get<int>("marker").Get();
-    Kokkos::parallel_for(
-        "Add a test particle", 1, KOKKOS_LAMBDA(int) {
+    parthenon::par_for(
+        parthenon::loop_pattern_flatrange_tag, "Add a test particle",
+        parthenon::DevExecSpace(), 0, 0, KOKKOS_LAMBDA(int) {
           const int n = slot.GetNewParticleIndex(0);
           const auto p = chart(x_logical, y, z);
           x(n) = p[0];
@@ -1857,8 +1855,10 @@ TEST_CASE("AMR coarsens hanging vertices moved within a planar face",
     const auto [i, j, k] = view.interior_start;
     const auto px = view.nodes;
     const auto move = [&](Real delta_x, Real delta_z) {
-      Kokkos::parallel_for(
-          "Move a vertex in the physical boundary fan", 1, KOKKOS_LAMBDA(int) {
+      parthenon::par_for(
+          parthenon::loop_pattern_flatrange_tag,
+          "Move a vertex in the physical boundary fan", parthenon::DevExecSpace(), 0, 0,
+          KOKKOS_LAMBDA(int) {
             px(0, k, j + 1, i + 1) += delta_x;
             px(2, k, j + 1, i + 1) += delta_z;
           });
@@ -1920,10 +1920,10 @@ TEST_CASE("Static px refinement preserves root simplex geometry",
       const auto jb = block->cellbounds.GetBoundsJ(IndexDomain::interior);
       const auto kb = block->cellbounds.GetBoundsK(IndexDomain::interior);
       Real block_measure = 0;
-      const Kokkos::MDRangePolicy<Kokkos::Rank<3>> cells({kb.s, jb.s, ib.s},
-                                                         {kb.e + 1, jb.e + 1, ib.e + 1});
-      Kokkos::parallel_reduce(
-          "Measure static px cells", cells,
+
+      parthenon::par_reduce(
+          parthenon::loop_pattern_mdrange_tag, "Measure static px cells",
+          parthenon::DevExecSpace(), kb, jb, ib,
           KOKKOS_LAMBDA(int k, int j, int i, Real &sum) {
             if (ndim == 3)
               sum += view.Cell<3>(k, j, i).measure;
@@ -2007,10 +2007,9 @@ TEST_CASE("Physical vertices and Fine corner masses survive an HDF5 restart",
     const auto average = state->Get("average").data;
     const auto px = GetPhysicalCoordinates(*block).nodes;
     Kokkos::deep_copy(rho.KokkosView(), Real{2} + Real{0.125} * block->gid);
-    Kokkos::parallel_for(
-        "Initialize restart test nodal averages",
-        Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-            {0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)}),
+    parthenon::par_for(
+        "Initialize restart test nodal averages", 0, px.GetDim(3) - 1, 0,
+        px.GetDim(2) - 1, 0, px.GetDim(1) - 1,
         KOKKOS_LAMBDA(int k, int j, int i) { average(k, j, i) = 1 + px(0, k, j, i); });
   }
   auto move = [&](Mesh &target, Real shift) {

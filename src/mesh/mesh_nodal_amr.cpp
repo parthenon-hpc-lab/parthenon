@@ -8,6 +8,8 @@
 
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 
+#include <array>
+
 #include "mesh/mesh.hpp"
 #include "mesh/mesh_rezone_corners.hpp"
 #include "mesh/mesh_rezone_exchange.hpp"
@@ -16,34 +18,18 @@ namespace parthenon::geometry {
 namespace {
 using detail::CornerIndex;
 using detail::FieldArray;
-using IndexBox = Kokkos::MDRangePolicy<DevExecSpace, Kokkos::Rank<3>>;
-using FieldBox = Kokkos::MDRangePolicy<DevExecSpace, Kokkos::Rank<6>>;
-
-IndexBox Elements(const IndexShape &shape, TopologicalElement element) {
+std::array<IndexRange, 3> Elements(const IndexShape &shape, TopologicalElement element) {
   constexpr auto interior = IndexDomain::interior;
-  const auto kb = shape.GetBoundsK(interior, element);
-  const auto jb = shape.GetBoundsJ(interior, element);
-  const auto ib = shape.GetBoundsI(interior, element);
-  return {{kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1}};
-}
-
-FieldBox FieldElements(const FieldArray &array, const IndexShape &shape,
-                       TopologicalElement element) {
-  constexpr auto interior = IndexDomain::interior;
-  const auto kb = shape.GetBoundsK(interior, element);
-  const auto jb = shape.GetBoundsJ(interior, element);
-  const auto ib = shape.GetBoundsI(interior, element);
-  return {
-      {0, 0, 0, kb.s, jb.s, ib.s},
-      {array.GetDim(6), array.GetDim(5), array.GetDim(4), kb.e + 1, jb.e + 1, ib.e + 1}};
+  return {shape.GetBoundsK(interior, element), shape.GetBoundsJ(interior, element),
+          shape.GetBoundsI(interior, element)};
 }
 
 template <int Dim>
 void MeasureCorners(const CornerIndex &map, const IndexShape &fine,
                     const PhysicalCoordinatesView &px, const FieldArray &volume) {
-  Kokkos::parallel_for(
-      "Measure nodal AMR corners", Elements(fine, TE::CC),
-      KOKKOS_LAMBDA(int k, int j, int i) {
+  const auto [kb, jb, ib] = Elements(fine, TE::CC);
+  par_for(
+      "Measure nodal AMR corners", kb, jb, ib, KOKKOS_LAMBDA(int k, int j, int i) {
         const auto cell = map.Parent({k, j, i});
         const int corner = map.ChildBits({k, j, i});
         const auto parent = LoadCell<Dim>(px, cell[0], cell[1], cell[2]);
@@ -88,8 +74,9 @@ CornerWeights GetCornerWeights(MeshBlock &block, const std::string &density_labe
   }
   if (use_mass) {
     const auto density = state->GetVarPtr(density_label)->data;
-    Kokkos::parallel_for(
-        "Reconcile physical AMR corner mass and density", Elements(base, TE::CC),
+    const auto [kb, jb, ib] = Elements(base, TE::CC);
+    par_for(
+        "Reconcile physical AMR corner mass and density", kb, jb, ib,
         KOKKOS_LAMBDA(int k, int j, int i) {
           const CornerIndex::Indices cell{k, j, i};
           const Real total_volume =
@@ -108,9 +95,9 @@ CornerWeights GetCornerWeights(MeshBlock &block, const std::string &density_labe
           }
         });
   }
-  Kokkos::parallel_for(
-      "Gather physical AMR node weights", Elements(base, TE::NN),
-      KOKKOS_LAMBDA(int k, int j, int i) {
+  const auto [kb, jb, ib] = Elements(base, TE::NN);
+  par_for(
+      "Gather physical AMR node weights", kb, jb, ib, KOKKOS_LAMBDA(int k, int j, int i) {
         const CornerIndex::Indices node{k, j, i};
         nodes(0, k, j, i) =
             map.Sum(node, true, [&](int z, int y, int x) { return volume(z, y, x); });
@@ -149,9 +136,10 @@ void TransferNodalAMR(Mesh &mesh, bool gather) {
       const auto integrals = state->GetVarPtr(fine_label)->data;
       const auto [map, volume, mass, dual] = weights[b];
       if (gather) {
-        Kokkos::parallel_for(
-            "Gather physical AMR nodal integrals",
-            FieldElements(values, block.cellbounds, TE::NN),
+        const auto [kb, jb, ib] = Elements(block.cellbounds, TE::NN);
+        par_for(
+            "Gather physical AMR nodal integrals", 0, values.GetDim(6) - 1, 0,
+            values.GetDim(5) - 1, 0, values.GetDim(4) - 1, kb, jb, ib,
             KOKKOS_LAMBDA(int l, int m, int n, int k, int j, int i) {
               values(l, m, n, k, j, i) =
                   map.Sum({k, j, i}, true, [&](int z, int y, int x) {
@@ -162,9 +150,10 @@ void TransferNodalAMR(Mesh &mesh, bool gather) {
       } else {
         const auto weight = by_mass ? mass : volume;
         const auto &fine = block.GetCellBounds(CellLevel::fine);
-        Kokkos::parallel_for(
-            "Distribute physical AMR nodal integrals",
-            FieldElements(integrals, fine, TE::CC),
+        const auto [kb, jb, ib] = Elements(fine, TE::CC);
+        par_for(
+            "Distribute physical AMR nodal integrals", 0, integrals.GetDim(6) - 1, 0,
+            integrals.GetDim(5) - 1, 0, integrals.GetDim(4) - 1, kb, jb, ib,
             KOKKOS_LAMBDA(int l, int m, int n, int k, int j, int i) {
               const auto node = map.Node({k, j, i});
               Real q = values(l, m, n, node[0], node[1], node[2]);
@@ -184,9 +173,10 @@ void TransferNodalAMR(Mesh &mesh, bool gather) {
       const auto values = nodal[b];
       const auto dual = dual_weights[b];
       const int component = by_mass ? 1 : 0;
-      Kokkos::parallel_for(
-          "Normalize physical AMR nodal averages",
-          FieldElements(values, block.cellbounds, TE::NN),
+      const auto [kb, jb, ib] = Elements(block.cellbounds, TE::NN);
+      par_for(
+          "Normalize physical AMR nodal averages", 0, values.GetDim(6) - 1, 0,
+          values.GetDim(5) - 1, 0, values.GetDim(4) - 1, kb, jb, ib,
           KOKKOS_LAMBDA(int l, int m, int n, int k, int j, int i) {
             const Real weight = dual(component, k, j, i);
             auto &value = values(l, m, n, k, j, i);

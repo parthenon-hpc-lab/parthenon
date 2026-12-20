@@ -119,9 +119,9 @@ nx3 = 1
     const auto coords = block->coords;
     const auto px = GetPhysicalCoordinates(*block).nodes;
     const auto ib = block->cellbounds.GetBoundsI(IndexDomain::interior, TE::NN);
-    Kokkos::parallel_for(
-        "Stretch the mesh for the physical solve",
-        Kokkos::RangePolicy<DevExecSpace>(ib.s, ib.e + 1), KOKKOS_LAMBDA(int i) {
+    parthenon::par_for(
+        parthenon::loop_pattern_flatrange_tag, "Stretch the mesh for the physical solve",
+        parthenon::DevExecSpace(), ib, KOKKOS_LAMBDA(int i) {
           const Real q = coords.Xf<X1DIR>(i) - 1;
           const Real factor = (1 + q * (Real{0.6} + Real{0.4} * q)) / (1 + q);
           for (int d = 0; d < 3; ++d)
@@ -169,10 +169,9 @@ nx3 = 1
     const auto px = PackPhysicalCoordinates(*solution);
     const auto ib = solution->GetBoundsI(IndexDomain::interior);
     Real error = 0;
-    Kokkos::parallel_reduce(
-        "Check the computed physical solution",
-        Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0, ib.s},
-                                               {solution->NumBlocks(), ib.e + 1}),
+    parthenon::par_reduce(
+        parthenon::loop_pattern_mdrange_tag, "Check the computed physical solution",
+        parthenon::DevExecSpace(), 0, solution->NumBlocks() - 1, ib,
         KOKKOS_LAMBDA(int b, int i, Real &max_error) {
           max_error = Kokkos::max(
               max_error, Kokkos::abs(pack(b, u(), 0, 0, i) - reference(px(b), i)));

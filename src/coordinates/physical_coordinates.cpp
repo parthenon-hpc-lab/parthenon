@@ -106,10 +106,9 @@ bool CanCoarsenPhysicalCoordinates(MeshBlock &block) {
   const int parent_corner = position.coarse_s.coordinate_parent_corner;
   constexpr Real tolerance = 32 * std::numeric_limits<Real>::epsilon();
   int incompatible = 0;
-  Kokkos::parallel_reduce(
-      "Check physical AMR coarsening",
-      Kokkos::MDRangePolicy<DevExecSpace, Kokkos::Rank<3>>(
-          {kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1}),
+  par_reduce(
+      loop_pattern_mdrange_tag, "Check physical AMR coarsening", DevExecSpace(), kb, jb,
+      ib,
       KOKKOS_LAMBDA(int k, int j, int i, int &bad) {
         const int di = (i - ib.s) & 1;
         const int dj = ndim >= 2 ? (j - jb.s) & 1 : 0;

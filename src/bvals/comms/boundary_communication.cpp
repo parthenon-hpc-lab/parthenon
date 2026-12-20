@@ -160,18 +160,19 @@ TaskStatus SendBoundBufsWithRestrictOption(std::shared_ptr<MeshData<Real>> &md,
                 if (image.wrapped) {
                   const auto &positions = bnd_info(b).var;
                   const int kk = k, jj = j, ii = i, component = v;
-                  Kokkos::parallel_for(
-                      Kokkos::ThreadVectorRange<>(team_member, Ni), [&](int m) {
-                        const geometry::Point point{positions(0, kk, jj, ii + m),
-                                                    positions(1, kk, jj, ii + m),
-                                                    positions(2, kk, jj, ii + m)};
-                        buf[m] = image(point)[component];
-                      });
+                  par_for_inner(inner_loop_pattern_thread_vector_range_tag, team_member,
+                                0, Ni - 1, [&](int m) {
+                                  const geometry::Point point{
+                                      positions(0, kk, jj, ii + m),
+                                      positions(1, kk, jj, ii + m),
+                                      positions(2, kk, jj, ii + m)};
+                                  buf[m] = image(point)[component];
+                                });
                 } else
 #endif
                 {
-                  Kokkos::parallel_for(Kokkos::ThreadVectorRange<>(team_member, Ni),
-                                       [&](int m) { buf[m] = var[m]; });
+                  par_for_inner(inner_loop_pattern_thread_vector_range_tag, team_member,
+                                0, Ni - 1, [&](int m) { buf[m] = var[m]; });
                 }
 
                 bool mnon_zero = false;

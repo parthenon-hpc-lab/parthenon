@@ -46,9 +46,9 @@ TEST_CASE("Simplex measures handle embedded segments and quadrilaterals", "[geom
 
 TEST_CASE("Simplex measures are callable in device kernels", "[geometry]") {
   Kokkos::View<CellGeometry, parthenon::DevMemSpace> result("cell_geometry");
-  Kokkos::parallel_for(
-      "Measure affine cell", Kokkos::RangePolicy<parthenon::DevExecSpace>(0, 1),
-      KOKKOS_LAMBDA(int) {
+  parthenon::par_for(
+      parthenon::loop_pattern_flatrange_tag, "Measure affine cell",
+      parthenon::DevExecSpace(), 0, 0, KOKKOS_LAMBDA(int) {
         const auto cell =
             LoadCell<3>([](int k, int j, int i) { return AffineNode(k, j, i); }, 0, 0, 0);
         result() = MeasureCell(cell);
@@ -267,17 +267,16 @@ TEST_CASE("Physical flux divergence uses face measures and cell volume", "[geome
   const parthenon::ParArrayND<Real, parthenon::VariableState> node("flux geometry", 3, 2,
                                                                    2, 2);
   const PhysicalCoordinatesView px{node, 1};
-  Kokkos::parallel_for(
-      "Set physical flux geometry",
-      Kokkos::MDRangePolicy<Kokkos::Rank<3>>({0, 0, 0}, {2, 2, 2}),
-      KOKKOS_LAMBDA(int k, int j, int i) {
+  parthenon::par_for(
+      "Set physical flux geometry", 0, 1, 0, 1, 0, 1, KOKKOS_LAMBDA(int k, int j, int i) {
         node(0, k, j, i) = 2 * i;
         node(1, k, j, i) = 3 * j;
         node(2, k, j, i) = 5 * k;
       });
   Kokkos::View<Real, parthenon::DevMemSpace> result("physical flux divergence");
-  Kokkos::parallel_for(
-      "Evaluate physical flux divergence", 1, KOKKOS_LAMBDA(int) {
+  parthenon::par_for(
+      parthenon::loop_pattern_flatrange_tag, "Evaluate physical flux divergence",
+      parthenon::DevExecSpace(), 0, 0, KOKKOS_LAMBDA(int) {
         result() =
             parthenon::Update::PhysicalFluxDivHelper<3>(0, 0, 0, 0, px, LinearFaceFlux{});
       });

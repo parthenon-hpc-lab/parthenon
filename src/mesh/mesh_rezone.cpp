@@ -8,6 +8,7 @@
 #ifdef PARTHENON_ENABLE_PHYSICAL_COORDINATES
 
 #include <algorithm>
+#include <array>
 #include <exception>
 #include <limits>
 #include <utility>
@@ -26,7 +27,6 @@ namespace {
 using Array = ParArrayND<Real, VariableState>;
 using detail::CornerIndex;
 using detail::OpenFaces;
-using BoxPolicy = Kokkos::MDRangePolicy<DevExecSpace, Kokkos::Rank<3>>;
 
 enum class RemapKind { integral, volume_average, mass_average, density };
 
@@ -74,8 +74,6 @@ struct BlockSweeps {
   IndexRange ib, jb, kb;
   OpenFaces open;
   int ndim;
-
-  BoxPolicy Cells() const { return {{kb.s, jb.s, ib.s}, {kb.e + 1, jb.e + 1, ib.e + 1}}; }
 
   template <typename Visit>
   KOKKOS_INLINE_FUNCTION void ForEachSweep(int k, int j, int i,
@@ -205,14 +203,17 @@ bool FixedVerticesValid(const PhysicalCoordinatesView &old,
                         const PhysicalCoordinatesView &proposed,
                         const BlockSweeps &sweeps, bool check_ghosts = true) {
   const auto &px = proposed.nodes;
-  const auto nodes =
-      check_ghosts ? BoxPolicy({0, 0, 0}, {px.GetDim(3), px.GetDim(2), px.GetDim(1)})
-                   : BoxPolicy({sweeps.kb.s, sweeps.jb.s, sweeps.ib.s},
-                               {sweeps.kb.e + 1 + (sweeps.ndim == 3),
-                                sweeps.jb.e + 1 + (sweeps.ndim >= 2), sweeps.ib.e + 2});
+  const IndexRange kb = check_ghosts
+                            ? IndexRange{0, px.GetDim(3) - 1}
+                            : IndexRange{sweeps.kb.s, sweeps.kb.e + (sweeps.ndim == 3)};
+  const IndexRange jb = check_ghosts
+                            ? IndexRange{0, px.GetDim(2) - 1}
+                            : IndexRange{sweeps.jb.s, sweeps.jb.e + (sweeps.ndim >= 2)};
+  const IndexRange ib = check_ghosts ? IndexRange{0, px.GetDim(1) - 1}
+                                     : IndexRange{sweeps.ib.s, sweeps.ib.e + 1};
   int invalid = 0;
-  Kokkos::parallel_reduce(
-      "Check fixed rezone vertices", nodes,
+  par_reduce(
+      loop_pattern_mdrange_tag, "Check fixed rezone vertices", DevExecSpace(), kb, jb, ib,
       KOKKOS_LAMBDA(int k, int j, int i, int &count) {
         const int idx[] = {i, j, k};
         const IndexRange bounds[] = {sweeps.ib, sweeps.jb, sweeps.kb};
@@ -241,11 +242,11 @@ bool OldVerticesAgree(const PhysicalCoordinatesView &old,
   const auto &kb = sweeps.kb;
   const int kn = kb.e + (sweeps.ndim == 3);
   const int jn = jb.e + (sweeps.ndim >= 2);
-  const auto vertices = BoxPolicy({kb.s, jb.s, ib.s}, {kn + 1, jn + 1, ib.e + 2});
   constexpr Real eps = 64 * std::numeric_limits<Real>::epsilon();
   int invalid = 0;
-  Kokkos::parallel_reduce(
-      "Check coincident old rezone vertices", vertices,
+  par_reduce(
+      loop_pattern_mdrange_tag, "Check coincident old rezone vertices", DevExecSpace(),
+      kb.s, kn, jb.s, jn, ib.s, ib.e + 1,
       KOKKOS_LAMBDA(int k, int j, int i, int &count) {
         const auto a = old(k, j, i);
         const auto b = shared(k, j, i);
@@ -273,8 +274,9 @@ bool MeasureEmbeddedMotion(const PhysicalCoordinatesView &old,
                            const PhysicalCoordinatesView &proposed,
                            const BlockSweeps &sweeps, const CornerIndex &mapping) {
   int invalid = 0;
-  Kokkos::parallel_reduce(
-      "Measure embedded rezoned cells and swept faces", sweeps.Cells(),
+  par_reduce(
+      loop_pattern_mdrange_tag, "Measure embedded rezoned cells and swept faces",
+      DevExecSpace(), sweeps.kb, sweeps.jb, sweeps.ib,
       KOKKOS_LAMBDA(int k, int j, int i, int &count) {
         const CornerIndex::Indices index{k, j, i};
         const auto parent = Split ? mapping.Parent(index) : index;
@@ -315,8 +317,9 @@ bool MeasureMotion(const PhysicalCoordinatesView &old,
   if (sweeps.ndim == 2)
     return MeasureEmbeddedMotion<2, Split>(old, proposed, sweeps, mapping);
   int invalid = 0;
-  Kokkos::parallel_reduce(
-      "Measure rezoned cells and swept faces", sweeps.Cells(),
+  par_reduce(
+      loop_pattern_mdrange_tag, "Measure rezoned cells and swept faces", DevExecSpace(),
+      sweeps.kb, sweeps.jb, sweeps.ib,
       KOKKOS_LAMBDA(int k, int j, int i, int &count) {
         Kokkos::Array<int, 3> parent{k, j, i};
         int corner = 0;
@@ -382,8 +385,9 @@ bool ValidateTransfers(const BlockSweeps &sweeps, const Array &density,
   }
   int invalid = 0;
   constexpr Real tolerance = 128 * std::numeric_limits<Real>::epsilon();
-  Kokkos::parallel_reduce(
-      "Validate remap transfers", sweeps.Cells(),
+  par_reduce(
+      loop_pattern_mdrange_tag, "Validate remap transfers", DevExecSpace(), sweeps.kb,
+      sweeps.jb, sweeps.ib,
       KOKKOS_LAMBDA(int k, int j, int i, int &count) {
         const Real old_volume = sweeps.old_volume(k, j, i);
         const Real new_volume = sweeps.new_volume(k, j, i);
@@ -415,8 +419,9 @@ Array StageField(const Array &values, const Array &original, RemapKind mode,
                  const ParArray3DRaw<Real> &new_mass) {
   const int n6 = values.GetDim(6), n5 = values.GetDim(5), n4 = values.GetDim(4);
   const Array result = Clone(original, "rezoned field");
-  Kokkos::parallel_for(
-      "Rezone cell-centered field", sweeps.Cells(), KOKKOS_LAMBDA(int k, int j, int i) {
+  par_for(
+      "Rezone cell-centered field", sweeps.kb, sweeps.jb, sweeps.ib,
+      KOKKOS_LAMBDA(int k, int j, int i) {
         const Real volume = sweeps.new_volume(k, j, i);
         if (mode == RemapKind::density) {
           result(k, j, i) = new_mass(k, j, i) / volume;
@@ -468,8 +473,8 @@ Array CellDonorDensity(const BlockRezone &block, const Array &field, RemapKind m
     const auto density = block.density;
     const auto volume = sweeps.old_volume;
     const int n6 = field.GetDim(6), n5 = field.GetDim(5), n4 = field.GetDim(4);
-    Kokkos::parallel_for(
-        "Convert cell donors to integrals per volume", sweeps.Cells(),
+    par_for(
+        "Convert cell donors to integrals per volume", sweeps.kb, sweeps.jb, sweeps.ib,
         KOKKOS_LAMBDA(int k, int j, int i) {
           const Real factor =
               mode == RemapKind::integral ? 1 / volume(k, j, i) : density(k, j, i);
@@ -490,10 +495,10 @@ struct CornerRezone {
   Array cell_weights, node_weights;
 };
 
-BoxPolicy BaseElements(const BlockSweeps &base, bool nodal) {
-  return {{base.kb.s, base.jb.s, base.ib.s},
-          {base.kb.e + 1 + (nodal && base.ndim == 3),
-           base.jb.e + 1 + (nodal && base.ndim >= 2), base.ib.e + 1 + nodal}};
+std::array<IndexRange, 3> BaseElements(const BlockSweeps &base, bool nodal) {
+  return {IndexRange{base.kb.s, base.kb.e + (nodal && base.ndim == 3)},
+          IndexRange{base.jb.s, base.jb.e + (nodal && base.ndim >= 2)},
+          IndexRange{base.ib.s, base.ib.e + nodal}};
 }
 
 void PrepareCornerDensity(CornerRezone &corners, const BlockRezone &base) {
@@ -506,8 +511,8 @@ void PrepareCornerDensity(CornerRezone &corners, const BlockRezone &base) {
   corners.density = Array("rezone corner density", volume.GetDim(3), volume.GetDim(2),
                           volume.GetDim(1));
   const auto result = corners.density;
-  Kokkos::parallel_for(
-      "Distribute mass to rezone corners", base.sweeps.Cells(),
+  par_for(
+      "Distribute mass to rezone corners", base.sweeps.kb, base.sweeps.jb, base.sweeps.ib,
       KOKKOS_LAMBDA(int k, int j, int i) {
         const CornerIndex::Indices cell{k, j, i};
         const Real rho = density(k, j, i);
@@ -546,9 +551,9 @@ void GatherWeights(const BlockRezone &base, CornerRezone &corners) {
       Array("rezone nodal weights", 3, nodes.GetDim(3), nodes.GetDim(2), nodes.GetDim(1));
   for (bool nodal : {false, true}) {
     const auto weights = nodal ? corners.node_weights : corners.cell_weights;
-    Kokkos::parallel_for(
-        "Gather rezone corner weights", BaseElements(base.sweeps, nodal),
-        KOKKOS_LAMBDA(int k, int j, int i) {
+    const auto [kb, jb, ib] = BaseElements(base.sweeps, nodal);
+    par_for(
+        "Gather rezone corner weights", kb, jb, ib, KOKKOS_LAMBDA(int k, int j, int i) {
           Real v0 = 0, v1 = 0, m1 = 0;
           map.ForEachCorner({k, j, i}, nodal, [&](int fk, int fj, int fi) {
             v0 += old_volume(fk, fj, fi);
@@ -572,8 +577,8 @@ Array ExpandCornerDonors(const CornerRezone &corners, const Array &values, Remap
   const auto density = corners.density;
   const Array donors("rezone corner donors", n6, n5, n4, volume.GetDim(3),
                      volume.GetDim(2), volume.GetDim(1));
-  Kokkos::parallel_for(
-      "Expand old values to rezone corners", sweeps.Cells(),
+  par_for(
+      "Expand old values to rezone corners", sweeps.kb, sweeps.jb, sweeps.ib,
       KOKKOS_LAMBDA(int k, int j, int i) {
         const auto p = nodal ? map.Node({k, j, i}) : map.Parent({k, j, i});
         Real factor = 1;
@@ -593,8 +598,9 @@ Array AdvectCornerIntegrals(const CornerRezone &corners, const Array &donors) {
   const Array integrals("rezone corner integrals", n6, n5, n4, donors.GetDim(3),
                         donors.GetDim(2), donors.GetDim(1));
   const auto sweeps = corners.sweeps;
-  Kokkos::parallel_for(
-      "Remap corner integrals", sweeps.Cells(), KOKKOS_LAMBDA(int k, int j, int i) {
+  par_for(
+      "Remap corner integrals", sweeps.kb, sweeps.jb, sweeps.ib,
+      KOKKOS_LAMBDA(int k, int j, int i) {
         const Real retained = sweeps.old_volume(k, j, i) - sweeps.Outflow(k, j, i);
         for (int l = 0; l < n6; ++l) {
           for (int m = 0; m < n5; ++m) {
@@ -619,9 +625,9 @@ Array GatherCornerField(const BlockRezone &base, const CornerRezone &corners,
   const int n6 = result.GetDim(6), n5 = result.GetDim(5), n4 = result.GetDim(4);
   const auto cell_weights = corners.cell_weights;
   const bool density = mode == RemapKind::density;
-  Kokkos::parallel_for(
-      "Gather remapped corners", BaseElements(base.sweeps, nodal),
-      KOKKOS_LAMBDA(int k, int j, int i) {
+  const auto [kb, jb, ib] = BaseElements(base.sweeps, nodal);
+  par_for(
+      "Gather remapped corners", kb, jb, ib, KOKKOS_LAMBDA(int k, int j, int i) {
         if (density) {
           result(k, j, i) = cell_weights(2, k, j, i);
           return;
@@ -643,8 +649,9 @@ void NormalizeGatheredField(const BlockRezone &base, const CornerRezone &corners
   const int n6 = values.GetDim(6), n5 = values.GetDim(5), n4 = values.GetDim(4);
   const auto weights = nodal ? corners.node_weights : corners.cell_weights;
   const int component = mode == RemapKind::mass_average ? 2 : 1;
-  Kokkos::parallel_for(
-      "Normalize remapped corner measures", BaseElements(base.sweeps, nodal),
+  const auto [kb, jb, ib] = BaseElements(base.sweeps, nodal);
+  par_for(
+      "Normalize remapped corner measures", kb, jb, ib,
       KOKKOS_LAMBDA(int k, int j, int i) {
         const Real weight = weights(component, k, j, i);
         for (int l = 0; l < n6; ++l)
@@ -737,8 +744,9 @@ bool StageCornerRemap(const Mesh &mesh, detail::RezoneExchange &exchange,
     if (!corner.saved_mass.IsAllocated() || !corner.new_mass.is_allocated()) continue;
     const auto saved = corner.saved_mass;
     const auto mass = corner.new_mass;
-    Kokkos::parallel_for(
-        "Save rezoned corner masses", corner.sweeps.Cells(),
+    par_for(
+        "Save rezoned corner masses", corner.sweeps.kb, corner.sweeps.jb,
+        corner.sweeps.ib,
         KOKKOS_LAMBDA(int k, int j, int i) { saved(k, j, i) = mass(k, j, i); });
   }
   return true;
