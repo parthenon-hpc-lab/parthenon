@@ -69,9 +69,14 @@ RestartReaderOPMD::RestartReaderOPMD(const char *filename) : filename_(filename)
   it->open();
 
   format_version_ = GetOutputFormatVersion();
-  if (format_version_ < 0) {
+  // Version 1 predates the layout attribute. Keep this fallback until support
+  // for those unversioned checkpoints is removed.
+  if (!it->containsAttribute("OutputFormatVersion")) {
     format_version_ = 1;
   }
+  PARTHENON_REQUIRE_THROWS(
+      format_version_ >= 1 && format_version_ <= OpenPMDOutput::OUTPUT_VERSION_FORMAT,
+      "Unsupported Parthenon openPMD layout version " + std::to_string(format_version_));
 }
 
 int RestartReaderOPMD::GetOutputFormatVersion() const {
@@ -224,13 +229,65 @@ void RestartReaderOPMD::ReadParams(const std::string &pkg_name, Params &p) {
   ReadAllParamsOfType<bool>(prefix, p);
 }
 
+bool RestartReaderOPMD::FieldExists(const OutputUtils::VarInfo &field, const Mesh &mesh,
+                                    const SparseInfo &sparse_info,
+                                    int sparse_index) const {
+  if (format_version_ < 3)
+    return RestartReader::FieldExists(field, mesh, sparse_info, sparse_index);
+  if (field.is_sparse) {
+    // The global allocation table tells us whether an absent sparse record is
+    // expected. If any block needs this field, ReadBlocks checks its exact path.
+    for (int block = 0; block < sparse_info.num_blocks; ++block) {
+      if (sparse_info.IsAllocated(block, sparse_index)) return true;
+    }
+    return false;
+  }
+  const int max_level = mesh.GetCurrentLevel() - mesh.GetRootLevel();
+  for (int level = 0; level <= max_level; ++level) {
+    for (const auto te : field.topological_elements) {
+      for (int i = 0; i < field.num_components; ++i) {
+        const auto [record, component] = OpenPMDUtils::GetMeshRecordAndComponentNames(
+            field, te, i, level, format_version_);
+        if (it->meshes.contains(record)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool RestartReaderOPMD::SwarmValueExists(const std::string &swarm,
+                                         const std::string &value,
+                                         const Metadata &metadata,
+                                         int num_components) const {
+  if (format_version_ < 3) {
+    return RestartReader::SwarmValueExists(swarm, value, metadata, num_components);
+  }
+  auto species = it->particles[swarm];
+  for (int i = 0; i < num_components; ++i) {
+    const auto [record, component] = OpenPMDUtils::GetParticleRecordAndComponentNames(
+        value, metadata.Shape().size(), i, num_components, metadata, format_version_);
+    if (species.contains(record) && species[record].contains(component)) return true;
+  }
+  return false;
+}
+
 void RestartReaderOPMD::ReadBlocks(const std::string &var_name, IndexRange block_range,
                                    const OutputUtils::VarInfo &vinfo,
-                                   std::vector<Real> &data_vec, Mesh *pm) const {
+                                   std::vector<Real> &data_vec, Mesh *pm,
+                                   const SparseInfo &sparse_info,
+                                   int sparse_index) const {
   int64_t comp_offset = 0; // offset data_vector to store component data
+  const bool block_local = format_version_ == 3 && vinfo.where == Metadata::None;
   for (auto &pmb : pm->block_list) {
-    // TODO(pgrete) check if we should skip the suffix for level 0
-    const auto level = pmb->loc.level() - pm->GetRootLevel();
+    if (format_version_ == 3 && vinfo.is_sparse &&
+        !sparse_info.IsAllocated(pmb->gid, sparse_index)) {
+      // Leave space for the block in the unpack buffer without reading holes in
+      // the level dataset. In v3 an entirely unallocated level has no record.
+      const auto domain = HasGhost() ? IndexDomain::entire : IndexDomain::interior;
+      comp_offset += vinfo.FillSize(domain, BlockdataIsPadded());
+      continue;
+    }
+    const auto level = block_local ? 0 : pmb->loc.level() - pm->GetRootLevel();
 
     for (const auto &te : vinfo.topological_elements) {
       int comp_idx = 0; // used in label for non-vector variables
@@ -259,11 +316,26 @@ void RestartReaderOPMD::ReadBlocks(const std::string &var_name, IndexRange block
             // Restarting from coarsened output not supported at the moment
             const int coarsening_factor = 1;
             const auto [chunk_offset, chunk_extent] =
-                OpenPMDUtils::GetChunkOffsetAndExtent(pm, pmb, te, coarsening_factor,
-                                                      DumpOutputMode::Restart);
+                block_local
+                    ? std::make_tuple(
+                          openPMD::Offset{static_cast<std::uint64_t>(pmb->gid), 0},
+                          OpenPMDUtils::GetBlockLocalExtent(vinfo))
+                    : OpenPMDUtils::GetChunkOffsetAndExtent(
+                          pm, pmb, te, coarsening_factor, DumpOutputMode::Restart);
+            const auto chunk_size =
+                std::accumulate(chunk_extent.cbegin(), chunk_extent.cend(),
+                                std::uint64_t{1}, std::multiplies<std::uint64_t>{});
+            // Legacy checkpoints used spatial extents even for block-local
+            // arrays. Reject a mismatch before reading into the unpack buffer.
+            if (!block_local && vinfo.where == Metadata::None) {
+              PARTHENON_REQUIRE_THROWS(chunk_size ==
+                                           OpenPMDUtils::GetBlockLocalExtent(vinfo)[1],
+                                       "Legacy openPMD checkpoint has incompatible "
+                                       "extents for block-local field '" +
+                                           vinfo.label + "'");
+            }
             mesh_comp.loadChunkRaw(&data_vec[comp_offset], chunk_offset, chunk_extent);
-            comp_offset += std::accumulate(chunk_extent.cbegin(), chunk_extent.cend(), 1,
-                                           std::multiplies<std::uint64_t>{});
+            comp_offset += chunk_size;
             comp_idx += 1;
           }
         }

@@ -217,7 +217,8 @@ void RestartReaderHDF5::ReadParams(const std::string &name, Params &p) {
 }
 void RestartReaderHDF5::ReadBlocks(const std::string &name, IndexRange range,
                                    const OutputUtils::VarInfo &info,
-                                   std::vector<Real> &dataVec, Mesh * /*pmesh*/) const {
+                                   std::vector<Real> &dataVec, Mesh * /*pmesh*/,
+                                   const SparseInfo &, int) const {
 #ifndef ENABLE_HDF5
   PARTHENON_FAIL("Restart functionality is not available because HDF5 is disabled");
 #else  // HDF5 enabled

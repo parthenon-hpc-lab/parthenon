@@ -369,3 +369,49 @@ When in doubt about arithmetic with FlagCollections, aggressively use
 parenthesis to enforce the order of operations you expect.
 
 Note that the unary inverse operator is **not** supported.
+
+Field units and openPMD record names
+------------------------------------
+
+Use ``Metadata::WithUnits`` when enrolling a field, sparse pool, or swarm
+value. One ``UnitSpec`` applies to every component. A list follows the
+same flattened order as the component labels. Face and edge directions
+reuse the corresponding field component's specification.
+
+``UnitSpec::Physical`` takes seven SI base exponents in length, mass, time,
+electric current, temperature, amount of substance, and luminous intensity
+order. It can also take a positive multiplier from the stored value to SI.
+For example, ``UnitSpec::Physical({1, 0, -1}, 100.)`` describes a velocity
+whose stored values are multiplied by 100 to get m/s. Without an explicit
+multiplier, Parthenon computes it from the base scales supplied by the
+application. Use ``packages.SetUnitSystem(UnitSystem::SI())`` when values
+are already in SI, or construct ``UnitSystem`` with known SI units per code
+unit in the same seven-base order. Omitted base scales are unknown.
+
+Once any resolved component declares a physical unit, every enrolled
+component must declare units or explicitly use ``UnitSpec::Ignore()``.
+This check runs during package resolution, even for fields excluded from
+output or sparse fields that have no allocated blocks. ``Ignore`` keeps the
+legacy field-unit defaults, whereas ``UnitSpec::Physical({})`` describes a
+physical quantity with zero exponents.
+
+In openPMD layout version 3, a packed field can group components of a single
+physical quantity using ``WithOutputComponents``. Each entry supplies the
+record suffix and the name within that record. An empty entry in an explicit
+list uses the default scalar name. Choose names independently of the unit
+system so a restart can reconstruct the same layout. Components in a shared
+record must have the same dimensions and agree on whether to use ``Ignore``.
+For example, the following registers two vector components and a scalar.
+
+.. code:: cpp
+
+   using parthenon::UnitSpec;
+   const auto velocity = UnitSpec::Physical({1, 0, -1});
+   const auto metadata = parthenon::Metadata(
+       {parthenon::Metadata::Cell}, {3}, {"vx", "vy", "flag"});
+   pkg->AddField("state", metadata
+       .WithOutputComponents({{"velocity", "x"}, {"velocity", "y"}, {}})
+       .WithUnits({velocity, velocity, UnitSpec::Ignore()}));
+
+At level zero these records are ``state_velocity/x``, ``state_velocity/y``,
+and the scalar ``state_flag``.

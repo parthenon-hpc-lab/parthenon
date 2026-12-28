@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "basic_types.hpp"
+#include "interface/units.hpp"
 #include "prolong_restrict/pr_ops.hpp"
 #include "prolong_restrict/prolong_restrict.hpp"
 #include "utils/error_checking.hpp"
@@ -608,6 +609,25 @@ class Metadata {
     return component_labels_;
   }
 
+  // Names relative to the field's output name. An empty component denotes a scalar
+  // record. In an explicit list, an empty pair uses the default scalar name.
+  struct OutputComponent {
+    std::string record_suffix;
+    std::string component;
+  };
+
+  Metadata WithUnits(UnitSpec units) const { return WithUnits(std::vector{units}); }
+  Metadata WithUnits(std::vector<UnitSpec> units) const;
+  Metadata WithOutputComponents(std::vector<OutputComponent> components) const;
+  const std::vector<UnitSpec> &GetUnits() const { return units_; }
+  const std::vector<OutputComponent> &GetOutputComponents() const {
+    return output_components_;
+  }
+  OutputComponent GetOutputComponent(int index, int count) const;
+  const UnitSpec *GetUnit(int index) const {
+    return units_.empty() ? nullptr : &units_[units_.size() == 1 ? 0 : index];
+  }
+
   void SetSparseLabel(const std::optional<std::string> &sparse_label) {
     sparse_label_ = sparse_label;
   }
@@ -620,11 +640,18 @@ class Metadata {
   std::size_t InitialSwarmPoolReservation() const noexcept { return swarm_nmax_pool_; }
 
  private:
+  friend class StateDescriptor;
+  int OutputComponentCount() const;
+  void ValidateOutputMetadata(const std::string &label) const;
+  void ResolveUnits(const std::optional<UnitSystem> &system, const std::string &label);
+
   /// the attribute flags that are set for the class
   refinement::RefinementFunctions_t refinement_funcs_;
   std::vector<bool> bits_;
   std::vector<int> shape_ = {1};
   std::vector<std::string> component_labels_ = {};
+  std::vector<UnitSpec> units_;
+  std::vector<OutputComponent> output_components_;
   std::string associated_ = "";
   std::string flux_var_ = "";
   std::optional<std::string> sparse_label_ = std::nullopt;

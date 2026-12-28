@@ -65,7 +65,13 @@ class RestartReaderOPMD : public RestartReader {
   // fills internal data for given pointer
   void ReadBlocks(const std::string &name, IndexRange range,
                   const OutputUtils::VarInfo &info, std::vector<Real> &dataVec,
-                  Mesh *pmesh) const override;
+                  Mesh *pmesh, const SparseInfo &sparse_info,
+                  int sparse_index) const override;
+
+  bool FieldExists(const OutputUtils::VarInfo &field, const Mesh &mesh,
+                   const SparseInfo &sparse_info, int sparse_index) const override;
+  bool SwarmValueExists(const std::string &swarm, const std::string &value,
+                        const Metadata &metadata, int num_components) const override;
 
   //  The PackOrUnpack logic requires knowledge of how data is stored and being read into
   //  the buffer. OpenPMD is dense (i.e., a face centered field has dims
@@ -94,9 +100,15 @@ class RestartReaderOPMD : public RestartReader {
 
     for (auto n = 0; n < ncomp; n++) {
       auto [particle_record, particle_record_component] =
-          OpenPMDUtils::GetParticleRecordAndComponentNames(varname, rank, n);
+          OpenPMDUtils::GetParticleRecordAndComponentNames(varname, rank, n, ncomp, m,
+                                                           format_version_);
+      PARTHENON_REQUIRE_THROWS(
+          swm.contains(particle_record) &&
+              swm[particle_record].contains(particle_record_component),
+          "Missing particle data for '" + swarmname + "/" + varname + "' component " +
+              std::to_string(n));
       openPMD::RecordComponent rc = swm[particle_record][particle_record_component];
-      rc.loadChunkRaw(&data_vec[n * count], {offset}, {count});
+      if (count > 0) rc.loadChunkRaw(&data_vec[n * count], {offset}, {count});
     }
 
     // Now actually read the registered chunks form disk
@@ -154,6 +166,7 @@ class RestartReaderOPMD : public RestartReader {
   [[nodiscard]] bool VariableExists(const std::string &name, const DataType data_type,
                                     const std::string swarmvarname = "") const override {
     if (data_type == DataType::Field) {
+      // Compatibility probe for v1/v2. Version 3 uses the explicit field mapping.
       // Given that MeshRecord labels also carry information about the topological element
       // and level, we just check for the prefix (this silently assumes that if one
       // matching record is found, then the variable exists on all levels/for all
@@ -171,7 +184,8 @@ class RestartReaderOPMD : public RestartReader {
     } else if (data_type == DataType::SwarmVar) {
       // rank = 0, and component index = 0 because we just care about the record name
       auto [particle_record, particle_record_component] =
-          OpenPMDUtils::GetParticleRecordAndComponentNames(swarmvarname, 0, 0);
+          OpenPMDUtils::GetParticleRecordAndComponentNames(swarmvarname, 0, 0, 1, {},
+                                                           format_version_);
       return it->particles[name].contains(particle_record);
     }
     return false;

@@ -13,13 +13,7 @@ import numpy as np
 sys.dont_write_bytecode = True
 
 
-# The test case uses an AMR simulation (with blocks being created and destroyed) as basline.
-# The initial run will run to completion (writing hdf5 rst and opmd output with the same cadence).
-# Then the simulation is restarted from the first, non-initial condition opmd output and again run to completion.
-# Finally, the simulation is restarted again but using the hdf5 output generated from the previous restart.
-# For testing all resulting pmd snapshots are compared against each other at the same simulation time.
-# If they agree, restarting from opmd works and also the info contained in the opmd restart matches
-# the info in the hdf5 rst files (and vice versa).
+# Compare one AMR run with restarts through HDF5 and through both openPMD layouts.
 class TestCase(utils.test_case.TestCaseAbs):
     def Prepare(self, parameters, step):
         # enable coverage testing on pass where restart
@@ -46,6 +40,18 @@ class TestCase(utils.test_case.TestCaseAbs):
                 "parthenon/output1/file_type=openpmd",
                 "parthenon/job/problem_id=bronze",
             ]
+        elif step in (4, 5):
+            source = "gold.out2.00001.bp" if step == 4 else "gold.out1.00001.bp"
+            name = "from_v2" if step == 4 else "from_v3"
+            parameters.driver_cmd_line_args = [
+                "-r",
+                source,
+                f"parthenon/job/problem_id={name}",
+            ]
+            if step == 5:
+                parameters.driver_cmd_line_args.append(
+                    "Advection/test_output_mass_si=6.0"
+                )
 
         return parameters
 
@@ -166,5 +172,63 @@ class TestCase(utils.test_case.TestCaseAbs):
         # compare snaps between initial run and the one restarted twice (once hdf5 and opmd)
         success &= compare_files(3, "gold", "bronze")
         success &= compare_files(4, "gold", "bronze")
+        success &= compare_files(4, "gold", "from_v2")
+        success &= compare_files(4, "gold", "from_v3")
+
+        # Both layouts advertise openPMD 1.1. Compare their raw chunks using
+        # the logical component names of this test's packed advected field.
+        v3 = opmd.Series("gold.out1.%T.bp", opmd.Access.read_only)
+        v2 = opmd.Series("gold.out2.%T.bp", opmd.Access.read_only)
+        try:
+            assert v3.openPMD == v2.openPMD == "1.1.0"
+            modern, legacy = v3.iterations[4], v2.iterations[4]
+            assert modern.get_attribute("OutputFormatVersion") == 3
+            assert legacy.get_attribute("OutputFormatVersion") == 2
+            assert modern.time_unit_SI == 4.0
+            matched = set()
+            for name, record in legacy.meshes.items():
+                field, level = name.rsplit("_lvl", 1)
+                for component, old in record.items():
+                    path = f"{field}_{component}"
+                    if level != "0":
+                        path += f"_lvl{level}"
+                    matched.add(path)
+                    new = modern.meshes[path][opmd.Mesh_Record_Component.SCALAR]
+                    assert new.shape == old.shape
+                    assert old.unit_SI == 1.0
+                    if component == "0_0":
+                        assert list(modern.meshes[path].unit_dimension) == [
+                            -3,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ]
+                        assert new.unit_SI == 3.0 / 8.0
+                    else:
+                        assert new.unit_SI == 1.0
+                    assert modern.meshes[path].grid_unit_SI == 2.0
+                    for chunk in old.available_chunks():
+                        a = old.load_chunk(chunk.offset, chunk.extent)
+                        b = new.load_chunk(chunk.offset, chunk.extent)
+                        v2.flush()
+                        v3.flush()
+                        np.testing.assert_array_equal(a, b)
+            assert matched == set(modern.meshes)
+        finally:
+            v2.close()
+            v3.close()
+
+        restarted = opmd.Series("from_v3.out1.%T.bp", opmd.Access.read_only)
+        try:
+            for name, record in restarted.iterations[4].meshes.items():
+                if name.startswith("advected_0_0"):
+                    assert (
+                        record[opmd.Mesh_Record_Component.SCALAR].unit_SI == 6.0 / 8.0
+                    )
+        finally:
+            restarted.close()
 
         return success

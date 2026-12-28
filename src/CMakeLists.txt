@@ -153,6 +153,7 @@ add_library(parthenon
   interface/meshblock_data.hpp
   interface/metadata.cpp
   interface/metadata.hpp
+  interface/units.hpp
   interface/packages.hpp
   interface/params.cpp
   interface/params.hpp

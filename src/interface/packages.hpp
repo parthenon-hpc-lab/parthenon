@@ -15,11 +15,14 @@
 #define INTERFACE_PACKAGES_HPP_
 
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "basic_types.hpp"
+#include "interface/units.hpp"
 #include "utils/callbacks.hpp"
 #include "utils/error_checking.hpp"
 
@@ -29,6 +32,8 @@ class Packages_t {
  public:
   Packages_t() = default;
   void Add(const std::shared_ptr<StateDescriptor> &package);
+  void SetUnitSystem(UnitSystem system) { units_ = std::move(system); }
+  const std::optional<UnitSystem> &GetUnitSystem() const { return units_; }
 
   std::shared_ptr<StateDescriptor> const &Get(const std::string &name) const {
     return packages_.at(name);
@@ -109,6 +114,7 @@ class Packages_t {
   }
 
  private:
+  std::optional<UnitSystem> units_;
   Dictionary<std::shared_ptr<StateDescriptor>> packages_;
   // A map from category of meshdata subset requirements to state
   // descriptors containing subsets of that category. Makes it easy to

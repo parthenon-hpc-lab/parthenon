@@ -76,6 +76,7 @@ struct VarInfo {
   int ntop_elems;
   // whether or not topological element matters.
   bool element_matters;
+  Metadata output_metadata;
 
   Triple_t<int> GetPaddedNumKJI(const IndexDomain domain) const;
   Triple_t<IndexRange> GetPaddedBoundsKJI(const IndexDomain domain) const;
@@ -156,8 +157,8 @@ struct VarInfo {
         is_sparse(is_sparse), is_vector(is_vector),
         is_coordinate_field(metadata.IsCoordinateField()), cellbounds(cellbounds),
         sparse_label(sparse_label), topological_elements(topological_elements),
-        ntop_elems(topological_elements.size()), element_matters(ntop_elems > 1), nx_(nx),
-        rnx_(nx_.rbegin(), nx_.rend()) {
+        ntop_elems(topological_elements.size()), element_matters(ntop_elems > 1),
+        output_metadata(std::move(metadata)), nx_(nx), rnx_(nx_.rbegin(), nx_.rend()) {
     if (num_components <= 0) {
       std::stringstream msg;
       msg << "### ERROR: Got variable " << label << " with " << num_components
@@ -216,11 +217,13 @@ struct SwarmVarInfo {
   int nvar, tensor_rank;
   bool vector;
   std::string swtype; // string for xdmf. "Int", "UInt" or "Float"
+  Metadata output_metadata;
   SwarmVarInfo() = default;
   SwarmVarInfo(int n6, int n5, int n4, int n3, int n2, int rank,
-               const std::string &swtype, bool vector)
+               const std::string &swtype, bool vector, Metadata metadata = {})
       : n({n2, n3, n4, n5, n6}), nvar(n6 * n5 * n4 * n3 * n2), tensor_rank(rank),
-        vector((tensor_rank == 1) && (nvar == 3) && vector), swtype(swtype) {}
+        vector((tensor_rank == 1) && (nvar == 3) && vector), swtype(swtype),
+        output_metadata(std::move(metadata)) {}
   int GetN(int d) const {
     PARTHENON_DEBUG_REQUIRE_THROWS(1 < d && d <= 6, "allowed dim");
     return n[d - 2];
@@ -262,8 +265,9 @@ struct SwarmInfo {
     } else if (std::is_same<T, Real>::value) {
       t = "Float";
     }
-    var_info[varname] = SwarmVarInfo(var->GetDim(6), var->GetDim(5), var->GetDim(4),
-                                     var->GetDim(3), var->GetDim(2), rank, t, vector);
+    var_info[varname] =
+        SwarmVarInfo(var->GetDim(6), var->GetDim(5), var->GetDim(4), var->GetDim(3),
+                     var->GetDim(2), rank, t, vector, std::move(m));
   }
   // Copies swarmvar to host in prep for output
   template <typename T>
@@ -346,7 +350,8 @@ void PackOrUnpackVar(const VarInfo &info, bool do_ghosts, bool is_padded, idx_t 
   // TODO(JMM): Should I hide this inside VarInfo?
   auto [kb, jb, ib] = info.GetPaddedBoundsKJI(domain);
   // Adjust padded indices for variables not tied to the mesh
-  if (info.where == MetadataFlag({Metadata::None})) {
+  const bool block_local = info.where == Metadata::None;
+  if (block_local) {
     kb.s = 0;
     kb.e = std::max(0, shape[4] - 1);
     jb.s = 0;
@@ -356,7 +361,7 @@ void PackOrUnpackVar(const VarInfo &info, bool do_ghosts, bool is_padded, idx_t 
   }
   for (int topo = 0; topo < shape[0]; ++topo) {
     // Adjust padded indices for variables not written with padding
-    if (!is_padded) {
+    if (!is_padded && !block_local) {
       kb = info.cellbounds.GetBoundsK(domain, info.topological_elements.at(topo));
       jb = info.cellbounds.GetBoundsJ(domain, info.topological_elements.at(topo));
       ib = info.cellbounds.GetBoundsI(domain, info.topological_elements.at(topo));

@@ -119,6 +119,90 @@ TEST_CASE("Test Add/Get in Packages_t", "[Packages_t]") {
   }
 }
 
+TEST_CASE("Resolve field and swarm units at enrollment", "[StateDescriptor][units]") {
+  using parthenon::UnitSpec;
+  using parthenon::UnitSystem;
+  Packages_t packages;
+  auto pkg = std::make_shared<StateDescriptor>("fields");
+  packages.Add(pkg);
+  const Metadata scalar({Metadata::Cell});
+
+  SECTION("Legacy fields can be enrolled without units") {
+    packages.SetUnitSystem(UnitSystem::SI());
+    pkg->AddField("legacy", scalar);
+    REQUIRE_FALSE(ResolvePackages(packages)->HasPhysicalUnits());
+  }
+
+  SECTION("Resolve scales and keep record grouping independent of units") {
+    packages.SetUnitSystem(UnitSystem({4., 3., 2.}));
+    auto packed =
+        Metadata({Metadata::Cell, Metadata::Private}, {3}, {"a", "b", "c"})
+            .WithOutputComponents({{"velocity", "x"}, {"velocity", "y"}, {}})
+            .WithUnits({UnitSpec::Physical({1, 0, -1}),
+                        UnitSpec::Physical({1, 0, -1}, 0.125), UnitSpec::Ignore()});
+    pkg->AddField("packed", packed);
+    pkg->AddField("root", scalar.WithUnits(UnitSpec::Physical({0.5})));
+    pkg->AddField("dimensionless", scalar.WithUnits(UnitSpec::Physical({})));
+    pkg->AddSwarm("particles", Metadata({Metadata::Swarm}));
+    pkg->AddSwarmValue(
+        "interval", "particles",
+        Metadata({Metadata::Real}).WithUnits(UnitSpec::Physical({0, 0, 1})));
+    const auto resolved = ResolvePackages(packages);
+    REQUIRE(resolved->HasPhysicalUnits());
+    const auto &field = resolved->GetFieldMetadata("fields::packed");
+    CHECK_EQ(field.GetOutputComponent(1, 3).record_suffix, "velocity");
+    CHECK_EQ(field.GetOutputComponent(2, 3).record_suffixr "c");
+    CHECK(*field.GetUnit(0)->unit_si == 2.);
+    CHECK(*field.GetUnit(1)->unit_si == 0.125);
+    CHECK_FALSE(field.GetUnit(2)->dimensions);
+    CHECK(*resolved->GetFieldMetadata("root").GetUnit(0)->unit_si == 2.);
+    CHECK(*resolved->GetFieldMetadata("dimensionless").GetUnit(0)->unit_si == 1.);
+    CHECK(*resolved->AllSwarmValues("particles").at("interval").GetUnit(0)->unit_si ==
+          2.);
+  }
+
+  SECTION("A sparse ID can inherit units without allocating any data") {
+    packages.SetUnitSystem(UnitSystem::SI());
+    pkg->AddSparsePool("sparse",
+                       Metadata({Metadata::Cell, Metadata::Sparse})
+                           .WithUnits(UnitSpec::Physical({0, 1})),
+                       std::vector<int>{7});
+    const auto resolved = ResolvePackages(packages);
+    CHECK(*resolved->FieldMetadata("sparse", 7).GetUnit(0)->unit_si == 1.);
+  }
+
+  SECTION("Every resolved field needs a decision once units are used") {
+    pkg->AddField("pressure", scalar.WithUnits(UnitSpec::Physical({-1, 1, -2}, 2.)));
+    auto other = std::make_shared<StateDescriptor>("other");
+    other->AddField("unselected", scalar);
+    packages.Add(other);
+    REQUIRE_THROWS_WITH(ResolvePackages(packages),
+                        Catch::Contains("Missing units for unselected"));
+  }
+
+  SECTION("A missing scale or mixed record fails during enrollment") {
+    pkg->AddField("missing_scale", scalar.WithUnits(UnitSpec::Physical({0, 0, 0, 1})));
+    packages.SetUnitSystem(UnitSystem({1., 1., 1.}));
+    REQUIRE_THROWS_WITH(ResolvePackages(packages),
+                        Catch::Contains("Missing SI base scale"));
+  }
+
+  SECTION("A shared record cannot mix ignored and physical units") {
+    pkg->AddField("velocity",
+                  Metadata({Metadata::Cell, Metadata::Vector}, std::vector<int>{3})
+                      .WithUnits({UnitSpec::Ignore(), UnitSpec::Physical({}),
+                                  UnitSpec::Physical({})}));
+    REQUIRE_THROWS_WITH(ResolvePackages(packages), Catch::Contains("Incompatible units"));
+  }
+
+  SECTION("Invalid factors and component counts are rejected at AddField") {
+    REQUIRE_THROWS(
+        pkg->AddField("bad_scale", scalar.WithUnits(UnitSpec::Physical({}, -1.))));
+    REQUIRE_THROWS(pkg->AddField(
+        "bad_count", scalar.WithUnits({UnitSpec::Ignore(), UnitSpec::Ignore()})));
+  }
+}
+
 TEST_CASE("Test mesh data subset registration in StateDescriptor",
           "[StateDescriptor][MeshDataSubset]") {
   StateDescriptor state("package");

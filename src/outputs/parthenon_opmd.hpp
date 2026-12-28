@@ -70,6 +70,10 @@ GetChunkOffsetAndExtent(Mesh *pm, std::shared_ptr<MeshBlock> pmb,
                         const TopologicalElement te, const int coarsening_factor,
                         const DumpOutputMode outupt_type);
 
+// Non-spatial checkpoint data has one row per global mesh block. The row is
+// the contiguous slice of the variable associated with one record component.
+openPMD::Extent GetBlockLocalExtent(const OutputUtils::VarInfo &vinfo);
+
 // Construct OpenPMD Particle "record" name and component identifier.
 // - vname is the variable name
 // - rank is the variable rank (i.e., 0 is scalar etc)
@@ -77,7 +81,8 @@ GetChunkOffsetAndExtent(Mesh *pm, std::shared_ptr<MeshBlock> pmb,
 // the typical v,u,t indices.
 std::tuple<std::string, std::string>
 GetParticleRecordAndComponentNames(const std::string &vname, const int rank,
-                                   const int flat_comp_idx);
+                                   const int flat_comp_idx, const int num_components,
+                                   const Metadata &metadata, const int format_version);
 
 } // namespace OpenPMDUtils
 } // namespace parthenon

@@ -170,11 +170,11 @@ class OpenPMDOutput : public OutputType {
   void WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *tm,
                            const SignalHandler::OutputSignal signal);
 
-  // Version 1: Original format — each component creates a separate record with the
-  //            component label embedded in the record name (e.g., "v_v_vx_lvl0/x").
-  // Version 2: Standard-compliant — all components share one record, distinguished only
-  //            by their component name within the sub-group (e.g., "v_lvl0/x").
-  static constexpr int OUTPUT_VERSION_FORMAT = 2;
+  // Parthenon layout version, independent of the openPMD standard version.
+  // Legacy v1 writes a record per component. Legacy v2 shares a record per field
+  // and always suffixes the level. Retain both for old checkpoints and consumers.
+  // v3 writes a record per physical quantity and uses an implicit level zero.
+  static constexpr int OUTPUT_VERSION_FORMAT = 3;
 
  private:
   //  path to file containing config passed to backend

@@ -72,6 +72,8 @@ MakeSparseVarMetadataImpl(Metadata *in, const std::vector<int> &shape,
       component_labels.size() > 0 ? component_labels : in->getComponentLabels(),
       in->getAssociated(), in->GetRefinementFunctions(),
       flx_metadata->GetRefinementFunctions());
+  *this_metadata = this_metadata->WithUnits(in->GetUnits())
+                       .WithOutputComponents(in->GetOutputComponents());
 
   this_metadata->SetSparseThresholds(in->GetAllocationThreshold(),
                                      in->GetDeallocationThreshold(),

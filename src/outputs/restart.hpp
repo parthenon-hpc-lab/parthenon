@@ -106,7 +106,8 @@ class RestartReader {
   // fills internal data for given pointer
   virtual void ReadBlocks(const std::string &name, IndexRange range,
                           const OutputUtils::VarInfo &info, std::vector<Real> &dataVec,
-                          Mesh *pmesh) const = 0;
+                          Mesh *pmesh, const SparseInfo &sparse_info,
+                          int sparse_index) const = 0;
 
   //  The PackOrUnpack logic requires knowledge of how data is stored and being read into
   //  the buffer. For HDF5 data is padded if needed (i.e., a face centered field has tims
@@ -140,6 +141,16 @@ class RestartReader {
   [[nodiscard]] virtual bool
   VariableExists(const std::string &name, const DataType data_type,
                  const std::string swarmvarname = "") const = 0;
+
+  virtual bool FieldExists(const OutputUtils::VarInfo &field, const Mesh &,
+                           const SparseInfo &, int) const {
+    return VariableExists(field.label, DataType::Field);
+  }
+
+  virtual bool SwarmValueExists(const std::string &swarm, const std::string &value,
+                                const Metadata &, int) const {
+    return VariableExists(swarm, DataType::SwarmVar, value);
+  }
 
   // closes out the restart file
   // perhaps belongs in a destructor?

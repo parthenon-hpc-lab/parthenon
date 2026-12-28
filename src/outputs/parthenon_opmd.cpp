@@ -19,6 +19,7 @@
 // This file was made in part with generative AI.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,8 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -83,6 +86,30 @@ static std::string SanitizeName(std::string name) {
   return name;
 }
 
+static std::string GetRecordName(const std::string &base,
+                                 const Metadata::OutputComponent &component) {
+  return component.record_suffix.empty() ? base : base + "_" + component.record_suffix;
+}
+
+static std::string GetComponentName(const Metadata::OutputComponent &component) {
+  return component.component.empty() ? openPMD::RecordComponent::SCALAR
+                                     : SanitizeName(component.component);
+}
+
+// openPMD 1.1 uses one dimension per record and one conversion per component.
+// Keep the values in code units, including in checkpoints.
+// https://github.com/openPMD/openPMD-standard/blob/1.1.0/STANDARD.md#unit-systems-and-dimensionality
+template <typename Record>
+void SetUnitDimension(Record &record, const UnitDimensions &dimensions) {
+  using D = openPMD::UnitDimension;
+  constexpr std::array axes{D::L, D::M, D::T, D::I, D::theta, D::N, D::J};
+  std::map<D, double> result;
+  for (std::size_t i = 0; i < axes.size(); ++i) {
+    result.emplace(axes[i], dimensions[i]);
+  }
+  record.setUnitDimension(result);
+}
+
 template <typename T>
   requires(KokkosView<T>)
 auto GetFlatHostVecFromView(T view) {
@@ -128,6 +155,13 @@ void WriteAllParamsOfType(const Params &params, const std::string &prefix,
         auto [rank_and_dims, host_vec] = GetFlatHostVecFromView(view);
         it->setAttribute(full_path + ".rankdims", rank_and_dims);
         it->setAttribute(full_path, host_vec);
+      } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
+        const auto &values = params.Get<T>(key);
+        // BP5 can write an empty string array that the openPMD API cannot read.
+        // Empty non-restart state is reconstructed from the saved input.
+        if (!values.empty() || params.GetMutability(key) == Params::Mutability::Restart) {
+          it->setAttribute(full_path, values);
+        }
       } else {
         it->setAttribute(full_path, params.Get<T>(key));
       }
@@ -168,7 +202,8 @@ void WriteAllParams(const Params &params, const std::string &pkg_name,
 
 template <typename T>
 void WriteSwarmVar(const SwarmInfo &swinfo, openPMD::ParticleSpecies swm,
-                   openPMD::Iteration it) {
+                   openPMD::Iteration it, int format_version,
+                   std::optional<double> length_si) {
   auto &vars_of_type_T = std::get<SwarmInfo::MapToVarVec<T>>(swinfo.vars);
   for (const auto &[vname, swmvarvec] : vars_of_type_T) {
     const auto &vinfo = swinfo.var_info.at(vname);
@@ -181,10 +216,23 @@ void WriteSwarmVar(const SwarmInfo &swinfo, openPMD::ParticleSpecies swm,
     // particle variables should be a multi-D `dataset` (if possible)
     for (auto n = 0; n < vinfo.nvar; n++) {
       auto [particle_record, particle_record_component] =
-          OpenPMDUtils::GetParticleRecordAndComponentNames(vname, vinfo.tensor_rank, n);
+          GetParticleRecordAndComponentNames(vname, vinfo.tensor_rank, n, vinfo.nvar,
+                                             vinfo.output_metadata, format_version);
 
-      openPMD::RecordComponent rc = swm[particle_record][particle_record_component];
+      const bool new_record = !swm.contains(particle_record);
+      auto record = swm[particle_record];
+      openPMD::RecordComponent rc = record[particle_record_component];
       rc.resetDataset(dataset);
+      if (format_version == 3) {
+        if (particle_record == "position" && length_si) {
+          if (new_record) SetUnitDimension(record, {1.});
+          rc.setUnitSI(*length_si);
+        } else if (const auto *unit = vinfo.output_metadata.GetUnit(n);
+                   unit && unit->dimensions) {
+          if (new_record) SetUnitDimension(record, *unit->dimensions);
+          rc.setUnitSI(unit->unit_si.value());
+        }
+      }
       // only write if there's sth to write (otherwise the host_data nullptr is caught)
       if (swinfo.count_on_rank != 0) {
         rc.storeChunkRaw(&host_data[n * swinfo.count_on_rank], {swinfo.global_offset},
@@ -193,9 +241,15 @@ void WriteSwarmVar(const SwarmInfo &swinfo, openPMD::ParticleSpecies swm,
 
       // if positional, add offsets
       if (particle_record == "position") {
-        auto rc_offset = swm["positionOffset"][particle_record_component];
+        const bool new_offset_record = !swm.contains("positionOffset");
+        auto offsets = swm["positionOffset"];
+        auto rc_offset = offsets[particle_record_component];
         rc_offset.resetDataset(dataset);
         rc_offset.makeConstant(0.0);
+        if (format_version == 3 && length_si) {
+          if (new_offset_record) SetUnitDimension(offsets, {1.});
+          rc_offset.setUnitSI(*length_si);
+        }
       }
     }
     // Flush because the host buffer is temporary
@@ -205,7 +259,8 @@ void WriteSwarmVar(const SwarmInfo &swinfo, openPMD::ParticleSpecies swm,
 
 std::tuple<std::string, std::string>
 GetParticleRecordAndComponentNames(const std::string &vname, const int rank,
-                                   const int flat_comp_idx) {
+                                   const int flat_comp_idx, const int num_components,
+                                   const Metadata &metadata, const int format_version) {
   std::string particle_record;
   std::string particle_record_component;
 
@@ -219,10 +274,22 @@ GetParticleRecordAndComponentNames(const std::string &vname, const int rank,
   } else if (vname == swarm_position::z::name()) {
     particle_record = "position";
     particle_record_component = "z";
-  } else if (vname == swarm_position::id::name()) {
+  } else if (vname == swarm_position::id::name() ||
+             (format_version == 3 && vname == "id" && num_components == 1)) {
+    // Swarms can disable persistent IDs and explicitly enroll their own "id".
     particle_record = "id";
     particle_record_component = openPMD::MeshRecordComponent::SCALAR;
+  } else if (format_version == 3) {
+    const auto component = metadata.GetOutputComponent(flat_comp_idx, num_components);
+    particle_record = SanitizeName(GetRecordName(vname, component));
+    particle_record_component = GetComponentName(component);
+    PARTHENON_REQUIRE_THROWS(
+        particle_record != "position" && particle_record != "positionOffset" &&
+            particle_record != "id",
+        "Reserved openPMD particle record name '" + particle_record + "'");
   } else {
+    // Compatibility with v1/v2 checkpoints and scripts: one record per swarm
+    // value, with numeric components for any nonzero tensor rank.
     particle_record = vname;
     particle_record_component =
         rank == 0 ? openPMD::MeshRecordComponent::SCALAR : std::to_string(flat_comp_idx);
@@ -264,9 +331,28 @@ GetMeshRecordAndComponentNames(const VarInfo &vinfo, const TopologicalElement te
   std::string mesh_record_name;
   std::string comp_name;
 
-  if (format_version >= 2) {
-    // Standard-compliant: one shared record per variable+te+level, components
-    // distinguished only by sub-group name.
+  if (format_version == 3) {
+    const auto component =
+        vinfo.output_metadata.GetOutputComponent(comp_idx, vinfo.num_components);
+    mesh_record_name = GetRecordName(vinfo.GetBaseName(), component);
+    if (!te_str.empty()) mesh_record_name += "_" + te_str.substr(0, te_str.size() - 1);
+    mesh_record_name = SanitizeName(std::move(mesh_record_name));
+    // Follow the proposed PatchBasedMeshRefinement naming convention. Level 0
+    // is implicit. This is still a base openPMD 1.1 file, with no extension claim.
+    // https://github.com/openPMD/openPMD-standard/pull/252
+    const auto suffix = mesh_record_name.rfind("_lvl");
+    const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    PARTHENON_REQUIRE_THROWS(
+        suffix == std::string::npos || suffix + 4 == mesh_record_name.size() ||
+            !std::all_of(mesh_record_name.begin() + suffix + 4, mesh_record_name.end(),
+                         is_digit),
+        "OpenPMD record name '" + mesh_record_name + "' ends with a reserved AMR suffix");
+    if (level > 0) mesh_record_name += "_lvl" + std::to_string(level);
+    comp_name = GetComponentName(component);
+  } else if (format_version == 2) {
+    // Compatibility with v2 checkpoints and scripts: one record per packed
+    // field, topology and level, including the explicit _lvl0 suffix.
+    // Remove this branch with v2 restart support, after old files have migrated.
     mesh_record_name = vinfo.GetBaseName() + "_" + te_str + "lvl" + std::to_string(level);
 
     if (vinfo.is_vector && vinfo.num_components == 3) {
@@ -332,8 +418,14 @@ static void CheckMeshNameCollisions(const std::vector<VarInfo> &vars,
         const auto [record, new_record] =
             records.try_emplace(record_name, RecordOwner{var, te, i, {}});
         auto &owner = record->second;
+        const auto group = [&](int component) {
+          return var.output_metadata.GetOutputComponent(component, var.num_components)
+              .record_suffix;
+        };
         PARTHENON_REQUIRE_THROWS(
-            new_record || (format_version >= 2 && &owner.var == &var && owner.te == te),
+            new_record ||
+                (format_version >= 2 && &owner.var == &var && owner.te == te &&
+                 (format_version != 3 || group(i) == group(owner.first_component))),
             std::format("OpenPMD mesh record '{}' is shared by field '{}' (label '{}') "
                         "and field '{}' (label '{}').",
                         record_name, owner.var.label,
@@ -348,9 +440,100 @@ static void CheckMeshNameCollisions(const std::vector<VarInfo> &vars,
                         record_name, component_name,
                         var.component_labels[component->second],
                         var.component_labels[i]));
+        PARTHENON_REQUIRE_THROWS(
+            owner.components.size() == 1 ||
+                !owner.components.contains(openPMD::RecordComponent::SCALAR),
+            "OpenPMD record '" + record_name + "' mixes scalar and named components");
       }
     }
   }
+}
+
+static void CheckSwarmNameCollisions(const SwarmInfo &swarm, const std::string &name) {
+  std::map<std::string, std::pair<std::string, std::string>> records;
+  std::set<std::pair<std::string, std::string>> components;
+  for (const auto &[value, info] : swarm.var_info) {
+    for (int i = 0; i < info.nvar; ++i) {
+      const auto [record, component] = GetParticleRecordAndComponentNames(
+          value, info.tensor_rank, i, info.nvar, info.output_metadata, 3);
+      if (record == "id") {
+        const auto *unit = info.output_metadata.GetUnit(i);
+        PARTHENON_REQUIRE_THROWS(
+            !unit || !unit->dimensions ||
+                (*unit->dimensions == UnitDimensions{} && unit->unit_si == 1.),
+            "openPMD particle IDs must be dimensionless and unscaled");
+      }
+      const auto group =
+          info.output_metadata.GetOutputComponent(i, info.nvar).record_suffix;
+      const auto owner = std::make_pair(value, group);
+      const auto [first, inserted] = records.try_emplace(record, owner);
+      // The three built-in position values are the components of one record.
+      PARTHENON_REQUIRE_THROWS(inserted || first->second == owner || record == "position",
+                               "Conflicting openPMD particle record '" + name + "/" +
+                                   record + "'");
+      PARTHENON_REQUIRE_THROWS(components.emplace(record, component).second,
+                               "Duplicate openPMD particle component '" + name + "/" +
+                                   record + "/" + component + "'");
+      PARTHENON_REQUIRE_THROWS(
+          inserted || (component != openPMD::RecordComponent::SCALAR &&
+                       !components.contains({record, openPMD::RecordComponent::SCALAR})),
+          "OpenPMD particle record '" + name + "/" + record +
+              "' mixes scalar and named components");
+    }
+  }
+}
+
+openPMD::Extent GetBlockLocalExtent(const VarInfo &vinfo) {
+  return {1, vinfo.Size() / static_cast<std::size_t>(vinfo.num_components)};
+}
+
+template <typename T>
+void WriteBlockLocalField(const VarInfo &vinfo, Mesh *pm, openPMD::Iteration &it,
+                          std::vector<T> &buffer) {
+  // Metadata::None arrays are indexed by global block ID and local array index.
+  // They occupy no cells in the spatial AMR mesh. Reading them with cell bounds
+  // can access beyond the allocation, as for AthenaPK's per-block tracer IDs.
+  const auto extent = GetBlockLocalExtent(vinfo);
+  const openPMD::Extent shape{static_cast<std::uint64_t>(pm->nbtotal), extent[1]};
+  const auto row_size = vinfo.Size();
+  std::vector<openPMD::MeshRecordComponent> components;
+  components.reserve(vinfo.num_components);
+  for (int i = 0; i < vinfo.num_components; ++i) {
+    const auto [name, component] =
+        GetMeshRecordAndComponentNames(vinfo, TopologicalElement::CC, i, 0, 3);
+    const auto *unit = vinfo.output_metadata.GetUnit(i);
+    const bool new_record = !it.meshes.contains(name);
+    auto record = it.meshes[name];
+    if (new_record) {
+      record.setGeometry(openPMD::Mesh::Geometry::other);
+      record.setAxisLabels({"block", "index"});
+      record.setGridSpacing(std::vector<double>{1., 1.});
+      record.setGridGlobalOffset({0., 0.});
+      if (unit && unit->dimensions) SetUnitDimension(record, *unit->dimensions);
+    }
+    auto rc = record[component];
+    rc.resetDataset(openPMD::Dataset(openPMD::determineDatatype<T>(), shape));
+    rc.setPosition(std::vector<double>{0., 0.});
+    if (unit && unit->dimensions) rc.setUnitSI(unit->unit_si.value());
+    components.push_back(rc);
+  }
+
+  for (std::size_t b = 0; b < pm->block_list.size(); ++b) {
+    const auto &pmb = pm->block_list[b];
+    const auto var = pmb->meshblock_data.Get()->GetVarPtr(vinfo.label);
+    if (!var->IsAllocated()) continue;
+    auto data = var->data.GetHostMirrorAndCopy();
+    std::size_t index = row_size * b;
+    PackOrUnpackVar(vinfo, false, false, index,
+                    [&](auto idx, int e, int t, int u, int v, int k, int j, int i) {
+                      buffer[idx] = static_cast<T>(data(e, t, u, v, k, j, i));
+                    });
+    for (int i = 0; i < vinfo.num_components; ++i) {
+      components[i].storeChunkRaw(buffer.data() + row_size * b + extent[1] * i,
+                                  {static_cast<std::uint64_t>(pmb->gid), 0}, extent);
+    }
+  }
+  it.seriesFlush();
 }
 
 std::tuple<openPMD::Offset, openPMD::Extent>
@@ -473,7 +656,16 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
   const auto now = std::chrono::system_clock::now();
   series.setDate(std::format("{:%F %T}", now));
 
-  // TODO(someone) Handle units
+  // Parthenon's layout version does not change the openPMD base standard.
+  std::optional<double> length_si, time_si;
+  if (format_version_ == 3) {
+    series.setOpenPMD("1.1.0");
+    const auto &units = pm->packages.GetUnitSystem();
+    if (pm->resolved_packages->HasPhysicalUnits() && units) {
+      length_si = units->GetScales()[0];
+      time_si = units->GetScales()[2];
+    }
+  }
 
   // In line with existing outputs, we write one file per iteration/snapshot
   series.setIterationEncoding(openPMD::IterationEncoding::fileBased);
@@ -502,6 +694,7 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
   // only later.
   Kokkos::Profiling::pushRegion("write Attributes");
   it.setAttribute("OutputFormatVersion", format_version_);
+  if (time_si) it.setTimeUnitSI(*time_si);
 
   // First the ones required by the OpenPMD standard
   if (tm != nullptr) {
@@ -780,6 +973,20 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
   for (auto &vinfo : all_vars_info) {
     PARTHENON_INSTRUMENT_REGION("Write variable loop")
 
+    if (format_version_ == 3 && vinfo.where == Metadata::None) {
+      OpenPMDUtils::WriteBlockLocalField(vinfo, pm, it, tmp_data);
+      if (vinfo.is_sparse) {
+        const auto sparse_idx = sparse_field_idx.at(vinfo.label);
+        for (int b = 0; b < num_blocks_local; ++b) {
+          const auto var =
+              pm->block_list[b]->meshblock_data.Get()->GetVarPtr(vinfo.label);
+          sparse_allocated[b * num_sparse + sparse_idx] = var->IsAllocated();
+          sparse_dealloc_count[b * num_sparse + sparse_idx] = var->dealloc_count;
+        }
+      }
+      continue;
+    }
+
     // Reset host write bufer. Not really necessary, but doesn't hurt.
     memset(tmp_data.data(), 0, tmp_data.size() * sizeof(OutT));
     uint64_t tmp_offset = 0;
@@ -829,6 +1036,8 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
 
           const bool new_record = !it.meshes.contains(record_name);
           auto mesh_record = it.meshes[record_name];
+          const auto *unit =
+              format_version_ == 3 ? vinfo.output_metadata.GetUnit(comp_idx) : nullptr;
 
           // Set record-level attributes once (shared across all components)
           if (new_record) {
@@ -880,7 +1089,12 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
             } else {
               PARTHENON_THROW("1D output for openpmd not yet supported.");
             }
-            // TODO(pgrete) need unitDimension and timeOffset for this record?
+            // gridUnitSI is scalar in openPMD 1.1 and applies to all Cartesian
+            // axes, including the global offset. It is independent of field units.
+            if (length_si) mesh_record.setGridUnitSI(*length_si);
+            if (unit && unit->dimensions) {
+              OpenPMDUtils::SetUnitDimension(mesh_record, *unit->dimensions);
+            }
           }
 
           // Per-component setup: position and dataset (each component needs its own)
@@ -945,6 +1159,7 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
             // mesh generation should be done across all ranks prior to writing data,
             // rather than in-situ for the local blocks only
             mesh_comp.resetDataset(dataset);
+            if (unit && unit->dimensions) mesh_comp.setUnitSI(unit->unit_si.value());
           }
         }
       }
@@ -952,6 +1167,16 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
       // Now that the mesh record exists, actually write the data
       if (out_var->IsAllocated()) {
         auto &coords = pmb->coords;
+        // Legacy layouts treat these arrays as spatial records. Keep that
+        // representation where the array covers the indices being written.
+        if (vinfo.where == Metadata::None) {
+          PARTHENON_REQUIRE_THROWS(
+              out_var->GetDim(1) > bounds.GetBoundsI(IndexDomain::interior).e &&
+                  out_var->GetDim(2) > bounds.GetBoundsJ(IndexDomain::interior).e &&
+                  out_var->GetDim(3) > bounds.GetBoundsK(IndexDomain::interior).e,
+              "Block-local field '" + vinfo.label +
+                  "' requires openPMD layout version 3");
+        }
         auto out_var_h = out_var->data.GetHostMirrorAndCopy();
         for (const auto &te : vinfo.topological_elements) {
           auto ib = bounds.GetBoundsI(IndexDomain::interior, te);
@@ -966,7 +1191,7 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
             for (int u = 0; u < Nu; ++u) {
               for (int v = 0; v < Nv; ++v) {
                 const auto [record_name, comp_name] =
-                    OpenPMDUtils::GetMeshRecordAndComponentNames(vinfo, te, comp_idx,
+                    OpenPMDUtils::GetMeshRecordAndComponentNames(vinfo, te, comp_idx++,
                                                                  level, format_version_);
                 auto mesh_comp = it.meshes[record_name][comp_name];
 
@@ -998,7 +1223,6 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
 
                 mesh_comp.storeChunkRaw(&tmp_data[comp_offset], chunk_offset,
                                         chunk_extent);
-                comp_idx += 1;
               }
             }
           } // loop over components
@@ -1069,9 +1293,10 @@ void OpenPMDOutput::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *
         continue;
       }
 
-      OpenPMDUtils::WriteSwarmVar<int>(swinfo, swm, it);
-      OpenPMDUtils::WriteSwarmVar<uint64_t>(swinfo, swm, it);
-      OpenPMDUtils::WriteSwarmVar<Real>(swinfo, swm, it);
+      if (format_version_ == 3) OpenPMDUtils::CheckSwarmNameCollisions(swinfo, swname);
+      OpenPMDUtils::WriteSwarmVar<int>(swinfo, swm, it, format_version_, length_si);
+      OpenPMDUtils::WriteSwarmVar<uint64_t>(swinfo, swm, it, format_version_, length_si);
+      OpenPMDUtils::WriteSwarmVar<Real>(swinfo, swm, it, format_version_, length_si);
 
       // From the HDF5 output:
       // If swarm does not contain an "id" object, generate a sequential

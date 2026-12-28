@@ -353,8 +353,9 @@ void ParthenonManager::RestartPackages(Mesh &rm, RestartReader &resfile) {
     const auto fill_size = v_info.FillSize(theDomain, resfile.BlockdataIsPadded());
     const auto &label = v_info.label;
 
+    const int sparse_index = v_info.is_sparse ? sparse_idxs.at(label) : -1;
     auto var_missing_on_disk =
-        !resfile.VariableExists(label, RestartReader::DataType::Field);
+        !resfile.FieldExists(v_info, rm, sparse_info, sparse_index);
     if (Globals::my_rank == 0) {
       std::cout << "Var: " << label << ":" << vlen
                 << (var_missing_on_disk ? " missing on disk\n" : "\n");
@@ -366,7 +367,7 @@ void ParthenonManager::RestartPackages(Mesh &rm, RestartReader &resfile) {
     // Read relevant data from the hdf file, this works for dense and sparse variables
     // because sparse variables are currently densely written for HDF5.
     try {
-      resfile.ReadBlocks(label, myBlocks, v_info, tmp, &rm);
+      resfile.ReadBlocks(label, myBlocks, v_info, tmp, &rm, sparse_info, sparse_index);
       // Variable does exist but could not be read. So we definitely want to fail here.
     } catch (std::exception &ex) {
       std::stringstream msg;

@@ -274,6 +274,10 @@ void UserMeshWorkBeforeOutput(Mesh *mesh, ParameterInput *pin, SimTime const &) 
 
 Packages_t ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
   Packages_t packages;
+  if (pin->DoesParameterExist("Advection", "test_output_mass_si")) {
+    packages.SetUnitSystem(parthenon::UnitSystem(
+        {2., pin->GetReal("Advection", "test_output_mass_si"), 4.}));
+  }
   auto pkg = advection_package::Initialize(pin.get());
   packages.Add(pkg);
 

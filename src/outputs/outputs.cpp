@@ -451,7 +451,12 @@ Outputs::Outputs(Mesh *pm, ParameterInput *pin, ApplicationInput *papp_in, SimTi
 
       const auto format_version = pin->GetOrAddInteger(
           op.block_name, "openpmd_format_version", OpenPMDOutput::OUTPUT_VERSION_FORMAT,
-          "OpenPMD output format version (1 = legacy, 2 = standard-compliant vectors)");
+          "Parthenon openPMD layout (1 = legacy components, 2 = legacy packed fields, "
+          "3 = physical quantities and SI metadata)");
+      PARTHENON_REQUIRE_THROWS(format_version >= 1 &&
+                                   format_version <= OpenPMDOutput::OUTPUT_VERSION_FORMAT,
+                               "Unsupported Parthenon openPMD layout version " +
+                                   std::to_string(format_version));
 
       pnew_type = std::make_shared<OpenPMDOutput>(op, backend_config, coarsening_factor,
                                                   format_version);

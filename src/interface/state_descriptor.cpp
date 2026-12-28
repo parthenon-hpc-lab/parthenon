@@ -12,6 +12,7 @@
 //========================================================================================
 // This file was made in part with generative AI.
 
+#include <algorithm>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -321,6 +322,7 @@ bool StateDescriptor::AddSwarmValue(const std::string &value_name,
   if (swarmValueMetadataMap_[swarm_name].count(value_name) > 0) {
     throw std::invalid_argument("Swarm value " + value_name + " already exists!");
   }
+  newm.ValidateOutputMetadata(swarm_name + "/" + value_name);
   swarmValueMetadataMap_[swarm_name][value_name] = newm;
 
   return true;
@@ -356,6 +358,7 @@ bool StateDescriptor::AddFieldImpl_(const VarID &vid, const Metadata &m_in,
   if (FieldPresent(vid.label()) || SparseBaseNamePresent(vid.label())) {
     return false; // this field has already been added
   } else {
+    m.ValidateOutputMetadata(vid.label());
     if (m.IsSet(Metadata::WithFluxes) && m.GetFluxName() == "") {
       auto fId = VarID{internal_fluxname + internal_varname_seperator + vid.base_name,
                        vid.sparse_id};
@@ -620,8 +623,34 @@ StateDescriptor::CreateResolvedStateDescriptor(Packages_t &packages) {
   swarm_tracker.CheckOverridable(&swarm_provider);
 
   state->InvertControllerMap();
+  state->ResolveUnits(packages.GetUnitSystem());
 
   return state;
+}
+
+void StateDescriptor::ResolveUnits(const std::optional<UnitSystem> &system) {
+  const auto contains_physical_units = [](const auto &entry) {
+    return std::ranges::any_of(entry.second.GetUnits(), [](const UnitSpec &unit) {
+      return unit.dimensions.has_value();
+    });
+  };
+  has_physical_units_ =
+      std::ranges::any_of(metadataMap_, contains_physical_units) ||
+      std::ranges::any_of(swarmValueMetadataMap_, [&](const auto &swarm) {
+        return std::ranges::any_of(swarm.second, contains_physical_units);
+      });
+  if (!has_physical_units_) return;
+
+  // Check the resolved declarations before any block is allocated. Selection for
+  // a particular output stream and sparse allocation do not change this contract.
+  for (auto &[id, metadata] : metadataMap_) {
+    metadata.ResolveUnits(system, id.label());
+  }
+  for (auto &[swarm, values] : swarmValueMetadataMap_) {
+    for (auto &[name, metadata] : values) {
+      metadata.ResolveUnits(system, swarm + "/" + name);
+    }
+  }
 }
 
 // Build a list of variables in the following order

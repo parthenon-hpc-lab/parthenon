@@ -51,7 +51,7 @@ respective openPMD standard fields.
 
 Parthenon replaces characters outside ASCII letters, digits, and underscores with
 underscores in openPMD mesh record and component names. For example, ``fluid.rho``
-produces the record ``fluid_rho_lvl0`` on level 0 with the default output layout.
+produces the record ``fluid_rho`` on level 0 with the default output layout.
 Use the original field names when selecting output variables. Parthenon reports
 an error if two fields map to the same mesh record or if two components of a
 record map to the same name.
@@ -59,6 +59,48 @@ record map to the same name.
 By default, Parthenon warns at field enrollment about labels that need translation,
 even in builds without openPMD support. Configure with
 ``-DPARTHENON_WARN_NONSTANDARD_OPENPMD_NAMES=OFF`` to silence the warning.
+
+Record layout and physical units
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``openpmd_format_version = 3`` is the default Parthenon layout for analysis
+and restart output. It writes openPMD 1.1 files with one record per physical
+quantity and refinement level. For fine levels Parthenon appends ``_lvlN``
+to the record name, following the naming convention in the proposed
+`openPMD AMR extension <https://github.com/openPMD/openPMD-standard/pull/252>`__.
+Level zero has no suffix. Readers can use the BP5 chunk extents to find the
+written regions of each level. Reconstructing the hierarchy requires an
+AMR-aware reader.
+
+Block-local arrays enrolled with ``Metadata::None`` use a separate record
+indexed by block ID and array index in layout version 3. Checkpoints use
+these indices to restore arrays such as AthenaPK's per-block tracer state.
+
+Fields with registered units use the standard openPMD ``unitDimension`` on
+the record and ``unitSI`` on each component. The stored field arrays remain
+in code units. Readers obtain physical values by multiplying the arrays by
+``unitSI`` and can similarly use ``gridUnitSI`` and ``timeUnitSI`` for
+coordinates and time. See :doc:`interface/metadata` for enrollment and
+``Ignore``. A restart always loads raw values in the original component order.
+
+Parthenon still reads version 2 checkpoints. Use ``openpmd_format_version = 2``
+to write the previous packed records and their explicit ``_lvl0`` suffixes
+for tools that expect those paths. When switching layouts after a restart,
+use a new ``file_id`` or ``problem_id`` to keep each series in a single layout.
+To compare layouts in code units, match logical components by name and read
+the raw arrays without multiplying by ``unitSI``. For example, in AthenaPK,
+``prim_lvl0/velocity_1`` in version 2 corresponds to ``prim_velocity/x`` in
+version 3.
+
+An ``openpmd_api`` read of the version 3 velocity component can use either
+representation of its values.
+
+.. code:: python
+
+   component = iteration.meshes["prim_velocity"]["x"]
+   code_velocity = component.load_chunk()
+   series.flush()
+   velocity_m_s = code_velocity * component.unit_SI
 
 The most simple output block for openPMD output is
 

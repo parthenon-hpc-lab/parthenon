@@ -16,10 +16,13 @@
 #include "interface/metadata.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <string>
@@ -206,6 +209,114 @@ Metadata::Metadata(const std::vector<MetadataFlag> &bits,
     std::vector<MetadataFlag> flux_flags_vec(flux_flags.begin(), flux_flags.end());
     flux_metadata = std::make_shared<Metadata>(flux_flags_vec, shape, component_labels,
                                                std::string(), flux_ref_funcs_);
+    // A flux has a different physical dimension than its parent field. Only a
+    // downstream code knows the conventions used to compute its stored values.
+    flux_metadata->units_ = {UnitSpec::Ignore()};
+  }
+}
+
+Metadata Metadata::WithUnits(std::vector<UnitSpec> units) const {
+  Metadata result = *this;
+  result.units_ = std::move(units);
+  return result;
+}
+
+Metadata Metadata::WithOutputComponents(std::vector<OutputComponent> components) const {
+  Metadata result = *this;
+  result.output_components_ = std::move(components);
+  return result;
+}
+
+int Metadata::OutputComponentCount() const {
+  // Variables not tied to the mesh use the first three dimensions as array
+  // extents. Only the remaining dimensions are flattened into output components.
+  const auto begin = IsMeshTied() || IsSet(Particle)
+                         ? shape_.begin()
+                         : shape_.begin() + std::min<std::size_t>(3, shape_.size());
+  return std::accumulate(begin, shape_.end(), 1, std::multiplies<int>{});
+}
+
+Metadata::OutputComponent Metadata::GetOutputComponent(int index, int count) const {
+  const auto label = [&]() {
+    return component_labels_.size() == static_cast<std::size_t>(count)
+               ? component_labels_[index]
+               : std::to_string(index);
+  };
+  if (!output_components_.empty()) {
+    const auto &entry = output_components_.at(index);
+    if (entry.record_suffix.empty() && entry.component.empty() && count > 1) {
+      return {label(), ""};
+    }
+    return entry;
+  }
+  if (count == 1) return {};
+  if ((IsSet(Vector) || IsCoordinateField()) && count <= 3) {
+    constexpr std::array<const char *, 3> axes{"x", "y", "z"};
+    return {"", axes[index]};
+  }
+  if (IsSet(Vector) || IsSet(Tensor)) return {"", label()};
+  return {label(), ""};
+}
+
+void Metadata::ValidateOutputMetadata(const std::string &label) const {
+  if (units_.size() > 1 || !output_components_.empty()) {
+    const auto count = static_cast<std::size_t>(OutputComponentCount());
+    PARTHENON_REQUIRE_THROWS(units_.size() <= 1 || units_.size() == count,
+                             "Expected one unit specification or one per component of " +
+                                 label);
+    PARTHENON_REQUIRE_THROWS(output_components_.empty() ||
+                                 output_components_.size() == count,
+                             "Expected one output name per component of " + label);
+  }
+  for (const auto &unit : units_) {
+    if (unit.dimensions) {
+      PARTHENON_REQUIRE_THROWS(
+          std::ranges::all_of(*unit.dimensions,
+                              [](double d) { return std::isfinite(d); }),
+          "Non-finite unit dimension for " + label);
+    }
+    PARTHENON_REQUIRE_THROWS(
+        !unit.unit_si ||
+            (unit.dimensions && std::isfinite(*unit.unit_si) && *unit.unit_si > 0),
+        "Expected a physical unit with a finite positive SI scale for " + label);
+  }
+}
+
+void Metadata::ResolveUnits(const std::optional<UnitSystem> &system,
+                            const std::string &label) {
+  PARTHENON_REQUIRE_THROWS(!units_.empty(), "Missing units for " + label +
+                                                " (specify units or UnitSpec::Ignore())");
+  for (std::size_t i = 0; i < units_.size(); ++i) {
+    auto &unit = units_[i];
+    if (!unit.dimensions || unit.unit_si) continue;
+    const auto context = label + " component " + std::to_string(i);
+    long double scale = 1.;
+    for (std::size_t axis = 0; axis < unit.dimensions->size(); ++axis) {
+      const auto exponent = (*unit.dimensions)[axis];
+      if (exponent == 0.) continue;
+      PARTHENON_REQUIRE_THROWS(system && system->GetScales()[axis],
+                               "Missing SI base scale " + std::to_string(axis) + " for " +
+                                   context);
+      scale *= std::pow(static_cast<long double>(*system->GetScales()[axis]), exponent);
+    }
+    const auto unit_si = static_cast<double>(scale);
+    PARTHENON_REQUIRE_THROWS(std::isfinite(unit_si) && unit_si > 0,
+                             "Invalid SI scale for " + context);
+    unit.unit_si = unit_si;
+  }
+
+  // openPMD puts dimensions on records, so Ignore and physical units must also
+  // occupy separate records. The grouping is fixed at registration for restart.
+  if (units_.size() == 1) return;
+  std::unordered_map<std::string, std::optional<UnitDimensions>> record_dimensions;
+  const auto count = OutputComponentCount();
+  for (int i = 0; i < count; ++i) {
+    const auto record = GetOutputComponent(i, count).record_suffix;
+    const auto &dimensions = GetUnit(i)->dimensions;
+    const auto [it, inserted] = record_dimensions.try_emplace(record, dimensions);
+    PARTHENON_REQUIRE_THROWS(inserted || it->second == dimensions,
+                             "Incompatible units in shared output record for " + label +
+                                 " component " + std::to_string(i));
   }
 }
 

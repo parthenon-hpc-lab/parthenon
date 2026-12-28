@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <coordinates/coordinates.hpp>
@@ -150,6 +151,8 @@ std::shared_ptr<StateDescriptor> Initialize(ParameterInput *pin) {
   std::string field_name_base = "advected";
   std::string field_name;
   Metadata m;
+  const bool test_output_units =
+      pin->DoesParameterExist("Advection", "test_output_mass_si");
   for (int var = 0; var < num_vars; ++var) {
     std::vector<std::string> advected_labels;
     advected_labels.reserve(vec_size);
@@ -164,36 +167,46 @@ std::shared_ptr<StateDescriptor> Initialize(ParameterInput *pin) {
     m = Metadata({Metadata::Cell, Metadata::Independent, Metadata::WithFluxes,
                   Metadata::FillGhost},
                  std::vector<int>({vec_size}), advected_labels);
+    if (test_output_units) {
+      // Exercise a physical quantity and ignored components in one packed field.
+      std::vector<parthenon::UnitSpec> units(vec_size, parthenon::UnitSpec::Ignore());
+      units.front() = parthenon::UnitSpec::Physical({-3, 1});
+      m = m.WithUnits(std::move(units));
+    }
     pkg->AddField(field_name, m);
   }
   if (!v_const) {
     m = Metadata({Metadata::Cell, Metadata::Independent, Metadata::WithFluxes,
                   Metadata::FillGhost, Metadata::Vector},
                  std::vector<int>({3}), std::vector<std::string>{"vx", "vy", "vz"});
-    pkg->AddField(std::string("v"), m);
+    pkg->AddField(std::string("v"),
+                  m.WithUnits(test_output_units
+                                  ? parthenon::UnitSpec::Physical({1, 0, -1})
+                                  : parthenon::UnitSpec::Ignore()));
   }
   if (fill_derived) {
     field_name = "one_minus_advected";
     m = Metadata({Metadata::Cell, Metadata::Derived, Metadata::OneCopy},
                  std::vector<int>({num_vars}));
-    pkg->AddField(field_name, m);
+    pkg->AddField(field_name, m.WithUnits(parthenon::UnitSpec::Ignore()));
 
     field_name = "one_minus_advected_sq";
     m = Metadata({Metadata::Cell, Metadata::Derived, Metadata::OneCopy},
                  std::vector<int>({num_vars}));
-    pkg->AddField(field_name, m);
+    pkg->AddField(field_name, m.WithUnits(parthenon::UnitSpec::Ignore()));
 
     // for fun make this last one a multi-component field using SparsePool
     field_name = "one_minus_sqrt_one_minus_advected_sq";
     m = Metadata({Metadata::Cell, Metadata::Derived, Metadata::OneCopy, Metadata::Sparse,
                   Metadata::Restart},
                  std::vector<int>({num_vars}));
-    pkg->AddSparsePool(field_name, m, std::vector<int>{12, 37});
+    pkg->AddSparsePool(field_name, m.WithUnits(parthenon::UnitSpec::Ignore()),
+                       std::vector<int>{12, 37});
   }
 
   // add derived output variable
   m = Metadata({Metadata::Cell, Metadata::OneCopy}, std::vector<int>({1}));
-  pkg->AddField("my_derived_var", m);
+  pkg->AddField("my_derived_var", m.WithUnits(parthenon::UnitSpec::Ignore()));
 
   // Create a Metadata::None variable for IO testing purposes.
   // Only load if test_metadata_none is specified in the Advection block
@@ -206,7 +219,7 @@ std::shared_ptr<StateDescriptor> Initialize(ParameterInput *pin) {
     const int nx3 = meshblock_size.nx(X3DIR);
     std::vector<int> test_shape = {nx1 + 1, nx2 + 1, nx3 + 1, 3};
     m = Metadata({Metadata::OneCopy, Metadata::None}, test_shape);
-    pkg->AddField("metadata_none_var", m);
+    pkg->AddField("metadata_none_var", m.WithUnits(parthenon::UnitSpec::Ignore()));
   }
 
   // List (vector) of HistoryOutputVar that will all be enrolled as output variables

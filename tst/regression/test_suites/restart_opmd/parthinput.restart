@@ -51,10 +51,17 @@ refine_tol = 0.3    # control the package specific refinement tagging function
 derefine_tol = 0.03
 compute_error = false
 num_vars = 1 # number of variables
-vec_size = 1 # size of each variable
+vec_size = 2 # Exercise splitting and restoring a packed field.
 fill_derived = false # whether to fill one-copy test vars
+test_output_mass_si = 3.0
 
 <parthenon/output1>
 file_type = openpmd
+dt = 0.050
+use_final_label = false
+
+<parthenon/output2>
+file_type = openpmd
+openpmd_format_version = 2
 dt = 0.050
 use_final_label = false

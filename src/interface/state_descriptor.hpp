@@ -251,7 +251,8 @@ class StateDescriptor {
       }
       num_scratch_[tt] = T::update_bounds(lower_bound);
       auto m = Metadata({TopologicalTypeToMetaData(T::topo_type), Metadata::Derived,
-                         Metadata::Overridable, Metadata::OneCopy});
+                         Metadata::Overridable, Metadata::OneCopy})
+                   .WithUnits(UnitSpec::Ignore());
       bool success = true;
       for (const auto var : T::GetVarNames()) {
         success = AddField(var, m) && success;
@@ -259,9 +260,10 @@ class StateDescriptor {
       return success;
     } else {
       // in debug mode each scratch variable is a unique field
-      auto m = Metadata(
-          {TopologicalTypeToMetaData(tt), Metadata::Derived, Metadata::Overridable},
-          std::vector<int>(std::begin(T::shape), std::end(T::shape)));
+      auto m = Metadata({TopologicalTypeToMetaData(tt), Metadata::Derived,
+                         Metadata::Overridable},
+                        std::vector<int>(std::begin(T::shape), std::end(T::shape)))
+                   .WithUnits(UnitSpec::Ignore());
       return AddField<T>(m);
     }
   }
@@ -326,6 +328,7 @@ class StateDescriptor {
   }
   const auto &GetFieldMetadata(const VarID &id) const { return metadataMap_.at(id); }
   const auto &AllFields() const noexcept { return metadataMap_; }
+  bool HasPhysicalUnits() const { return has_physical_units_; }
   const auto &AllSparsePools() const noexcept { return sparsePoolMap_; }
   const auto &AllSwarms() const noexcept { return swarmMetadataMap_; }
   const auto &AllSwarmValues(const std::string &swarm_name) noexcept {
@@ -489,6 +492,7 @@ class StateDescriptor {
   bool AddSparsePoolImpl_(const SparsePool &pool);
 
   void InvertControllerMap();
+  void ResolveUnits(const std::optional<UnitSystem> &system);
 
   Params params_;
   const std::string label_;
@@ -512,6 +516,7 @@ class StateDescriptor {
 
  private:
   bool is_resolved_ = false;
+  bool has_physical_units_ = false;
 };
 
 // Compiled once, in state_descriptor.cpp
