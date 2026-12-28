@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -106,6 +107,131 @@ struct LogBins {
     return Finite(u * Kokkos::sqrt(rho) / b);
   }
 };
+
+using Quantity = SnapshotQuantity;
+constexpr std::array quantity_names{
+    "rho",          "pressure",       "speed",           "sound_speed",
+    "sonic_mach",   "kinetic_energy", "internal_energy", "magnetic_strength",
+    "alfven_speed", "alfven_mach",    "plasma_beta",     "magnetic_energy"};
+
+std::vector<std::pair<Quantity, Quantity>> JointPairs(std::string text, bool hydro) {
+  text.erase(std::remove_if(text.begin(), text.end(),
+                            [](unsigned char c) { return std::isspace(c); }),
+             text.end());
+  std::vector<std::pair<Quantity, Quantity>> pairs;
+  const auto end =
+      hydro ? quantity_names.begin() + static_cast<int>(Quantity::magnetic_strength)
+            : quantity_names.end();
+  if (text == "all") {
+    for (auto first = quantity_names.begin(); first != end; ++first)
+      for (auto second = first + 1; second != end; ++second)
+        pairs.emplace_back(static_cast<Quantity>(first - quantity_names.begin()),
+                           static_cast<Quantity>(second - quantity_names.begin()));
+    return pairs;
+  }
+  if (text.empty()) return pairs;
+  const auto quantity = [&](const std::string &name) {
+    const auto found = std::find(quantity_names.begin(), end, name);
+    PARTHENON_REQUIRE_THROWS(found != end,
+                             "Unknown or unavailable joint histogram quantity: " + name);
+    return static_cast<Quantity>(found - quantity_names.begin());
+  };
+  PARTHENON_REQUIRE_THROWS(text.back() != ',',
+                           "Expected a joint histogram pair after ','");
+  std::istringstream input(text);
+  std::string token;
+  while (std::getline(input, token, ',')) {
+    const auto split = token.find(':');
+    PARTHENON_REQUIRE_THROWS(split != std::string::npos,
+                             "Expected first:second in mhd_theory_joint_pairs: " + token);
+    const auto pair = std::make_pair(quantity(token.substr(0, split)),
+                                     quantity(token.substr(split + 1)));
+    PARTHENON_REQUIRE_THROWS(pair.first != pair.second &&
+                                 std::find(pairs.begin(), pairs.end(), pair) ==
+                                     pairs.end(),
+                             "Joint histogram pairs must be distinct: " + token);
+    pairs.push_back(pair);
+  }
+  return pairs;
+}
+
+KOKKOS_INLINE_FUNCTION int JointBin(Quantity field, const LogBins &bins, double rho,
+                                    double p, double u2, double b2, double gamma) {
+  double value = 0;
+  switch (field) {
+  case Quantity::rho:
+    value = rho;
+    break;
+  case Quantity::pressure:
+    value = p;
+    break;
+  case Quantity::speed:
+    value = Kokkos::sqrt(u2);
+    break;
+  case Quantity::sound_speed:
+    value = Kokkos::sqrt(gamma * p / rho);
+    break;
+  case Quantity::sonic_mach:
+    value = Kokkos::sqrt(u2 * rho / (gamma * p));
+    break;
+  case Quantity::kinetic_energy:
+    value = 0.5 * rho * u2;
+    break;
+  case Quantity::internal_energy:
+    value = p / (gamma - 1);
+    break;
+  case Quantity::magnetic_strength:
+    value = Kokkos::sqrt(b2);
+    break;
+  case Quantity::alfven_speed:
+    value = Kokkos::sqrt(b2 / rho);
+    break;
+  case Quantity::magnetic_energy:
+    value = 0.5 * b2;
+    break;
+  case Quantity::alfven_mach:
+  case Quantity::plasma_beta:
+    if (!Kokkos::isfinite(b2)) return bins.count + 3;
+    if (b2 <= bins.floor * bins.floor) return bins.count + 2;
+    value = field == Quantity::alfven_mach ? Kokkos::sqrt(u2 * rho / b2) : 2 * p / b2;
+    break;
+  }
+  return Kokkos::isfinite(value) ? bins.Finite(value) : bins.count + 3;
+}
+
+Values JointHistogram(const SpectralOperators &ops, const SnapshotFields &fields,
+                      const SnapshotOptions &options, Quantity first, Quantity second,
+                      double gamma) {
+  const LogBins bins(options);
+  const int width = bins.count + 4;
+  const auto n = ops.nr;
+  const auto rho = fields.rho, p = fields.pressure, u = fields.velocity,
+             b = fields.magnetic;
+  Hist hist("Snapshot joint histogram", width * width, 2);
+  Kokkos::parallel_for(
+      "Bin joint cell quantities", Policy(0, n), KOKKOS_LAMBDA(std::size_t i) {
+        const auto velocity = Read(u, i, n);
+        const auto magnetic = b.extent(0) ? Read(b, i, n) : Vec{};
+        const auto u2 = Dot(velocity, velocity), b2 = Dot(magnetic, magnetic);
+        const auto x = JointBin(first, bins, rho(i), p(i), u2, b2, gamma);
+        const auto y = JointBin(second, bins, rho(i), p(i), u2, b2, gamma);
+        const auto row = x * width + y;
+        hist.Add(row, i, 0, 1.);
+        hist.Add(row, i, 1, rho(i));
+      });
+  return {{"histogram", hist.Reduce()}};
+}
+
+template <typename T, std::size_t NC>
+std::vector<T> SelectColumns(const std::vector<T> &values, std::size_t width,
+                             const std::array<int, NC> &columns) {
+  std::vector<T> result;
+  result.reserve(values.size() / width * NC);
+  for (std::size_t row = 0; row < values.size(); row += width)
+    for (const int column : columns)
+      result.push_back(values[row + column]);
+  return result;
+}
 
 void Put(MhdDiagnostics &out, const std::string &name, Shape shape,
          const std::vector<double> &values) {
@@ -219,6 +345,7 @@ const std::vector<std::string> state_moments{"weight",
                                              "magnetic_energy",
                                              "internal_energy",
                                              "forcing_power"};
+constexpr std::array hydro_state_columns{0, 1, 2, 3, 4, 5, 6, 11, 12, 15, 16, 21, 23, 24};
 
 struct GlobalMoments {
   using value_type = double[];
@@ -235,7 +362,8 @@ struct GlobalMoments {
       dst[i] += src[i];
   }
   KOKKOS_INLINE_FUNCTION void operator()(std::size_t i, double *sum) const {
-    const auto u = Read(velocity, i, n), B = Read(magnetic, i, n);
+    const auto u = Read(velocity, i, n);
+    const auto B = magnetic.extent(0) ? Read(magnetic, i, n) : Vec{};
     const double rho = density(i), p = pressure(i);
     const auto u2 = Dot(u, u), b2 = Dot(B, B);
     const auto cs2 = gamma * p / rho, va2 = b2 / rho;
@@ -301,6 +429,7 @@ Values Global(const SpectralOperators &ops, const SnapshotFields &fields,
 const std::vector<std::string> octave_power{"kinetic_energy", "magnetic_energy",
                                             "velocity_power", "magnetic_energy_below_k",
                                             "magnetic_energy_below_k_over_2"};
+constexpr std::array hydro_octave_columns{0, 2};
 const std::vector<std::string> mach_moments{
     "count",    "density_sum",      "velocity_squared_sum", "alfven_speed_squared_sum",
     "mach_sum", "mach_squared_sum", "sub_alfvenic_count",   "sub_alfvenic_density_sum"};
@@ -319,7 +448,7 @@ Values Octave(const SpectralOperators &ops, const SnapshotFields &fields,
         if (radius >= 2 * k) return;
         const double weight = grid.Multiplicity(i);
         for (int j = 0; j < 3; ++j) {
-          const auto b = 0.5 * weight * Kokkos::norm(B(i + j * nf));
+          const auto b = B.extent(0) ? 0.5 * weight * Kokkos::norm(B(i + j * nf)) : 0.;
           if (radius < k) {
             low += b;
             if (radius < k / 2) far += b;
@@ -332,6 +461,7 @@ Values Octave(const SpectralOperators &ops, const SnapshotFields &fields,
       },
       energy[0], energy[1], energy[2], energy[3], energy[4]);
   Sum(energy.data(), energy.size());
+  if (!B.extent(0)) return {{"octave_power", std::move(energy)}};
   const LogBins bins(options);
   const auto nm = bins.count + 4, ns = bins.count + 2;
   BandFields band(ops);
@@ -382,6 +512,7 @@ const std::vector<std::string> spectrum_moments{
     "z0_minus_energy",   "z0_residual_energy",
     "z0_cross_helicity", "acceleration_power",
     "current_helicity",  "magnetic_energy_over_physical_k"};
+constexpr std::array hydro_spectrum_columns{0, 1, 2, 3, 9};
 
 Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho0,
                Vec guide, int frame_bins, double frame_width) {
@@ -405,14 +536,17 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
         double uu = 0, bb = 0, ww = 0, ub = 0, aa = 0, current = 0;
         for (int d = 0; d < 3; ++d) {
           const int j = (d + 1) % 3, l = (d + 2) % 3;
-          const auto u = ft_u(i + d * n), b = ft_b(i + d * n);
-          const auto curl = Complex(0, wave_scale) *
-                            (Real(k[j]) * ft_b(i + l * n) - Real(k[l]) * ft_b(i + j * n));
+          const auto u = ft_u(i + d * n);
           uu += Kokkos::norm(u);
-          bb += Kokkos::norm(b);
           ww += Kokkos::norm(ft_w(i + d * n));
-          ub += double(u.real()) * b.real() + double(u.imag()) * b.imag();
-          current += double(b.real()) * curl.real() + double(b.imag()) * curl.imag();
+          if (ft_b.extent(0)) {
+            const auto b = ft_b(i + d * n);
+            const auto curl = Complex(0, wave_scale) * (Real(k[j]) * ft_b(i + l * n) -
+                                                        Real(k[l]) * ft_b(i + j * n));
+            bb += Kokkos::norm(b);
+            ub += double(u.real()) * b.real() + double(u.imag()) * b.imag();
+            current += double(b.real()) * curl.real() + double(b.imag()) * curl.imag();
+          }
           if (ft_a.extent(0)) aa += Kokkos::norm(ft_a(i + d * n));
         }
         const auto b0b0 = bb * inverse_root_rho * inverse_root_rho;
@@ -1046,6 +1180,11 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
                                std::isfinite(log_max) && log_min < log_max &&
                                std::isfinite(field_floor) && field_floor > 0,
                            "Invalid MHD theory logarithmic histogram settings");
+  joint_pairs =
+      JointPairs(input.GetOrAddString(
+                     block, "mhd_theory_joint_pairs", "",
+                     "Comma-separated first:second snapshot histogram pairs, or all"),
+                 out.IsHydro());
   for (const auto width :
        PositiveList(input.GetOrAddString(block, "mhd_theory_local_windows", ""))) {
     PARTHENON_REQUIRE_THROWS(
@@ -1094,6 +1233,12 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
   }
   mediators = SelectShellIndices(
       input.GetOrAddString(block, "mhd_condition_mediators", ""), count);
+  PARTHENON_REQUIRE_THROWS(
+      !out.IsHydro() ||
+          !(geometry || mean_frame || !local_windows.empty() || !separations.empty() ||
+            !receivers.empty() || !mediators.empty()),
+      "Hydro theory diagnostics cannot use magnetic geometry, guide frames, pair "
+      "separations, or Alfvenic Mach-conditioned work");
   if (!mediators.empty()) {
     PARTHENON_REQUIRE_THROWS(!receivers.empty() &&
                                  std::includes(out.mediators.begin(), out.mediators.end(),
@@ -1116,6 +1261,37 @@ double SnapshotOptions::OctaveForShell(int shell, const MhdDiagnostics &out) con
 
 void SnapshotOptions::Describe(MhdDiagnostics &out) const {
   const std::string root = prefix;
+  auto &edges = out.coordinates[root + "log10_bin_edges"];
+  for (int i = 0; i <= bins; ++i)
+    edges.push_back(log_min + i * (log_max - log_min) / bins);
+  out.labels[root + "state_weights"] = {"volume_cells", "mass_density"};
+  if (!joint_pairs.empty()) {
+    auto &labels = out.labels[root + "joint_pairs"];
+    for (const auto &[first, second] : joint_pairs)
+      labels.push_back(std::string(quantity_names[static_cast<int>(first)]) + ":" +
+                       quantity_names[static_cast<int>(second)]);
+    out.labels[root + "joint_bins_extra"] = {"underflow", "overflow", "weak_field",
+                                             "nonfinite"};
+    out.labels[root + "joint_weights"] = out.labels.at(root + "state_weights");
+    out.descriptions[root + "joint_axes"] = "pair,first bin,second bin,weight";
+  }
+  out.coordinates[root + "octave_lower_mode"] = octaves;
+  out.statistics["theory_field_floor"] = field_floor;
+  if (out.IsHydro()) {
+    out.descriptions[root + "filters"] = "Fourier octaves [k,2k)";
+    out.descriptions[root + "normalization"] =
+        "spectra and octave energies are volume means; moments and histograms are raw "
+        "sums";
+    out.descriptions[root + "velocity_density"] =
+        "analysis velocity; state and histogram weights use source density";
+    out.labels[root + "state_moments"] =
+        SelectColumns(state_moments, state_moments.size(), hydro_state_columns);
+    out.labels[root + "spectrum_moments"] =
+        SelectColumns(spectrum_moments, spectrum_moments.size(), hydro_spectrum_columns);
+    out.labels[root + "octave_power_labels"] =
+        SelectColumns(octave_power, octave_power.size(), hydro_octave_columns);
+    return;
+  }
   out.descriptions[root + "filters"] =
       "octaves [k,2k); sharp vector guide |mode|<cutoff; density periodic discrete "
       "heat kernel exp(-sum[(n sin(pi mode/n)/(pi cutoff))^2]/2); even integer midpoint "
@@ -1149,7 +1325,6 @@ void SnapshotOptions::Describe(MhdDiagnostics &out) const {
       "positive work adds kinetic energy; negative_work stores the signed negative "
       "contribution";
   out.labels[root + "state_moments"] = state_moments;
-  out.labels[root + "state_weights"] = {"volume_cells", "mass_density"};
   out.labels[root + "spectrum_moments"] = spectrum_moments;
   out.labels[root + "octave_power_labels"] = octave_power;
   out.labels[root + "mach_moments"] = mach_moments;
@@ -1178,7 +1353,6 @@ void SnapshotOptions::Describe(MhdDiagnostics &out) const {
   frames.push_back("two_point");
   frames.push_back("strength_matched_shuffled_heat");
   out.labels[root + "pair_frames"] = std::move(frames);
-  out.coordinates[root + "octave_lower_mode"] = octaves;
   out.coordinates[root + "guide_cutoff_factor"] = {1., 0.5};
   out.coordinates[root + "pair_separation_cells"] = {separations.begin(),
                                                      separations.end()};
@@ -1205,10 +1379,6 @@ void SnapshotOptions::Describe(MhdDiagnostics &out) const {
         "selected mediator,selected donor,selected receiver,reference scale,guide "
         "cutoff,Mach bin,moment";
   }
-  auto &edges = out.coordinates[root + "log10_bin_edges"];
-  for (int i = 0; i <= bins; ++i)
-    edges.push_back(log_min + i * (log_max - log_min) / bins);
-  out.statistics["theory_field_floor"] = field_floor;
   out.statistics["theory_condition_donor_scale"] = donor_scale;
 }
 
@@ -1221,7 +1391,26 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
   const auto state = Work(checkpoint, "theory/state", "Computing MHD theory state",
                           [&] { return Global(ops, fields, options, out.gamma); });
   const auto &v = state.at("state_moments");
-  Put(out, "state_moments", {2, state_moments.size()}, v);
+  const bool hydro = out.IsHydro();
+  if (hydro)
+    Put(out, "state_moments", {2, hydro_state_columns.size()},
+        SelectColumns(v, state_moments.size(), hydro_state_columns));
+  else
+    Put(out, "state_moments", {2, state_moments.size()}, v);
+  const auto pairs = options.joint_pairs.size();
+  if (pairs > 0) {
+    const auto &labels = out.labels.at("mhd_theory_joint_pairs");
+    const auto width = static_cast<std::uint64_t>(options.bins + 4);
+    for (std::size_t i = 0; i < pairs; ++i) {
+      const auto [first, second] = options.joint_pairs[i];
+      const auto data =
+          Work(checkpoint, "theory/joint/" + labels[i],
+               "Computing joint histogram " + labels[i], [&] {
+                 return JointHistogram(ops, fields, options, first, second, out.gamma);
+               });
+      PutSlice(out, "state_joint", pairs, i, {width, width, 2}, data.at("histogram"));
+    }
+  }
   const auto mean_u = Norm({v[3] / v[0], v[4] / v[0], v[5] / v[0]});
   const auto mean_b = Norm({v[7] / v[0], v[8] / v[0], v[9] / v[0]});
   const auto fluct_u = std::sqrt(std::max(0., v[6] / v[0] - mean_u * mean_u));
@@ -1229,15 +1418,17 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
   const auto va = std::sqrt(v[14] / v[0]);
   out.statistics["theory_velocity_fluctuation_rms"] = fluct_u;
   out.statistics["theory_magnetic_fluctuation_rms"] = fluct_b;
-  out.statistics["theory_alfven_speed_rms"] = va;
-  out.statistics["theory_box_rms_speed_ratio"] =
-      va > 0 ? fluct_u / va : std::numeric_limits<double>::quiet_NaN();
-  out.statistics["theory_energy_ratio_sqrt"] =
-      v[22] > 0 ? std::sqrt(v[21] / v[22]) : std::numeric_limits<double>::quiet_NaN();
+  if (!hydro) {
+    out.statistics["theory_alfven_speed_rms"] = va;
+    out.statistics["theory_box_rms_speed_ratio"] =
+        va > 0 ? fluct_u / va : std::numeric_limits<double>::quiet_NaN();
+    out.statistics["theory_energy_ratio_sqrt"] =
+        v[22] > 0 ? std::sqrt(v[21] / v[22]) : std::numeric_limits<double>::quiet_NaN();
+    out.coordinates["mhd_theory_mean_B"] = {v[7] / v[0], v[8] / v[0], v[9] / v[0]};
+  }
   out.statistics["theory_forcing_power_volume"] =
       fields.acceleration.extent(0) ? v[24] / v[0]
                                     : std::numeric_limits<double>::quiet_NaN();
-  out.coordinates["mhd_theory_mean_B"] = {v[7] / v[0], v[8] / v[0], v[9] / v[0]};
 
   const auto max_k = std::sqrt(3.) * (out.resolution / 2);
   const auto frame_width = std::max(1., std::ceil((max_k + 1) / 64));
@@ -1253,7 +1444,11 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
       });
   const auto &power = spectra.at("spectra");
   const auto rows = power.size() / spectrum_moments.size();
-  Put(out, "spectra", {rows, spectrum_moments.size()}, power);
+  if (hydro)
+    Put(out, "spectra", {rows, hydro_spectrum_columns.size()},
+        SelectColumns(power, spectrum_moments.size(), hydro_spectrum_columns));
+  else
+    Put(out, "spectra", {rows, spectrum_moments.size()}, power);
   if (frame_bins > 0) {
     const auto n = static_cast<std::uint64_t>(frame_bins);
     Put(out, "mean_frame_spectra", {n, n, spectrum_moments.size()},
@@ -1328,26 +1523,28 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
                data.at("local_window_moments"));
     }
   }
-  double integral = 0, magnetic = 0, peak = 0, log_peak = 0;
-  int peak_bin = -1, log_peak_bin = -1;
-  for (std::size_t row = 1; row < rows; ++row) {
-    const auto *cell = power.data() + row * spectrum_moments.size();
-    integral += cell[11];
-    magnetic += cell[4];
-    if (cell[4] > peak) {
-      peak = cell[4];
-      peak_bin = row;
+  if (!hydro) {
+    double integral = 0, magnetic = 0, peak = 0, log_peak = 0;
+    int peak_bin = -1, log_peak_bin = -1;
+    for (std::size_t row = 1; row < rows; ++row) {
+      const auto *cell = power.data() + row * spectrum_moments.size();
+      integral += cell[11];
+      magnetic += cell[4];
+      if (cell[4] > peak) {
+        peak = cell[4];
+        peak_bin = row;
+      }
+      const auto logarithmic_power = cell[0] > 0 ? cell[4] * cell[1] / cell[0] : 0.;
+      if (logarithmic_power > log_peak) {
+        log_peak = logarithmic_power;
+        log_peak_bin = row;
+      }
     }
-    const auto logarithmic_power = cell[0] > 0 ? cell[4] * cell[1] / cell[0] : 0.;
-    if (logarithmic_power > log_peak) {
-      log_peak = logarithmic_power;
-      log_peak_bin = row;
-    }
+    out.statistics["theory_magnetic_integral_length"] =
+        magnetic > 0 ? integral / magnetic : std::numeric_limits<double>::quiet_NaN();
+    out.statistics["theory_magnetic_power_peak_bin"] = peak_bin;
+    out.statistics["theory_log_magnetic_power_peak_bin"] = log_peak_bin;
   }
-  out.statistics["theory_magnetic_integral_length"] =
-      magnetic > 0 ? integral / magnetic : std::numeric_limits<double>::quiet_NaN();
-  out.statistics["theory_magnetic_power_peak_bin"] = peak_bin;
-  out.statistics["theory_log_magnetic_power_peak_bin"] = log_peak_bin;
 
   const auto no = options.octaves.size();
   const auto nm = static_cast<std::size_t>(options.bins + 4), ns = nm - 2;
@@ -1373,7 +1570,10 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
     const auto k = options.octaves[i];
     const auto data =
         Work(checkpoint, "theory/octave/" + std::to_string(i),
-             "Computing local Mach statistics at k=" + std::to_string(k), [&] {
+             (hydro ? "Computing hydro octave power at k="
+                    : "Computing local Mach statistics at k=") +
+                 std::to_string(k),
+             [&] {
                auto values = Octave(ops, fields, options, k);
                if (geometry) {
                  values.emplace("band_force", geometry->BandForces(k));
@@ -1382,6 +1582,12 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
                }
                return values;
              });
+    if (hydro) {
+      PutSlice(out, "octave_power", no, i, {hydro_octave_columns.size()},
+               SelectColumns(data.at("octave_power"), octave_power.size(),
+                             hydro_octave_columns));
+      continue;
+    }
     PutSlice(out, "octave_power", no, i, {octave_power.size()}, data.at("octave_power"));
     PutSlice(out, "octave_mach", no, i, {2, nm, mach_moments.size()},
              data.at("octave_mach"));

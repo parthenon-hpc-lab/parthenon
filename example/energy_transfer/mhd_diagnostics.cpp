@@ -97,6 +97,7 @@ class ShellProducts {
     const auto cache = partial;
     const auto bins = bin;
     const auto points = nsample;
+    const bool has_second_receiver = b.extent(0) > 0;
     Kokkos::deep_copy(cache, 0.0);
     Kokkos::parallel_for(
         "MHD Parseval shell products", Policy(0, n), KOKKOS_LAMBDA(std::size_t p) {
@@ -108,7 +109,7 @@ class ShellProducts {
             const auto r = rhs(idx);
             const auto x = a(idx);
             da += double(r.real()) * x.real() + double(r.imag()) * x.imag();
-            if (b.data() != nullptr) {
+            if (has_second_receiver) {
               const auto y = b(idx);
               db += double(r.real()) * y.real() + double(r.imag()) * y.imag();
             }
@@ -116,7 +117,7 @@ class ShellProducts {
           const auto weight = points * grid.Multiplicity(p);
           const int shard = (p / 32) % shards;
           Kokkos::atomic_add(&cache(shell, shard, 0), da * weight);
-          if (b.data() != nullptr)
+          if (has_second_receiver)
             Kokkos::atomic_add(&cache(shell, shard, 1), db * weight);
         });
     auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, cache);
@@ -290,6 +291,7 @@ void FourierStatistics(MhdDiagnostics &out, const SpectralOperators &ops,
                        const std::string &suffix) {
   const auto grid = ops.geometry;
   const auto n = ops.nf;
+  const bool has_magnetic_field = b.extent(0) > 0;
   double total = 0, longitudinal = 0, div_u = 0, div_b = 0;
   Kokkos::parallel_reduce(
       "MHD Fourier statistics", Policy(0, n),
@@ -299,9 +301,12 @@ void FourierStatistics(MhdDiagnostics &out, const SpectralOperators &ops,
         const auto k2 = double(k[0]) * k[0] + double(k[1]) * k[1] + double(k[2]) * k[2];
         Kokkos::complex<double> ku, kb;
         for (int i = 0; i < 3; ++i) {
-          const auto up = u(p + i * n), bp = b(p + i * n);
+          const auto up = u(p + i * n);
           ku += double(k[i]) * Kokkos::complex<double>(up.real(), up.imag());
-          kb += double(k[i]) * Kokkos::complex<double>(bp.real(), bp.imag());
+          if (has_magnetic_field) {
+            const auto bp = b(p + i * n);
+            kb += double(k[i]) * Kokkos::complex<double>(bp.real(), bp.imag());
+          }
           if (grid.Radius(p) > 0) t += weight * Kokkos::norm(up);
         }
         du += weight * Kokkos::norm(ku);
@@ -314,7 +319,8 @@ void FourierStatistics(MhdDiagnostics &out, const SpectralOperators &ops,
   out.statistics["longitudinal_velocity_fraction" + suffix] =
       moments[0] > 0 ? moments[1] / moments[0] : 0;
   out.statistics["div_u_rms" + suffix] = ops.scale * std::sqrt(moments[2]);
-  out.statistics["div_b_rms" + suffix] = ops.scale * std::sqrt(moments[3]);
+  if (has_magnetic_field)
+    out.statistics["div_b_rms" + suffix] = ops.scale * std::sqrt(moments[3]);
 }
 
 } // namespace
@@ -331,9 +337,9 @@ class TransferAnalysis {
       : ops(operators), out(out), products(ops, out.edges), n(products.count),
         velocity(velocity), magnetic(magnetic), acceleration(acceleration),
         radius("MHD root density", ops.nr), weighted("MHD weighted velocity", 3 * ops.nr),
-        alfven("MHD Alfven velocity", 3 * ops.nr),
+        alfven("MHD Alfven velocity", magnetic.extent(0)),
         thermal("MHD internal-energy field", ops.nr),
-        magnetic_ft("MHD magnetic spectrum", 3 * ops.nf),
+        magnetic_ft("MHD magnetic spectrum", out.IsHydro() ? 0 : 3 * ops.nf),
         velocity_ft("MHD velocity spectrum", 3 * ops.nf),
         weighted_ft("MHD weighted velocity spectrum", 3 * ops.nf),
         thermal_ft("MHD internal energy spectrum", ops.nf),
@@ -342,17 +348,17 @@ class TransferAnalysis {
         pressure_ft("MHD pressure spectrum", ops.nf),
         acceleration_ft("MHD acceleration spectrum",
                         acceleration.extent(0) ? 3 * ops.nf : 0),
-        wq("MHD W donor", ops, 3), bq("MHD B donor", ops, 3), pq("MHD p donor", ops, 1),
-        sq("MHD S donor", ops, 1), rq("MHD r donor", ops, 1),
+        wq("MHD W donor", ops, 3), bq("MHD B donor", ops, out.IsHydro() ? 0 : 3),
+        pq("MHD p donor", ops, 1), sq("MHD S donor", ops, 1), rq("MHD r donor", ops, 1),
         aq("MHD acceleration donor", ops, acceleration.extent(0) ? 3 : 0),
         vector_rhs("MHD vector RHS", 3 * ops.nr), scalar_rhs("MHD scalar RHS", ops.nr),
         scalar_work("MHD pressure product", ops.nr),
         vector_work("MHD pressure scratch", 3 * ops.nr),
         vector_spectrum("MHD pressure spectrum scratch", 3 * ops.nf),
-        signed_advecting("MHD Elsasser mediator", 3 * ops.nr),
-        signed_q("MHD Elsasser donor", ops, 3),
-        opposite_q("MHD opposite Elsasser donor", ops, 3),
-        div_b("MHD div Alfven velocity", legacy_split ? ops.nr : 0),
+        signed_advecting("MHD Elsasser mediator", magnetic.extent(0)),
+        signed_q("MHD Elsasser donor", ops, out.IsHydro() ? 0 : 3),
+        opposite_q("MHD opposite Elsasser donor", ops, out.IsHydro() ? 0 : 3),
+        div_b("MHD div Alfven velocity", legacy_split && !out.IsHydro() ? ops.nr : 0),
         div_u("MHD div velocity", legacy_split ? ops.nr : 0),
         inverse_density_alfven("MHD inverse-density Alfven correction",
                                inverse_density ? 3 * ops.nr : 0),
@@ -365,7 +371,8 @@ class TransferAnalysis {
                         const Field &pressure, double density_fraction,
                         Real longitudinal_fraction, bool record_statistics) {
     ops.Forward(velocity.data(), velocity_ft.data(), 3);
-    ops.Forward(magnetic.data(), magnetic_ft.data(), 3);
+    const bool has_magnetic_field = !out.IsHydro();
+    if (has_magnetic_field) ops.Forward(magnetic.data(), magnetic_ft.data(), 3);
     if (record_statistics)
       FourierStatistics(out, ops, velocity_ft, magnetic_ft, "_input");
     const auto nr = ops.nr;
@@ -393,7 +400,7 @@ class TransferAnalysis {
           for (int d = 0; d < 3; ++d) {
             const auto i = p + d * nr;
             W(i) = r(p) * u(i);
-            b(i) = B(i) / r(p);
+            if (has_magnetic_field) b(i) = B(i) / r(p);
           }
         });
     ops.Forward(work.data(), rho_ft.data());
@@ -424,8 +431,8 @@ class TransferAnalysis {
     }
     if (acceleration.extent(0))
       ops.Forward(acceleration.data(), acceleration_ft.data(), 3);
-    if (legacy_split) {
-      ops.Divergence(velocity_ft, div_u);
+    if (legacy_split) ops.Divergence(velocity_ft, div_u);
+    if (legacy_split && has_magnetic_field) {
       ops.Forward(alfven.data(), vector_spectrum.data(), 3);
       ops.Divergence(vector_spectrum, div_b);
     }
@@ -433,6 +440,14 @@ class TransferAnalysis {
 
   void ExportEnergies() {
     const auto w = products.Contract(weighted_ft, 3, weighted_ft, magnetic_ft);
+    AddEnergies(out, "mhd_energy_u", w[0], 0.5);
+    AddEnergies(out, "mhd_energy_internal",
+                products.Contract(thermal_ft, 1, thermal_ft, {})[0], 0.5);
+    AddEnergies(out, "mhd_mass_spectrum",
+                products.Contract(radius_ft, 1, radius_ft, {})[0]);
+    AddEnergies(out, "mhd_density_power", products.Contract(rho_ft, 1, rho_ft, {})[0]);
+    if (out.IsHydro()) return;
+
     const auto b = products.Contract(magnetic_ft, 3, magnetic_ft, velocity_ft);
     auto plus = w[0], minus = w[0], residual = w[0];
     for (int k = 0; k < n; ++k) {
@@ -440,18 +455,12 @@ class TransferAnalysis {
       minus[k] = (w[0][k] + b[0][k] - 2 * w[1][k]) / 4;
       residual[k] = (w[0][k] - b[0][k]) / 2;
     }
-    AddEnergies(out, "mhd_energy_u", w[0], 0.5);
     AddEnergies(out, "mhd_energy_b", b[0], 0.5);
     AddEnergies(out, "mhd_energy_plus", std::move(plus));
     AddEnergies(out, "mhd_energy_minus", std::move(minus));
     AddEnergies(out, "mhd_residual_energy", std::move(residual));
     AddEnergies(out, "mhd_weighted_cross_helicity", w[1]);
     AddEnergies(out, "mhd_cross_helicity", b[1]);
-    AddEnergies(out, "mhd_energy_internal",
-                products.Contract(thermal_ft, 1, thermal_ft, {})[0], 0.5);
-    AddEnergies(out, "mhd_mass_spectrum",
-                products.Contract(radius_ft, 1, radius_ft, {})[0]);
-    AddEnergies(out, "mhd_density_power", products.Contract(rho_ft, 1, rho_ft, {})[0]);
 
     // Periodic Coulomb-gauge vector potential of the nonzero, resolved modes.
     const auto f = ops.nf;
@@ -480,7 +489,7 @@ class TransferAnalysis {
 
   void BindDonor(int q) const {
     Filter(weighted_ft, wq, q);
-    Filter(magnetic_ft, bq, q);
+    if (!out.IsHydro()) Filter(magnetic_ft, bq, q);
     Filter(thermal_ft, sq, q);
     Filter(radius_ft, rq, q);
   }
@@ -504,20 +513,22 @@ class TransferAnalysis {
         StoreVector(mat, name, role, complete);
     };
     advect(wq, "UU", 0);
-    advect(bq, "BB", 1);
+    if (!out.IsHydro()) {
+      advect(bq, "BB", 1);
 
-    Kokkos::deep_copy(rhs, Real{});
-    ops.Transport(tension, bq.real, bq.ft, rhs, 1., 0.);
-    kinetic("BUT");
+      Kokkos::deep_copy(rhs, Real{});
+      ops.Transport(tension, bq.real, bq.ft, rhs, 1., 0.);
+      kinetic("BUT");
 
-    Kokkos::deep_copy(rhs, Real{});
-    ops.Transport(tension, wq.real, wq.ft, rhs, 0., 1.);
-    StoreVector(mat, "UBTb", 1, complete);
+      Kokkos::deep_copy(rhs, Real{});
+      ops.Transport(tension, wq.real, wq.ft, rhs, 0., 1.);
+      StoreVector(mat, "UBTb", 1, complete);
 
-    MagneticPressureU(magnetic_mediator, bq.real);
-    kinetic("BUPbb", "magnetic_pressure");
-    MagneticPressureB(magnetic_mediator, wq.real);
-    StoreVector(mat, "UBPbb", 1, complete, "magnetic_pressure");
+      MagneticPressureU(magnetic_mediator, bq.real);
+      kinetic("BUPbb", "magnetic_pressure");
+      MagneticPressureB(magnetic_mediator, wq.real);
+      StoreVector(mat, "UBPbb", 1, complete, "magnetic_pressure");
+    }
 
     // The matched internal-energy pressure pair is an alternative donor
     // decomposition of thermal pressure work. Keep it separate from PU.
@@ -563,8 +574,10 @@ class TransferAnalysis {
 
     if (legacy_split) {
       ProductRule(mat, "UU_legacy", wq, velocity, div_u, weighted_ft, -1., -0.5);
-      ProductRule(mat, "BB_legacy", bq, velocity, div_u, magnetic_ft, -1., -0.5);
-      ProductRule(mat, "UBTb_split", wq, alfven, div_b, magnetic_ft, 1., 1.);
+      if (!out.IsHydro()) {
+        ProductRule(mat, "BB_legacy", bq, velocity, div_u, magnetic_ft, -1., -0.5);
+        ProductRule(mat, "UBTb_split", wq, alfven, div_b, magnetic_ft, 1., 1.);
+      }
     }
   }
 
@@ -636,10 +649,12 @@ class TransferAnalysis {
     checkpoint.Report("Computing MHD mediator transfers", true);
     const auto &p_indices = out.mediators;
     const auto &q_indices = out.mediator_donors;
-    FourierField alfven_ft("MHD Alfven mediator spectrum", 3 * ops.nf);
-    ops.Forward(alfven.data(), alfven_ft.data(), 3);
-    ShellField u("MHD U mediator", ops, 3), b("MHD Alfven mediator", ops, 3),
-        B("MHD B mediator", ops, 3), S("MHD S mediator", ops, 1);
+    const int magnetic_components = out.IsHydro() ? 0 : 3;
+    FourierField alfven_ft("MHD Alfven mediator spectrum", magnetic_components * ops.nf);
+    if (magnetic_components) ops.Forward(alfven.data(), alfven_ft.data(), 3);
+    ShellField u("MHD U mediator", ops, 3),
+        b("MHD Alfven mediator", ops, magnetic_components),
+        B("MHD B mediator", ops, magnetic_components), S("MHD S mediator", ops, 1);
     for (std::size_t p = 0; p < p_indices.size(); ++p) {
       auto *conditional = std::binary_search(options.mediators.begin(),
                                              options.mediators.end(), p_indices[p])
@@ -654,8 +669,10 @@ class TransferAnalysis {
                           std::to_string(q + 1) + "/" + std::to_string(q_indices.size()));
         if (!filtered) {
           Filter(velocity_ft, u, p_indices[p]);
-          Filter(alfven_ft, b, p_indices[p]);
-          Filter(magnetic_ft, B, p_indices[p]);
+          if (magnetic_components) {
+            Filter(alfven_ft, b, p_indices[p]);
+            Filter(magnetic_ft, B, p_indices[p]);
+          }
           Filter(thermal_ft, S, p_indices[p]);
           filtered = true;
         }
@@ -783,6 +800,7 @@ class TransferAnalysis {
     const auto product = products.Contract(vector_rhs, weighted_ft, magnetic_ft);
     AddColumn(mat, term, product[role]);
     AddColumn(mat, "mechanical_total", product[role]);
+    if (out.IsHydro()) return;
     for (const int s : {1, -1}) {
       const std::string stem = s == 1 ? "z_plus_" : "z_minus_";
       const auto factor = role == 0 ? 1 : s;
@@ -832,6 +850,14 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
   out.include_mean = input.GetOrAddBoolean(block, "mhd_include_mean", true);
   out.include_overflow = input.GetOrAddBoolean(block, "mhd_include_overflow", true);
   out.pressure_donors = input.GetOrAddBoolean(block, "mhd_pressure_donors", false);
+  const bool inverse_density = input.GetOrAddBoolean(block, "mhd_inverse_density", false);
+  const bool elsasser_mediators =
+      input.GetOrAddBoolean(block, "mhd_elsasser_mediators", false);
+  PARTHENON_REQUIRE_THROWS(!out.IsHydro() ||
+                               !(out.magnetic_projection || out.pressure_donors ||
+                                 inverse_density || elsasser_mediators),
+                           "Hydro analysis cannot use magnetic projection, inverse "
+                           "density, or Elsasser options");
   out.input_file = input.DoesParameterExist(block, "input_file")
                        ? input.GetString(block, "input_file")
                        : "mesh fields";
@@ -868,8 +894,9 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
                              "Select at least one MHD donor shell");
   }
   const double density_fraction =
-      out.mode == "compressible" ? input.GetOrAddReal(block, "mhd_density_fraction", 1.)
-                                 : 0.;
+      out.mode == "compressible" || out.IsHydro()
+          ? input.GetOrAddReal(block, "mhd_density_fraction", 1.)
+          : 0.;
   const Real longitudinal_fraction =
       out.mode == "incompressible"
           ? 0.
@@ -877,8 +904,6 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
   PARTHENON_REQUIRE_THROWS(density_fraction >= 0 && density_fraction <= 1 &&
                                longitudinal_fraction >= 0 && longitudinal_fraction <= 1,
                            "MHD density and longitudinal fractions must be in [0,1]");
-  const bool elsasser_mediators =
-      input.GetOrAddBoolean(block, "mhd_elsasser_mediators", false);
   if (elsasser_mediators)
     out.descriptions["mhd_elsasser_mediator_terms"] =
         "cascade uses u_P minus polarity*b_P; coupling uses b_P";
@@ -928,13 +953,13 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
       FlowStatistics(out, ops, rho, velocity, pressure, gamma);
     }
     const bool legacy_split = input.GetOrAddBoolean(block, "mhd_legacy_split", true);
-    const bool inverse_density =
-        input.GetOrAddBoolean(block, "mhd_inverse_density", false);
     TransferAnalysis analysis(ops, out, rho, velocity, magnetic, pressure, acceleration,
                               density_fraction, longitudinal_fraction, legacy_split,
                               inverse_density, !setup);
     if (!setup) {
-      checkpoint.Report("Computing MHD shell energies and helicities", true);
+      checkpoint.Report(out.IsHydro() ? "Computing hydro shell energies"
+                                      : "Computing MHD shell energies and helicities",
+                        true);
       analysis.ExportEnergies();
       out.statistics["setup_seconds"] = Maximum(timer.seconds());
       Columns values;
@@ -957,7 +982,10 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
           ops, analysis.SnapshotInputs(rho, pressure), snapshot, out);
     }
     timer.reset();
-    if (donor_work) checkpoint.Report("Computing MHD and Elsasser donor columns", true);
+    if (donor_work)
+      checkpoint.Report(out.IsHydro() ? "Computing hydro donor columns"
+                                      : "Computing MHD and Elsasser donor columns",
+                        true);
     for (std::size_t q = 0; donor_work && q < n; ++q) {
       const auto key = "mhd/donor/" + std::to_string(q);
       if (checkpoint.FindRestored(key)) continue;
@@ -967,7 +995,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
       if (conditioning) conditioning->Prepare(q);
       analysis.Standard(q, columns, analysis.velocity, analysis.alfven, analysis.magnetic,
                         analysis.thermal, true, conditioning.get());
-      analysis.Elsasser(columns, analysis.velocity, analysis.alfven);
+      if (!out.IsHydro()) analysis.Elsasser(columns, analysis.velocity, analysis.alfven);
       ReduceColumns(columns);
       PlaceColumn(out, snapshot, matrices, columns, q, n);
       checkpoint.Save(key, std::move(columns));
@@ -996,8 +1024,9 @@ void MhdDiagnostics::Write(openPMD::Iteration &iteration) const {
   iteration.setAttribute("mhd_input_file", input_file);
   iteration.setAttribute("mhd_shell_edges", edges);
   iteration.setAttribute("mhd_normalization", std::string("spatial sum"));
-  iteration.setAttribute("mhd_units",
-                         std::string("input units; magnetic energy density B^2/2"));
+  iteration.setAttribute(
+      "mhd_units", std::string(IsHydro() ? "input units"
+                                         : "input units; magnetic energy density B^2/2"));
   iteration.setAttribute("mhd_matrix_axes", std::string("receiver,donor"));
   iteration.setAttribute("mhd_flux_sign",
                          std::string("positive: low to high wavenumbers"));

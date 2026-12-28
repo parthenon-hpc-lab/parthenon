@@ -552,7 +552,7 @@ additional identities in a separate MHD regression.
 ### Running the MHD diagnostics
 
 The new controls belong to `<energy_transfer>`. Set `mhd_mode` to
-`compressible`, `frozen`, or `incompressible`. These modes default to
+`compressible`, `frozen`, `incompressible`, or `hydro`. These modes default to
 the new diagnostics and let the existing `compute_*` switches opt in to
 legacy terms. `mhd_mode = none` retains the legacy defaults.
 
@@ -578,6 +578,15 @@ internal-energy work. `mhd_RR` is root-density redistribution.
 `mhd_z_plus_classical` and `mhd_z_minus_classical` are the advective-only
 incompressible cascades, alongside the matched discrete skew transfers.
 The [verification overview](verification/README.md) provides the exact workflow.
+
+For a pure gas snapshot, `mhd_mode = hydro` reads density and velocity or
+momentum and reads pressure or reconstructs it from total energy. The hydro
+mode shares the shell definitions, transfer normalization, restart behavior,
+and `mhd_` output names. It exports the kinetic, internal-energy and
+root-density channels `UU`, `PU`, `SUP`, `USP`, `SS` and `RR`, with `FU`
+when forcing is requested. It also supports the corresponding mediator terms,
+octave kinetic and velocity power, and Fourier restriction of the gas fields.
+[Hydro mode and verification](verification/hydro.md)
 
 ### Reference snapshot input decks
 
@@ -664,6 +673,7 @@ records and attributes.
 | `mhd_theory_octaves` | Comma-separated lower Fourier mode radii for octaves `[k,2k)`. The default is `2,4`. |
 | `mhd_theory_pair_separations`, `mhd_theory_guide_ratios` | Even separations in cells and filter-to-separation ratios. Pair sampling is off until separations are provided. The default guide ratios are `2,4,8`. |
 | `mhd_theory_log_bins`, `mhd_theory_log_min`, `mhd_theory_log_max`, `mhd_theory_field_floor` | Shared log10 histogram bins and the weak-field threshold in code magnetic units. Defaults are 24, −4, 2, and 1e−12. |
+| `mhd_theory_joint_pairs` | Comma-separated `first:second` pairs of cell quantities, or `all` for every available pair. Empty by default. Exports joint counts and density sums for volume- and mass-weighted conditional PDFs. [Quantities and bin conventions](verification/joint-histograms.md) |
 | `mhd_theory_geometry` | Add curvature, magnetic stress, band acceleration, coarse EMF, guide propagation, strain, and sweeping diagnostics. Off by default. |
 | `mhd_theory_mean_frame` | Add a two-dimensional parallel/perpendicular spectrum relative to the box mean field when it exceeds the weak-field threshold. Off by default. |
 | `mhd_theory_local_windows` | Comma-separated FFT window widths in cells, for example `16,32`. Each width must be even, fit in the box, and have a half-width that divides the grid side. Empty by default. |

@@ -95,15 +95,16 @@ def read_output(path):
 def write_input(path, density, u, b, pressure, acceleration=None, conserved=False):
     data = {"rho": density}
     vel_name = "mom" if conserved else "vel"
+    magnetic_squared = np.sum(b**2, axis=0) if b is not None and conserved else 0
     data["total_energy" if conserved else "pres"] = (
-        pressure / (5 / 3 - 1)
-        + (density * np.sum(u**2, axis=0) + np.sum(b**2, axis=0)) / 2
+        pressure / (5 / 3 - 1) + (density * np.sum(u**2, axis=0) + magnetic_squared) / 2
         if conserved
         else pressure
     )
     for i, d in enumerate("xyz"):
         data[f"{vel_name}_{d}"] = u[i] * density if conserved else u[i]
-        data[f"mag_{d}"] = b[i]
+        if b is not None:
+            data[f"mag_{d}"] = b[i]
         if acceleration is not None:
             data[f"acc_{d}"] = acceleration[i]
     with adios2.Stream(str(path), "w") as stream:

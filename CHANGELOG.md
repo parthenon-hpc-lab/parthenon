@@ -6,6 +6,7 @@
 
 ### Added (new features/APIs/variables/...)
 
+- Add hydro spectral diagnostics and configurable joint snapshot histograms to the energy-transfer example.
 
 ### Changed (changing behavior/API/variables/...)
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`

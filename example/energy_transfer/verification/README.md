@@ -74,6 +74,8 @@ The largest required normalized residual on the native cases was
 | First-cell sampling and paired legacy/MHD exports | Manufactured CPU/CUDA, CUDA at 512³ and 256³ | [Stride sampling](stride-sampling.md) |
 | Interrupted analysis, checkpoint failures, rank-count changes, and low-pass BP5 reuse | Manufactured CPU/CUDA and earlier CUDA restart at 256³ | [Checkpoint and restart](checkpoint-restart.md) |
 | Snapshot state, spectra, reference-density Elsässer power, and forcing | Manufactured CPU/CUDA and common-cutoff CUDA at 64³ and 128³ | [Theory state and forcing](theory-state.md) |
+| Joint histograms for conditional PDFs | Manufactured gas and magnetic fields | [Joint histograms](joint-histograms.md) |
+| Hydro spectral transfers and snapshot diagnostics | Manufactured primitive and conserved BP5 inputs | [Hydro mode](hydro.md) |
 | Mach-conditioned work and decomposition across mediators | Manufactured CPU/CUDA, including restart, and common-cutoff CUDA at 64³ and 128³ | [Theory work and mediator closure](theory-work.md) |
 | Local guide estimators, alignment, polarity, and magnetic geometry | Manufactured CPU/CUDA and common-cutoff CUDA at 64³ and 128³ | [Theory guide-field checks](theory-guide.md) |
 | Windowed local parallel/perpendicular fluctuation spectra, mean-power closure, and restart | Manufactured rotating folds, zero field and uniform oblique field, plus the 128³ low-pass reference on CUDA | [Local spectrum](local-spectrum.md) |

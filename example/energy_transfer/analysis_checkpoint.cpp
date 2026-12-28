@@ -74,7 +74,8 @@ std::string Signature(parthenon::ParameterInput &input, const std::string &sourc
     const bool forcing = input.GetBoolean("energy_transfer", "compute_FU") ||
                          (input.DoesParameterExist("energy_transfer", "mhd_forcing") &&
                           input.GetBoolean("energy_transfer", "mhd_forcing"));
-    result << "low-pass " << forcing << '\n';
+    result << "low-pass " << forcing << ' '
+           << (input.GetString("energy_transfer", "mhd_mode") != "hydro") << '\n';
   }
   std::map<std::string, std::string> parameters;
   for (const auto &block : input.GetBlockNames()) {

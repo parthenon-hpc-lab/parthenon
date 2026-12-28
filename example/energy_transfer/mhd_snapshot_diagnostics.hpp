@@ -1,6 +1,8 @@
 #ifndef EXAMPLE_ENERGY_TRANSFER_MHD_SNAPSHOT_DIAGNOSTICS_HPP_
 #define EXAMPLE_ENERGY_TRANSFER_MHD_SNAPSHOT_DIAGNOSTICS_HPP_
 
+#include <utility>
+
 #include "analysis_checkpoint.hpp"
 #include "mhd_spectral.hpp"
 
@@ -9,6 +11,21 @@ namespace energy_transfer {
 struct SnapshotFields {
   const Field &rho, &velocity, &magnetic, &pressure, &acceleration, &weighted;
   const FourierField &velocity_ft, &magnetic_ft, &weighted_ft, &density_ft, &force_ft;
+};
+
+enum class SnapshotQuantity {
+  rho,
+  pressure,
+  speed,
+  sound_speed,
+  sonic_mach,
+  kinetic_energy,
+  internal_energy,
+  magnetic_strength,
+  alfven_speed,
+  alfven_mach,
+  plasma_beta,
+  magnetic_energy
 };
 
 struct SnapshotOptions {
@@ -24,6 +41,7 @@ struct SnapshotOptions {
   int bins = 0;
   double log_min = 0, log_max = 0, field_floor = 0;
   std::vector<double> octaves, guide_ratios;
+  std::vector<std::pair<SnapshotQuantity, SnapshotQuantity>> joint_pairs;
   std::vector<int> local_windows;
   double local_min_coherence = 0.;
   std::vector<int> separations, receivers, donors, mediators, mediator_donors;

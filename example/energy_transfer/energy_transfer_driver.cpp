@@ -355,16 +355,24 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       pinput->GetOrAddBoolean("energy_transfer", "compute_UBPbb", false);
   const auto compute_PU = pinput->GetOrAddBoolean("energy_transfer", "compute_PU", false);
   const auto compute_FU = pinput->GetOrAddBoolean("energy_transfer", "compute_FU", false);
-  const auto mhd_mode = pinput->GetOrAddString("energy_transfer", "mhd_mode", "none");
+  const auto mhd_mode = pinput->GetOrAddString(
+      "energy_transfer", "mhd_mode", "none",
+      "Spectral diagnostics mode: none, compressible, frozen, incompressible, or hydro");
   PARTHENON_REQUIRE_THROWS(
       mhd_mode == "none" || mhd_mode == "compressible" || mhd_mode == "frozen" ||
-          mhd_mode == "incompressible",
-      "mhd_mode must be none, compressible, frozen, or incompressible");
+          mhd_mode == "incompressible" || mhd_mode == "hydro",
+      "mhd_mode must be none, compressible, frozen, incompressible, or hydro");
   const bool compute_mhd = mhd_mode != "none";
+  const bool hydro = mhd_mode == "hydro";
   const auto compute_theory =
       pinput->GetOrAddBoolean("energy_transfer", "mhd_theory", false);
   PARTHENON_REQUIRE_THROWS(!compute_theory || compute_mhd,
                            "mhd_theory requires an MHD analysis mode");
+  PARTHENON_REQUIRE_THROWS(
+      compute_theory ||
+          !pinput->DoesParameterExist("energy_transfer", "mhd_theory_joint_pairs") ||
+          pinput->GetString("energy_transfer", "mhd_theory_joint_pairs").empty(),
+      "mhd_theory_joint_pairs requires mhd_theory=true");
   const auto low_pass_resolution =
       pinput->GetOrAddInteger("energy_transfer", "low_pass_resolution", 0);
   const bool low_pass_only =
@@ -511,15 +519,18 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   // --- Allocate real-space working arrays (only what's needed) ---
   const bool need_mag =
       compute_BB || compute_BUT || compute_UBTb || compute_BUPbb || compute_UBPbb;
+  PARTHENON_REQUIRE_THROWS(
+      !hydro || !(need_mag || compute_spec_B),
+      "Hydro analysis cannot calculate magnetic transfers or spectra");
   const bool need_b_flat = compute_BUT || compute_UBTb;
   const bool need_FT_b = compute_UBTb;
   const bool need_DivU = compute_UU || compute_BB;
   const bool need_FT_W = compute_UU || compute_UBTb || compute_UBPbb || compute_BUT ||
                          compute_BUPbb || compute_PU || compute_FU;
   const bool need_scalar_scratch = compute_UBTb || compute_BUPbb;
-  const bool need_mag_loaded = need_mag || compute_spec_B || compute_mhd ||
-                               low_pass_resolution > 0 ||
-                               (input_conserved && need_pressure);
+  const bool need_mag_loaded =
+      !hydro && (need_mag || compute_spec_B || compute_mhd || low_pass_resolution > 0 ||
+                 (input_conserved && need_pressure));
 
   parthenon::ParArray1D<Real> rho_flat("rho_flat", fft_size_inbox);
   parthenon::ParArray1D<Real> vel_flat("vel_flat", 3 * fft_size_inbox);
@@ -756,9 +767,11 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
               Real b2 = 0.0;
               for (int n = 0; n < 3; n++) {
                 const Real v = vel_flat(n * fft_size_inbox + idx);
-                const Real b = mag_flat(n * fft_size_inbox + idx);
                 v2 += v * v;
-                b2 += b * b;
+                if (need_mag_loaded) {
+                  const Real b = mag_flat(n * fft_size_inbox + idx);
+                  b2 += b * b;
+                }
               }
               pres_flat(idx) =
                   gm1 * (pres_flat(idx) - 0.5 * rho_flat(idx) * v2 - 0.5 * b2);

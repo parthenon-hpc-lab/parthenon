@@ -38,8 +38,18 @@ def named(attrs, data, record, labels):
     )
 
 
+def conditional_pdf(attrs, data, pair, weight="volume_cells"):
+    """Return log10 bin edges and p(log10(second) | first bin) for regular bins."""
+    edges = np.asarray(attrs[P + "log10_bin_edges"])
+    index = np.atleast_1d(attrs[P + "joint_pairs"]).tolist().index(pair)
+    column = attrs[P + "joint_weights"].index(weight)
+    bins = edges.size - 1
+    counts = data[D + "state_joint"][index, :bins, :bins, column]
+    return edges, divide(counts, counts.sum(axis=1, keepdims=True) * np.diff(edges))
+
+
 def flux_summary(attrs, data, points, upper_mode):
-    if "BUT" not in data:
+    if "UU" not in data:
         return {}
     edges = np.asarray(attrs["mhd_shell_edges"])
     upper = edges[1:]
@@ -48,6 +58,15 @@ def flux_summary(attrs, data, points, upper_mode):
     cuts = upper[kept][:-1]
     if cuts.size == 0:
         return {}
+    if attrs.get("mhd_mode") == "hydro":
+        uu = data["UU"][np.ix_(kept, kept)] / points
+        return {
+            "cutoffs_mode": cuts,
+            "flux_per_cell": {
+                "kinetic": [uu[s:, :s].sum() for s in range(1, kept.size)]
+            },
+            "shell_upper_mode": upper[kept],
+        }
     uu, bb, but, bup = (
         data[key][np.ix_(kept, kept)] / points for key in ("UU", "BB", "BUT", "BUPbb")
     )
@@ -132,8 +151,11 @@ def summarize(attrs, data, upper_mode):
     points = int(state["weight"][0])
     assert spectra["mode_count"].sum() == points
     check_precision = 5e-6 if attrs["mhd_real_bits"] == 32 else 2e-10
+    hydro = attrs.get("mhd_mode") == "hydro"
     for term in ("kinetic_energy", "magnetic_energy"):
-        if term == "kinetic_energy" and attrs.get("mhd_density_fraction") != 1:
+        if term not in state or (
+            term == "kinetic_energy" and attrs.get("mhd_density_fraction") != 1
+        ):
             continue  # The physical state moments retain source density.
         spectrum = "weighted_kinetic_energy" if term == "kinetic_energy" else term
         np.testing.assert_allclose(
@@ -143,11 +165,13 @@ def summarize(attrs, data, upper_mode):
     for i, weight in enumerate(("volume", "mass")):
         values = {key: value[i] / state["weight"][i] for key, value in state.items()}
         for quantity in ("alfven_mach", "alfven_mach_squared", "plasma_beta"):
-            values[quantity] = float(
-                divide(state[quantity][i], state["valid_magnetic_weight"][i])
-            )
+            if quantity in state:
+                values[quantity] = float(
+                    divide(state[quantity][i], state["valid_magnetic_weight"][i])
+                )
         for speed in ("alfven_speed", "sound_speed", "alfven_mach", "sonic_mach"):
-            values[speed + "_rms"] = np.sqrt(values[speed + "_squared"])
+            if speed in values:
+                values[speed + "_rms"] = np.sqrt(values[speed + "_squared"])
         if not attrs[P + "forcing_available"]:
             values["forcing_power"] = None
         table[weight] = values
@@ -167,23 +191,45 @@ def summarize(attrs, data, upper_mode):
                 "analysis_shape",
                 "input_low_pass_cutoff_mode",
                 "mhd_magnetic_projection",
+                "mhd_mode",
             )
         },
         "state": table,
-        "box_rms_speed_ratio": attrs[P + "box_rms_speed_ratio"],
-        "box_energy_ratio_sqrt": attrs[P + "energy_ratio_sqrt"],
-        "magnetic_integral_length": attrs[P + "magnetic_integral_length"],
-        "magnetic_power_peak_bin": attrs[P + "magnetic_power_peak_bin"],
-        "log_magnetic_power_peak_bin": attrs[P + "log_magnetic_power_peak_bin"],
         "signed_shell_fluxes": flux_summary(attrs, data, points, upper_mode),
         "sampling": "spatial samples in one snapshot, with overlapping pairs",
     }
-    plus, minus = spectra["z0_plus_energy"], spectra["z0_minus_energy"]
-    result["reference_density_elsasser"] = {
-        "sigma_c_by_mode_bin": divide(plus - minus, plus + minus),
-        "sigma_r_by_mode_bin": divide(spectra["z0_residual_energy"], plus + minus),
-        "energy_plus_over_minus": divide(plus, minus),
-    }
+    if not hydro:
+        plus, minus = spectra["z0_plus_energy"], spectra["z0_minus_energy"]
+        result.update(
+            box_rms_speed_ratio=attrs[P + "box_rms_speed_ratio"],
+            box_energy_ratio_sqrt=attrs[P + "energy_ratio_sqrt"],
+            magnetic_integral_length=attrs[P + "magnetic_integral_length"],
+            magnetic_power_peak_bin=attrs[P + "magnetic_power_peak_bin"],
+            log_magnetic_power_peak_bin=attrs[P + "log_magnetic_power_peak_bin"],
+            reference_density_elsasser={
+                "sigma_c_by_mode_bin": divide(plus - minus, plus + minus),
+                "sigma_r_by_mode_bin": divide(
+                    spectra["z0_residual_energy"], plus + minus
+                ),
+                "energy_plus_over_minus": divide(plus, minus),
+            },
+        )
+    if D + "state_joint" in data:
+        hist = data[D + "state_joint"]
+        totals = hist.sum(axis=(1, 2))
+        np.testing.assert_array_equal(totals[:, 0], points)
+        np.testing.assert_allclose(
+            totals[:, 1], state["weight"][1], rtol=check_precision
+        )
+        bins = len(attrs[P + "log10_bin_edges"]) - 1
+        result["joint_histograms"] = {
+            "pairs": attrs[P + "joint_pairs"],
+            "weights": attrs[P + "joint_weights"],
+            "totals": totals,
+            "regular_bin_fractions": divide(
+                hist[:, :bins, :bins, :].sum(axis=(1, 2)), totals
+            ),
+        }
     if D + "mean_frame_spectra" in data:
         frame = named(attrs, data, "mean_frame_spectra", "spectrum_moments")
         result["mean_field_frame"] = {
@@ -204,7 +250,12 @@ def summarize(attrs, data, upper_mode):
         basis = check(attrs, data)
         assert not basis["failures"], basis["failures"]
         result["mhd_max_required_residual"] = basis["max_required_residual"]
-    if D + "octave_power" in data:
+    if hydro and D + "octave_power" in data:
+        result["octaves"] = {
+            "lower_mode": attrs[P + "octave_lower_mode"],
+            **named(attrs, data, "octave_power", "octave_power_labels"),
+        }
+    if D + "octave_mach" in data:
         m = named(attrs, data, "octave_mach", "mach_moments")
         bins = len(attrs[P + "log10_bin_edges"]) - 1
         counts = m["count"].sum(axis=-1)
@@ -323,10 +374,13 @@ def budget(attrs, data, previous, following):
         "forcing_available": "FU" in data,
         "losses": "explicit and numerical losses are unavailable in these exports",
     }
-    for energy, terms in (
+    channels = (
         ("energy_u", ("UU", "BUT", "BUPbb", "PU")),
         ("energy_b", ("BB", "UBTb", "UBPbb")),
-    ):
+    )
+    if attrs.get("mhd_mode") == "hydro":
+        channels = (("energy_u", ("UU", "PU")),)
+    for energy, terms in channels:
         derivative = (
             (hl / hr) * (d2[energy] - data[energy])
             + (hr / hl) * (data[energy] - d0[energy])
@@ -353,6 +407,8 @@ def plot(attrs, data, report, path):
         ("weighted_kinetic_energy", "Kinetic"),
         ("magnetic_energy", "Magnetic"),
     ):
+        if key not in spectra:
+            continue
         select = (radius > 0) & (spectra[key] > 0)
         ax.loglog(radius[select], spectra[key][select], label=label)
     cutoff = attrs.get("input_low_pass_cutoff_mode")
@@ -365,13 +421,15 @@ def plot(attrs, data, report, path):
     flux = report["signed_shell_fluxes"]
     if flux:
         for key in ("mechanical", "kinetic", "magnetic", "tension"):
-            ax.plot(flux["cutoffs_mode"], flux["flux_per_cell"][key], label=key)
+            if key in flux["flux_per_cell"]:
+                ax.plot(flux["cutoffs_mode"], flux["flux_per_cell"][key], label=key)
         ax.axvline(8, color="0.5", linestyle=":")
         ax.legend()
     ax.set(xscale="log", xlabel="Cutoff mode radius", ylabel="Signed flux per cell")
 
     ax = grid[1, 0]
-    if octaves := report.get("octaves"):
+    octaves = report.get("octaves", {})
+    if "sub_alfvenic_volume_fraction" in octaves:
         for j, label in enumerate(("Guide modes < k", "Guide modes < k/2")):
             ax.plot(
                 octaves["lower_mode"],
@@ -380,12 +438,11 @@ def plot(attrs, data, report, path):
                 label=label,
             )
         ax.legend()
-    ax.set(
-        xscale="log",
-        xlabel="Octave lower mode k",
-        ylabel="Volume fraction with local Mach < 1",
-        ylim=(-0.03, 1.03),
-    )
+        ax.set(ylabel="Volume fraction with local Mach < 1", ylim=(-0.03, 1.03))
+    elif "kinetic_energy" in octaves:
+        ax.plot(octaves["lower_mode"], octaves["kinetic_energy"], "o-")
+        ax.set(ylabel="Kinetic energy per cell")
+    ax.set(xscale="log", xlabel="Octave lower mode k")
 
     ax = grid[1, 1]
     if pairs := report.get("pairs"):

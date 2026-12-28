@@ -49,6 +49,8 @@ struct MhdDiagnostics {
   double box_length = 0;
   double gamma = 0;
 
+  bool IsHydro() const { return mode == "hydro"; }
+
   // Called on rank 0. Keep the datasets alive until the series flushes.
   void Write(openPMD::Iteration &iteration) const;
 };
