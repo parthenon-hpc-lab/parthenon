@@ -9,6 +9,7 @@
 - Add hydro spectral diagnostics and configurable joint snapshot histograms to the energy-transfer example.
 
 ### Changed (changing behavior/API/variables/...)
+- Group energy-transfer inputs and BP5 diagnostics by analysis unit. Existing flat decks and BP5 exports have compatibility readers.
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
 - [[PR 1481]](https://github.com/parthenon-hpc-lab/parthenon/pull/1481) Show warning for non standard compliant characters field labels and support internal replacement on output
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Rename boundary buffer ids/comm channels to comm lanes (`MeshData::SetBoundBufferId` -> `MeshData::SetCommLane`, `Mesh::SetNumberOfCommChannels` -> `Mesh::SetNumberOfCommLanes`, old names are removed) and make `MeshData::partition` a pointer to the `BlockListPartition` the `MeshData` was built from

@@ -9,7 +9,8 @@ import tempfile
 
 import adios2
 import numpy as np
-import openpmd_api as opmd
+
+from analysis_output import read_output
 
 
 def deck(resolution, blocks, length=2 * np.pi, **options):
@@ -72,24 +73,6 @@ def run(executable, directory, ranks, settings, launcher="mpiexec"):
             flush=True,
         )
         raise
-
-
-def read_output(path):
-    series = opmd.Series(str(path), opmd.Access.read_only)
-    iteration = series.iterations[next(iter(series.iterations))]
-    attrs = {
-        key: iteration.get_attribute(key)
-        for key in iteration.attributes
-        if key.startswith("mhd_")
-    }
-    data = {
-        key.removeprefix("mhd_"): mesh[opmd.Mesh_Record_Component.SCALAR].load_chunk()
-        for key, mesh in iteration.meshes.items()
-        if key.startswith("mhd_")
-    }
-    series.flush()
-    series.close()
-    return attrs, data
 
 
 def write_input(path, density, u, b, pressure, acceleration=None, conserved=False):

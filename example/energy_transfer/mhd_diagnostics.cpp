@@ -1,6 +1,7 @@
 #include "mhd_diagnostics.hpp"
 
 #include "analysis_checkpoint.hpp"
+#include "analysis_options.hpp"
 #include "mhd_snapshot_diagnostics.hpp"
 
 #include <algorithm>
@@ -47,8 +48,6 @@ std::vector<int> SelectShellIndices(const std::string &text, int count) {
 }
 
 namespace {
-
-constexpr auto block = "energy_transfer";
 
 using ShellValues = std::array<std::vector<double>, 2>;
 
@@ -605,7 +604,7 @@ class TransferAnalysis {
 
       Kokkos::deep_copy(rhs, Real{});
       ops.Transport(v, z, z_ft, rhs, -0.5, 0.);
-      if (complete && out.mode == "incompressible") {
+      if (complete && out.formulation == "incompressible") {
         const auto classical = products.Contract(rhs, weighted_ft, magnetic_ft);
         const std::string name = s == 1 ? "z_plus_classical" : "z_minus_classical";
         AddColumn(mat, name, classical[0]);
@@ -841,31 +840,39 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
                           const Field &rho, const Field &velocity, const Field &magnetic,
                           const Field &pressure, const Field &acceleration,
                           const std::vector<double> &edges, Real length, Real gamma,
-                          AnalysisCheckpoint &checkpoint) {
+                          AnalysisCheckpoint &checkpoint, bool transfers_enabled,
+                          bool mediators_enabled) {
   Kokkos::Timer timer;
   MhdDiagnostics out;
-  out.mode = input.GetString(block, "mhd_mode");
-  out.magnetic_projection = out.mode == "incompressible" ||
-                            input.GetOrAddBoolean(block, "mhd_project_magnetic", false);
-  out.include_mean = input.GetOrAddBoolean(block, "mhd_include_mean", true);
-  out.include_overflow = input.GetOrAddBoolean(block, "mhd_include_overflow", true);
-  out.pressure_donors = input.GetOrAddBoolean(block, "mhd_pressure_donors", false);
-  const bool inverse_density = input.GetOrAddBoolean(block, "mhd_inverse_density", false);
+  out.formulation = input.GetOrAddString(
+      theory_block, "formulation", "compressible",
+      std::vector<std::string>{"compressible", "frozen_density", "incompressible"});
+  const bool hydro = input.GetString(input_block, "physics") == "hydro";
+  PARTHENON_REQUIRE_THROWS(!hydro || out.formulation == "compressible",
+                           "Hydro supports the compressible formulation");
+  out.mode = hydro ? "hydro" : out.formulation;
+  out.magnetic_projection =
+      out.formulation == "incompressible" ||
+      input.GetOrAddBoolean(theory_block, "project_magnetic", false);
+  out.include_mean = input.GetOrAddBoolean(theory_block, "include_mean", true);
+  out.include_overflow = input.GetOrAddBoolean(theory_block, "include_overflow", true);
+  out.pressure_donors = transfers_enabled &&
+                        input.GetOrAddBoolean(transfers_block, "pressure_donors", false);
+  const bool inverse_density =
+      transfers_enabled &&
+      input.GetOrAddBoolean(transfers_block, "inverse_density", false);
   const bool elsasser_mediators =
-      input.GetOrAddBoolean(block, "mhd_elsasser_mediators", false);
+      mediators_enabled && input.GetOrAddBoolean(mediators_block, "elsasser", false);
   PARTHENON_REQUIRE_THROWS(!out.IsHydro() ||
                                !(out.magnetic_projection || out.pressure_donors ||
                                  inverse_density || elsasser_mediators),
                            "Hydro analysis cannot use magnetic projection, inverse "
                            "density, or Elsasser options");
-  out.input_file = input.DoesParameterExist(block, "input_file")
-                       ? input.GetString(block, "input_file")
-                       : "mesh fields";
   out.resolution = fft.GetKernelHelper().nx1;
   out.box_length = length;
   out.gamma = gamma;
 
-  const int stride = input.GetOrAddInteger(block, "mhd_shell_stride", 1);
+  const int stride = input.GetOrAddInteger(theory_block, "shell_stride", 1);
   PARTHENON_REQUIRE_THROWS(stride > 0, "mhd_shell_stride must be positive");
   out.edges.push_back(edges.front());
   for (std::size_t i = stride; i + 1 < edges.size(); i += stride)
@@ -886,32 +893,30 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
     }
   }
   const auto n = out.edges.size() - 1;
-  out.mediators = SelectShellIndices(input.GetOrAddString(block, "mhd_mediators", ""), n);
+  if (mediators_enabled)
+    out.mediators =
+        SelectShellIndices(input.GetOrAddString(mediators_block, "shells", "all"), n);
   if (!out.mediators.empty()) {
     out.mediator_donors =
-        SelectShellIndices(input.GetOrAddString(block, "mhd_mediator_donors", "all"), n);
+        SelectShellIndices(input.GetOrAddString(mediators_block, "donors", "all"), n);
     PARTHENON_REQUIRE_THROWS(!out.mediator_donors.empty(),
                              "Select at least one MHD donor shell");
   }
   const double density_fraction =
-      out.mode == "compressible" || out.IsHydro()
-          ? input.GetOrAddReal(block, "mhd_density_fraction", 1.)
+      out.formulation == "compressible"
+          ? input.GetOrAddReal(theory_block, "density_fraction", 1.)
           : 0.;
   const Real longitudinal_fraction =
-      out.mode == "incompressible"
+      out.formulation == "incompressible"
           ? 0.
-          : input.GetOrAddReal(block, "mhd_longitudinal_fraction", 1.);
+          : input.GetOrAddReal(theory_block, "longitudinal_fraction", 1.);
   PARTHENON_REQUIRE_THROWS(density_fraction >= 0 && density_fraction <= 1 &&
                                longitudinal_fraction >= 0 && longitudinal_fraction <= 1,
                            "MHD density and longitudinal fractions must be in [0,1]");
   if (elsasser_mediators)
     out.descriptions["mhd_elsasser_mediator_terms"] =
         "cascade uses u_P minus polarity*b_P; coupling uses b_P";
-  const SnapshotOptions snapshot(input, out);
-  if (snapshot.only) {
-    out.mediators.clear();
-    out.mediator_donors.clear();
-  }
+  const SnapshotOptions snapshot(input, out, transfers_enabled);
   const auto *setup = checkpoint.FindRestored("mhd/setup");
   if (setup) {
     for (const auto &[name, values] : *setup) {
@@ -924,7 +929,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
 
   Columns matrices;
   bool donor_work = false;
-  for (std::size_t q = 0; !snapshot.only && q < n; ++q) {
+  for (std::size_t q = 0; transfers_enabled && q < n; ++q) {
     const auto *saved = checkpoint.FindRestored("mhd/donor/" + std::to_string(q));
     if (saved)
       PlaceColumn(out, snapshot, matrices, *saved, q, n);
@@ -952,15 +957,18 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
       out.statistics["longitudinal_fraction"] = longitudinal_fraction;
       FlowStatistics(out, ops, rho, velocity, pressure, gamma);
     }
-    const bool legacy_split = input.GetOrAddBoolean(block, "mhd_legacy_split", true);
+    const bool legacy_split =
+        transfers_enabled && input.GetOrAddBoolean(transfers_block, "legacy_split", true);
     TransferAnalysis analysis(ops, out, rho, velocity, magnetic, pressure, acceleration,
                               density_fraction, longitudinal_fraction, legacy_split,
                               inverse_density, !setup);
     if (!setup) {
-      checkpoint.Report(out.IsHydro() ? "Computing hydro shell energies"
-                                      : "Computing MHD shell energies and helicities",
-                        true);
-      analysis.ExportEnergies();
+      if (transfers_enabled || mediators_enabled) {
+        checkpoint.Report(out.IsHydro() ? "Computing hydro shell energies"
+                                        : "Computing MHD shell energies and helicities",
+                          true);
+        analysis.ExportEnergies();
+      }
       out.statistics["setup_seconds"] = Maximum(timer.seconds());
       Columns values;
       for (const auto &[name, value] : out.statistics)
@@ -1018,53 +1026,6 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
   return out;
 }
 
-void MhdDiagnostics::Write(openPMD::Iteration &iteration) const {
-  if (mode.empty()) return;
-  iteration.setAttribute("mhd_mode", mode);
-  iteration.setAttribute("mhd_input_file", input_file);
-  iteration.setAttribute("mhd_shell_edges", edges);
-  iteration.setAttribute("mhd_normalization", std::string("spatial sum"));
-  iteration.setAttribute(
-      "mhd_units", std::string(IsHydro() ? "input units"
-                                         : "input units; magnetic energy density B^2/2"));
-  iteration.setAttribute("mhd_matrix_axes", std::string("receiver,donor"));
-  iteration.setAttribute("mhd_flux_sign",
-                         std::string("positive: low to high wavenumbers"));
-  iteration.setAttribute(
-      "mhd_operator",
-      std::string("periodic spectral skew form; zero Nyquist derivative"));
-  iteration.setAttribute("mhd_magnetic_projection", int(magnetic_projection));
-  iteration.setAttribute("mhd_include_mean", int(include_mean));
-  iteration.setAttribute("mhd_include_overflow", int(include_overflow));
-  iteration.setAttribute("mhd_pressure_donors", int(pressure_donors));
-  iteration.setAttribute("mhd_resolution", resolution);
-  iteration.setAttribute("mhd_rank_count", parthenon::Globals::nranks);
-  iteration.setAttribute("mhd_execution_space",
-                         std::string(Kokkos::DefaultExecutionSpace::name()));
-  iteration.setAttribute("mhd_real_bits", int(sizeof(Real) * 8));
-  iteration.setAttribute("mhd_box_length", box_length);
-  iteration.setAttribute("mhd_gamma", gamma);
-  if (!mediators.empty()) {
-    iteration.setAttribute("mhd_mediator_shells", mediators);
-    iteration.setAttribute("mhd_mediator_donor_shells", mediator_donors);
-    iteration.setAttribute("mhd_triad_axes", std::string("mediator,receiver,donor"));
-  }
-  for (auto &[name, value] : statistics)
-    iteration.setAttribute("mhd_" + name, value);
-  for (const auto &[name, value] : descriptions)
-    iteration.setAttribute(name, value);
-  for (const auto &[name, value] : coordinates)
-    if (!value.empty()) iteration.setAttribute(name, value);
-  for (const auto &[name, value] : labels)
-    if (!value.empty()) iteration.setAttribute(name, value);
-  for (const auto &[name, dataset] : datasets) {
-    auto field = iteration.meshes[name][openPMD::MeshRecordComponent::SCALAR];
-    field.resetDataset(openPMD::Dataset(openPMD::Datatype::DOUBLE, dataset.shape));
-    field.storeChunkRaw(dataset.values.data(), openPMD::Offset(dataset.shape.size(), 0),
-                        dataset.shape);
-  }
-}
-
 void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
                   const std::string &filename, const std::string &source,
                   const Field &rho, const Field &velocity, const Field &magnetic,
@@ -1101,6 +1062,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
   auto io = adios.DeclareIO("EnergyTransferLowPass");
   io.SetEngine("BP5");
   io.DefineAttribute(AnalysisCheckpoint::signature_attribute, signature);
+  io.DefineAttribute("input_physics", std::string(magnetic.extent(0) ? "mhd" : "hydro"));
   io.DefineAttribute("energy_transfer_source", source);
   io.DefineAttribute("energy_transfer_input_resolution", nx);
   io.DefineAttribute("energy_transfer_low_pass_cutoff", double(cutoff));

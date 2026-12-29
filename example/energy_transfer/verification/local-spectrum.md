@@ -3,11 +3,12 @@
 Enable the estimator in the periodic, cubic MHD theory analysis.
 
 ```text
-<energy_transfer>
-mhd_mode = compressible
-mhd_theory = true
-mhd_theory_local_windows = 16,32
-mhd_theory_local_min_coherence = 0.01
+<theory/spectra>
+enabled = true
+
+<theory/local_spectra>
+windows = 16,32
+min_coherence = 0.01
 ```
 
 A window of \(p\) cells uses a cell-centered, separable sine taper
@@ -42,11 +43,11 @@ interpreting anisotropy near this spacing.
 
 | Record | Axis order |
 |---|---|
-| `mhd_theory_local_frame_spectra` | Window width, absolute parallel mode, perpendicular mode, moment |
-| `mhd_theory_local_unassigned_spectra` | Window width, radial mode, moment |
-| `mhd_theory_local_nyquist_spectra` | Window width, radial mode, moment |
-| `mhd_theory_local_mean_power` | Window width, moment |
-| `mhd_theory_local_window_moments` | Window width, window statistic |
+| `theory_local_spectra_directional` | Window width, absolute parallel mode, perpendicular mode, moment |
+| `theory_local_spectra_unassigned` | Window width, radial mode, moment |
+| `theory_local_spectra_nyquist` | Window width, radial mode, moment |
+| `theory_local_spectra_mean_power` | Window width, moment |
+| `theory_local_spectra_window_moments` | Window width, window statistic |
 
 Unassigned power comes from weak or low-coherence guides. Nyquist power is
 stored separately because a window mode on a Nyquist plane has ambiguous

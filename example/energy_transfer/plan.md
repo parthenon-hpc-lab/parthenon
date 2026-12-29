@@ -28,16 +28,15 @@ Follows the standard Parthenon driver pattern:
 
 1. `main()` — ParthenonManager setup, register callbacks, init, execute, finalize
 2. `ProcessPackages()` — conditionally registers mesh fields (only when not reading
-   from file). Uses `DoesParameterExist("energy_transfer", "input_file")` to decide.
+   from file). It checks `file` in `<analysis/input>`.
 3. `ProblemGenerator()` — no-op (data loading handled in Execute)
 4. `EnergyTransferDriver::Execute()` — full analysis workflow
 
 ## Data Input
 
-Two mutually exclusive modes, selected by presence of `input_file` in the
-`<energy_transfer>` input block:
+The presence of `file` in `<analysis/input>` selects the input mode.
 
-### Mode 1: ADIOS2/bp5 file (`input_file = path/to/data.bp`)
+### Mode 1: ADIOS2/bp5 file (`file = path/to/data.bp`)
 
 - Reads directly into flat device arrays, bypassing meshblock fields entirely
 - File must end in `.bp`; validated at runtime
@@ -47,7 +46,7 @@ Two mutually exclusive modes, selected by presence of `input_file` in the
 - Each rank reads its local chunk via `SetSelection` based on `UniformGridHelper::LocalMeshBox`
 - Python conversion script: `external/energy-transfer-analysis/testing/enzo_to_bp5.py`
 
-### Mode 2: Meshblock fields (no `input_file` parameter)
+### Mode 2: Meshblock fields (file parameter omitted)
 
 - Registers `rho`, `vel`, `mag`, `acc`, `pres` fields in `ProcessPackages`
 - Gathers from meshblocks into flat arrays via `UniformGridHelper::FlatIndex`
@@ -59,7 +58,7 @@ Both paths feed into a shared `ComputeW` kernel: `W = sqrt(rho) * U`.
 
 ### Phase 1: Setup
 
-- Read configuration from `<energy_transfer>` input block
+- Read shared settings and enabled analysis blocks
 - Build shell edge array (linear or logarithmic binning)
 - Load fields (ADIOS2 or meshblock gather, see above)
 - Compute derived fields: `W = sqrt(rho) * U`, `b = B / sqrt(rho)`
@@ -237,28 +236,27 @@ regression checks the output layout and values against NumPy.
 - **Dimension validation**: file shape checked against mesh at startup
 - **Batched I/O**: ADIOS2 deferred mode with single PerformGets for all variables
 
-## Configuration (`<energy_transfer>` block)
+## Configuration
 
-```
-input_file = data.bp    # ADIOS2/bp5 input (must end in .bp); omit for meshblock mode
-binning = lin|log|test  # shell edge distribution
-num_shells = 20         # number of shells
-compute_UU = true       # kinetic transfer
-compute_flux_U = false  # direct hydrodynamic flux using U
-compute_flux_W = false  # direct hydrodynamic flux using W=sqrt(rho)*U
-compute_BB = false      # magnetic transfer
-compute_BUT = false     # magnetic tension
-compute_UBTb = false    # magnetic tension
-compute_BUPbb = false   # magnetic pressure
-compute_UBPbb = false   # magnetic pressure
-compute_PU = false      # pressure
-compute_FU = false      # forcing
-compute_spec_U = true   # velocity power spectrum
-compute_spec_rho = false # density power spectrum
-compute_spec_W = false  # density-weighted velocity power spectrum, W=sqrt(rho)*U
-compute_spec_B = false  # magnetic-field power spectrum
-output_file = transfer  # output filename base (produces transfer.%05T.bp)
-output_number = 0       # openPMD iteration/file number
+The input, output, legacy, and theory units use separate blocks.
+See the [analysis schema](analysis-schema.md) for all parameters and records.
+
+```ini
+<analysis/input>
+physics = mhd
+file = data.bp
+
+<theory>
+binning = lin
+num_shells = 20
+
+<analysis/legacy>
+compute_UU = true
+compute_spec_U = true
+
+<analysis/output>
+file = transfer
+iteration = 0
 ```
 
 ## Python Conversion Script
@@ -549,44 +547,19 @@ additional identities in a separate MHD regression.
   provides data on individual shell triples for the downstream modeling effort.
   [Lessinnes et al.](https://arxiv.org/abs/0807.5076)
 
-### Running the MHD diagnostics
+### Running the theory diagnostics
 
-The new controls belong to `<energy_transfer>`. Set `mhd_mode` to
-`compressible`, `frozen`, `incompressible`, or `hydro`. These modes default to
-the new diagnostics and let the existing `compute_*` switches opt in to
-legacy terms. `mhd_mode = none` retains the legacy defaults.
+Set the source physics in `<analysis/input>` and the formulation in
+`<theory>`. Add `<theory/transfers>` for shell-pair matrices and
+`<theory/mediators>` for mediator columns. Double-precision shell edges
+give consistent mode membership across CPU and GPU precision.
 
-| Parameter | Effect |
-|---|---|
-| `mhd_project_magnetic` | Apply the solenoidal magnetic projection. It is always applied in incompressible mode. |
-| `mhd_density_fraction`, `mhd_longitudinal_fraction` | Scale density fluctuations and the longitudinal velocity between zero and one. They default to one before the mode-specific reductions. |
-| `mhd_shell_stride` | Retain every specified shell edge and the last edge. Larger strides reduce the number of donor transforms. |
-| `mhd_include_mean`, `mhd_include_overflow` | Include the zero mode and any modes above the last requested edge. Both default to true for complete budgets. |
-| `mhd_mediators`, `mhd_mediator_donors` | Select comma-separated zero-based shell indices or `all`. Mediator computation is off by default. When mediators are selected their donors default to all shells. |
-| `mhd_pressure_donors`, `mhd_legacy_split`, `mhd_forcing` | Enable the magnetic-pressure donor-polarity split, the product-rule comparison, or loading acceleration. Only the product-rule comparison is on by default. |
-| `mhd_inverse_density` | Export the contribution of `1/sqrt(rho) - 1/sqrt(mean(rho))` in tension and pressure, keeping the other donor and receiver fields fixed. Off by default. |
-| `low_pass_resolution`, `low_pass_cutoff`, `low_pass_output`, `low_pass_only` | Write rank-local coarse primitive data to a new BP5 input. The output resolution must divide the source grid size. The cutoff defaults to half of the coarse resolution and is exclusive. Use `low_pass_only = true` to finish after restriction. |
-| `input_stride` | Sample BP5 cells starting at index zero on each axis. The source shape must equal the analysis mesh shape times the stride. The default of one reads every cell. |
-| `log_shells_per_octave` | Number of bins per octave with `binning = log`. The default is four. |
-
-MHD shell edges are defined in double precision for consistent mode membership
-across CPU and GPU precision. The new openPMD records have an `mhd_` prefix.
-Matrices use `[receiver, donor]`, triads use `[mediator, receiver, donor]`,
-and `mhd_rate_*` and `mhd_flux_*` use the corresponding sums. The thermal
-pressure pair is stored as `mhd_SUP` for kinetic work and `mhd_USP` for
-internal-energy work. `mhd_RR` is root-density redistribution.
-`mhd_z_plus_classical` and `mhd_z_minus_classical` are the advective-only
-incompressible cascades, alongside the matched discrete skew transfers.
-The [verification overview](verification/README.md) provides the exact workflow.
-
-For a pure gas snapshot, `mhd_mode = hydro` reads density and velocity or
-momentum and reads pressure or reconstructs it from total energy. The hydro
-mode shares the shell definitions, transfer normalization, restart behavior,
-and `mhd_` output names. It exports the kinetic, internal-energy and
-root-density channels `UU`, `PU`, `SUP`, `USP`, `SS` and `RR`, with `FU`
-when forcing is requested. It also supports the corresponding mediator terms,
-octave kinetic and velocity power, and Fourier restriction of the gas fields.
-[Hydro mode and verification](verification/hydro.md)
+The grouped BP5 records carry the receiver and donor axes, cutoff axes,
+and mediator axes. The thermal pressure pair uses `SUP` for kinetic work
+and `USP` for internal-energy work. The separate `RR` records describe
+root-density redistribution. Hydro and MHD share the kinetic and thermal
+transfer products. [Grouped schema](analysis-schema.md) ·
+[Hydro verification](verification/hydro.md)
 
 ### Reference snapshot input decks
 
@@ -605,7 +578,7 @@ the executable and deck. For the half grid, run the same deck with the
 following overrides.
 
 ```bash
-half=(energy_transfer/input_stride=2)
+half=(analysis/input/stride=2)
 for axis in 1 2 3; do
   half+=("parthenon/mesh/nx$axis=256" "parthenon/meshblock/nx$axis=128"
          "parthenon/mesh/x${axis}min=-0.0009765625"
@@ -624,7 +597,7 @@ shapes, stride, and available source time.
 ### Progress and restart
 
 Rank 0 reports analysis phases and timed progress to the terminal. The
-following controls belong to `<energy_transfer>` and times are in seconds.
+following controls belong to `<analysis/output>` and times are in seconds.
 
 | Parameter | Default | Effect |
 |---|---:|---|
@@ -651,7 +624,7 @@ complete, it stages and publishes the usual openPMD BP5 and removes the
 restart file. Checkpoints and completed analysis outputs from earlier versions
 require a new output name or `resume = false`.
 
-For `low_pass_output`, rank 0 reads the BP5 restriction signature and shares
+For `<analysis/low_pass>/file`, rank 0 reads the BP5 restriction signature and shares
 the reuse decision. This works with `checkpoint_interval = 0`. An absent
 restricted snapshot is regenerated, including when a combined job's transfer
 output is already complete. All ranks write their subdomains into a staging
@@ -659,34 +632,17 @@ directory. Rank 0 publishes the closed BP5 output after all writers finish.
 Use a new path or `resume = false` when the existing file lacks the matching
 restriction signature. Progress is reported per field during restriction.
 
-### MHD theory diagnostics
+### Snapshot diagnostics
 
-Set `mhd_theory = true` in an MHD analysis to export the compact
-single-snapshot diagnostics from the two theory plans. With
-`mhd_theory_only = true`, the analysis keeps shell energies and skips
-shell-to-shell and mediator transfers. The fields and discrete spectral operators
-are shared with the MHD transfer analysis. Outputs use `mhd_theory_*`
-records and attributes.
+Select the state, spectra, local spectra, histogram, octave, geometry,
+pair, or conditioned-work blocks described in the
+[analysis schema](analysis-schema.md). A snapshot job can enable these
+units without requesting shell matrices. The units share input fields and
+discrete spectral operators.
 
-| Parameter | Effect |
-|---|---|
-| `mhd_theory_octaves` | Comma-separated lower Fourier mode radii for octaves `[k,2k)`. The default is `2,4`. |
-| `mhd_theory_pair_separations`, `mhd_theory_guide_ratios` | Even separations in cells and filter-to-separation ratios. Pair sampling is off until separations are provided. The default guide ratios are `2,4,8`. |
-| `mhd_theory_log_bins`, `mhd_theory_log_min`, `mhd_theory_log_max`, `mhd_theory_field_floor` | Shared log10 histogram bins and the weak-field threshold in code magnetic units. Defaults are 24, −4, 2, and 1e−12. |
-| `mhd_theory_joint_pairs` | Comma-separated `first:second` pairs of cell quantities, or `all` for every available pair. Empty by default. Exports joint counts and density sums for volume- and mass-weighted conditional PDFs. [Quantities and bin conventions](verification/joint-histograms.md) |
-| `mhd_theory_geometry` | Add curvature, magnetic stress, band acceleration, coarse EMF, guide propagation, strain, and sweeping diagnostics. Off by default. |
-| `mhd_theory_mean_frame` | Add a two-dimensional parallel/perpendicular spectrum relative to the box mean field when it exceeds the weak-field threshold. Off by default. |
-| `mhd_theory_local_windows` | Comma-separated FFT window widths in cells, for example `16,32`. Each width must be even, fit in the box, and have a half-width that divides the grid side. Empty by default. |
-| `mhd_theory_local_min_coherence` | Minimum squared vector mean divided by mean magnetic power inside each FFT window. The default is 0.01. The absolute `mhd_theory_field_floor` also applies. |
-| `mhd_condition_receivers`, `mhd_condition_donors` | Select transfer shell indices for Mach-conditioned UU, BUT, BUPbb, and PU. Receiver selection enables the calculation. Donors default to all shells. |
-| `mhd_condition_donor_scale`, `mhd_condition_mediators` | Also condition the first nonzero kinetic shell on the donor octave, or select a subset of configured mediators for Mach-conditioned BUT. |
-| `mhd_elsasser_mediators` | Also decompose the direct Elsässer cascade and coupling into the configured mediator bands. |
-| `mhd_snapshot_provenance` | Optional run lineage and physics notes to include with the available source time, cycle, solver deck and revision. |
-
-Use the [snapshot theory verification](verification/theory-snapshot.md) for
-array conventions, data availability, commands, and the reference pilot.
-The [local spectrum verification](verification/local-spectrum.md) describes
-the window estimator, power normalization, and plotting command.
+See the [snapshot theory verification](verification/theory-snapshot.md),
+[joint histograms](verification/joint-histograms.md), and
+[local spectra](verification/local-spectrum.md) for conventions and examples.
 
 ### 6. Document each verification and maintain an overview
 

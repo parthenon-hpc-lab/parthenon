@@ -10,13 +10,13 @@
 #include <numeric>
 #include <sstream>
 
+#include "analysis_options.hpp"
 #include "mhd_local_spectra.hpp"
 #include "parameter_input.hpp"
 
 namespace energy_transfer {
 namespace {
 
-constexpr auto block = "energy_transfer";
 constexpr auto prefix = "mhd_theory_";
 using Values = AnalysisCheckpoint::Values;
 using Shape = std::vector<std::uint64_t>;
@@ -1165,28 +1165,35 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
 
 } // namespace
 
-SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostics &out) {
-  enabled = input.GetOrAddBoolean(block, "mhd_theory", false);
+SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostics &out,
+                                 bool transfers_enabled) {
+  enabled = SnapshotEnabled(input);
   if (!enabled) return;
-  only = input.GetOrAddBoolean(block, "mhd_theory_only", false);
-  geometry = input.GetOrAddBoolean(block, "mhd_theory_geometry", false);
-  mean_frame = input.GetOrAddBoolean(block, "mhd_theory_mean_frame", false);
-  donor_scale = input.GetOrAddBoolean(block, "mhd_condition_donor_scale", true);
-  bins = input.GetOrAddInteger(block, "mhd_theory_log_bins", 24);
-  log_min = input.GetOrAddReal(block, "mhd_theory_log_min", -4);
-  log_max = input.GetOrAddReal(block, "mhd_theory_log_max", 2);
-  field_floor = input.GetOrAddReal(block, "mhd_theory_field_floor", 1e-12);
+  state = Enabled(input, state_block);
+  spectra = Enabled(input, spectra_block);
+  geometry = Enabled(input, geometry_block);
+  mean_frame = spectra && input.GetOrAddBoolean(spectra_block, "mean_frame", false);
+  const bool conditioned = Enabled(input, conditioned_block);
+  donor_scale =
+      conditioned && input.GetOrAddBoolean(conditioned_block, "donor_scale", true);
+  bins = input.GetOrAddInteger(theory_block, "log_bins", 24);
+  log_min = input.GetOrAddReal(theory_block, "log_min", -4);
+  log_max = input.GetOrAddReal(theory_block, "log_max", 2);
+  field_floor = input.GetOrAddReal(theory_block, "field_floor", 1e-12);
   PARTHENON_REQUIRE_THROWS(bins > 0 && bins <= 128 && std::isfinite(log_min) &&
                                std::isfinite(log_max) && log_min < log_max &&
                                std::isfinite(field_floor) && field_floor > 0,
                            "Invalid MHD theory logarithmic histogram settings");
-  joint_pairs =
-      JointPairs(input.GetOrAddString(
-                     block, "mhd_theory_joint_pairs", "",
-                     "Comma-separated first:second snapshot histogram pairs, or all"),
-                 out.IsHydro());
-  for (const auto width :
-       PositiveList(input.GetOrAddString(block, "mhd_theory_local_windows", ""))) {
+  if (Enabled(input, joint_block))
+    joint_pairs =
+        JointPairs(input.GetOrAddString(
+                       joint_block, "pairs", "",
+                       "Comma-separated first:second snapshot histogram pairs, or all"),
+                   out.IsHydro());
+  const auto windows = Enabled(input, local_spectra_block)
+                           ? input.GetOrAddString(local_spectra_block, "windows", "")
+                           : std::string{};
+  for (const auto width : PositiveList(windows)) {
     PARTHENON_REQUIRE_THROWS(
         std::fmod(width, 2.) == 0 && width <= out.resolution &&
             out.resolution % (static_cast<int>(width) / 2) == 0,
@@ -1195,35 +1202,38 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
     local_windows.push_back(static_cast<int>(width));
   }
   if (!local_windows.empty()) {
-    local_min_coherence =
-        input.GetOrAddReal(block, "mhd_theory_local_min_coherence", 0.01);
+    local_min_coherence = input.GetOrAddReal(local_spectra_block, "min_coherence", 0.01);
     PARTHENON_REQUIRE_THROWS(local_min_coherence >= 0 && local_min_coherence <= 1,
                              "MHD local spectrum minimum coherence must be in [0,1]");
   }
-  octaves = PositiveList(input.GetOrAddString(block, "mhd_theory_octaves", "2,4"));
-  guide_ratios =
-      PositiveList(input.GetOrAddString(block, "mhd_theory_guide_ratios", "2,4,8"));
-  PARTHENON_REQUIRE_THROWS(!guide_ratios.empty(),
-                           "At least one guide filter ratio is required");
-  for (const auto separation :
-       PositiveList(input.GetOrAddString(block, "mhd_theory_pair_separations", ""))) {
-    PARTHENON_REQUIRE_THROWS(
-        separation <= out.resolution / 2 && std::fmod(separation, 2.) == 0,
-        "Use even pair separations in cells at most half the box size");
-    separations.push_back(static_cast<int>(separation));
+  if (Enabled(input, octaves_block))
+    octaves = PositiveList(input.GetOrAddString(octaves_block, "lower_modes", "2,4"));
+  if (Enabled(input, pairs_block)) {
+    guide_ratios =
+        PositiveList(input.GetOrAddString(pairs_block, "guide_ratios", "2,4,8"));
+    PARTHENON_REQUIRE_THROWS(!guide_ratios.empty(),
+                             "At least one guide filter ratio is required");
+    for (const auto separation :
+         PositiveList(input.GetOrAddString(pairs_block, "separations", ""))) {
+      PARTHENON_REQUIRE_THROWS(
+          separation <= out.resolution / 2 && std::fmod(separation, 2.) == 0,
+          "Use even pair separations in cells at most half the box size");
+      separations.push_back(static_cast<int>(separation));
+    }
   }
   const int count = out.edges.size() - 1;
-  receivers = SelectShellIndices(
-      input.GetOrAddString(block, "mhd_condition_receivers", ""), count);
+  if (conditioned)
+    receivers = SelectShellIndices(
+        input.GetOrAddString(conditioned_block, "receivers", ""), count);
   const auto first_kinetic = std::max<std::ptrdiff_t>(
       0,
       std::upper_bound(out.edges.begin(), out.edges.end(), 0.) - out.edges.begin() - 1);
   donor_scale = donor_scale && !receivers.empty() && receivers.front() == first_kinetic;
   if (!receivers.empty()) {
-    donors = SelectShellIndices(
-        input.GetOrAddString(block, "mhd_condition_donors", "all"), count);
+    donors = SelectShellIndices(input.GetOrAddString(conditioned_block, "donors", "all"),
+                                count);
     PARTHENON_REQUIRE_THROWS(
-        !only && !donors.empty(),
+        transfers_enabled && !donors.empty(),
         "MHD conditional work needs transfer diagnostics and donor shells");
     for (const auto k : receivers) {
       PARTHENON_REQUIRE_THROWS(
@@ -1231,8 +1241,9 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
           "MHD conditioning requires a nonzero kinetic receiver band");
     }
   }
-  mediators = SelectShellIndices(
-      input.GetOrAddString(block, "mhd_condition_mediators", ""), count);
+  if (conditioned)
+    mediators = SelectShellIndices(
+        input.GetOrAddString(conditioned_block, "mediators", ""), count);
   PARTHENON_REQUIRE_THROWS(
       !out.IsHydro() ||
           !(geometry || mean_frame || !local_windows.empty() || !separations.empty() ||
@@ -1388,14 +1399,16 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
   const auto rho0 = out.statistics.at("rho_mean");
   out.statistics["theory_forcing_available"] = fields.acceleration.extent(0) > 0;
   out.statistics["theory_reference_density"] = rho0;
-  const auto state = Work(checkpoint, "theory/state", "Computing MHD theory state",
-                          [&] { return Global(ops, fields, options, out.gamma); });
-  const auto &v = state.at("state_moments");
   const bool hydro = out.IsHydro();
-  if (hydro)
+  std::vector<double> v;
+  if (options.state || options.mean_frame)
+    v = Work(checkpoint, "theory/state", "Computing MHD theory state", [&] {
+          return Global(ops, fields, options, out.gamma);
+        }).at("state_moments");
+  if (options.state && hydro)
     Put(out, "state_moments", {2, hydro_state_columns.size()},
         SelectColumns(v, state_moments.size(), hydro_state_columns));
-  else
+  else if (options.state)
     Put(out, "state_moments", {2, state_moments.size()}, v);
   const auto pairs = options.joint_pairs.size();
   if (pairs > 0) {
@@ -1411,55 +1424,83 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
       PutSlice(out, "state_joint", pairs, i, {width, width, 2}, data.at("histogram"));
     }
   }
-  const auto mean_u = Norm({v[3] / v[0], v[4] / v[0], v[5] / v[0]});
-  const auto mean_b = Norm({v[7] / v[0], v[8] / v[0], v[9] / v[0]});
-  const auto fluct_u = std::sqrt(std::max(0., v[6] / v[0] - mean_u * mean_u));
-  const auto fluct_b = std::sqrt(std::max(0., v[10] / v[0] - mean_b * mean_b));
-  const auto va = std::sqrt(v[14] / v[0]);
-  out.statistics["theory_velocity_fluctuation_rms"] = fluct_u;
-  out.statistics["theory_magnetic_fluctuation_rms"] = fluct_b;
-  if (!hydro) {
-    out.statistics["theory_alfven_speed_rms"] = va;
-    out.statistics["theory_box_rms_speed_ratio"] =
-        va > 0 ? fluct_u / va : std::numeric_limits<double>::quiet_NaN();
-    out.statistics["theory_energy_ratio_sqrt"] =
-        v[22] > 0 ? std::sqrt(v[21] / v[22]) : std::numeric_limits<double>::quiet_NaN();
-    out.coordinates["mhd_theory_mean_B"] = {v[7] / v[0], v[8] / v[0], v[9] / v[0]};
+  if (options.state) {
+    const auto mean_u = Norm({v[3] / v[0], v[4] / v[0], v[5] / v[0]});
+    const auto mean_b = Norm({v[7] / v[0], v[8] / v[0], v[9] / v[0]});
+    const auto fluct_u = std::sqrt(std::max(0., v[6] / v[0] - mean_u * mean_u));
+    const auto fluct_b = std::sqrt(std::max(0., v[10] / v[0] - mean_b * mean_b));
+    const auto va = std::sqrt(v[14] / v[0]);
+    out.statistics["theory_velocity_fluctuation_rms"] = fluct_u;
+    out.statistics["theory_magnetic_fluctuation_rms"] = fluct_b;
+    if (!hydro) {
+      out.statistics["theory_alfven_speed_rms"] = va;
+      out.statistics["theory_box_rms_speed_ratio"] =
+          va > 0 ? fluct_u / va : std::numeric_limits<double>::quiet_NaN();
+      out.statistics["theory_energy_ratio_sqrt"] =
+          v[22] > 0 ? std::sqrt(v[21] / v[22]) : std::numeric_limits<double>::quiet_NaN();
+      out.coordinates["mhd_theory_mean_B"] = {v[7] / v[0], v[8] / v[0], v[9] / v[0]};
+    }
+    out.statistics["theory_forcing_power_volume"] =
+        fields.acceleration.extent(0) ? v[24] / v[0]
+                                      : std::numeric_limits<double>::quiet_NaN();
   }
-  out.statistics["theory_forcing_power_volume"] =
-      fields.acceleration.extent(0) ? v[24] / v[0]
-                                    : std::numeric_limits<double>::quiet_NaN();
 
-  const auto max_k = std::sqrt(3.) * (out.resolution / 2);
-  const auto frame_width = std::max(1., std::ceil((max_k + 1) / 64));
-  const int frame_bins = options.mean_frame && mean_b > options.field_floor
-                             ? int(max_k / frame_width) + 1
-                             : 0;
-  const auto direction =
-      frame_bins > 0 ? Scale({v[7], v[8], v[9]}, 1 / (v[0] * mean_b)) : Vec{};
-  out.statistics["theory_mean_frame_available"] = frame_bins > 0;
-  const auto spectra =
-      Work(checkpoint, "theory/spectra", "Computing theory spectra", [&] {
-        return Spectra(ops, fields, rho0, direction, frame_bins, frame_width);
-      });
-  const auto &power = spectra.at("spectra");
-  const auto rows = power.size() / spectrum_moments.size();
-  if (hydro)
-    Put(out, "spectra", {rows, hydro_spectrum_columns.size()},
-        SelectColumns(power, spectrum_moments.size(), hydro_spectrum_columns));
-  else
-    Put(out, "spectra", {rows, spectrum_moments.size()}, power);
-  if (frame_bins > 0) {
-    const auto n = static_cast<std::uint64_t>(frame_bins);
-    Put(out, "mean_frame_spectra", {n, n, spectrum_moments.size()},
-        spectra.at("mean_frame_spectra"));
-    out.coordinates["mhd_theory_mean_frame_axis"] = {direction[0], direction[1],
-                                                     direction[2]};
-    auto &edges = out.coordinates["mhd_theory_mean_frame_mode_edges"];
-    for (int i = 0; i <= frame_bins; ++i)
-      edges.push_back(i * frame_width);
-    out.descriptions["mhd_theory_mean_frame_axes"] =
-        "absolute parallel mode,perpendicular mode,moment";
+  if (options.spectra) {
+    const auto mean_b =
+        options.mean_frame ? Norm({v[7] / v[0], v[8] / v[0], v[9] / v[0]}) : 0.;
+    const auto max_k = std::sqrt(3.) * (out.resolution / 2);
+    const auto frame_width = std::max(1., std::ceil((max_k + 1) / 64));
+    const int frame_bins = options.mean_frame && mean_b > options.field_floor
+                               ? int(max_k / frame_width) + 1
+                               : 0;
+    const auto direction =
+        frame_bins > 0 ? Scale({v[7], v[8], v[9]}, 1 / (v[0] * mean_b)) : Vec{};
+    out.statistics["theory_mean_frame_available"] = frame_bins > 0;
+    const auto spectra =
+        Work(checkpoint, "theory/spectra", "Computing theory spectra", [&] {
+          return Spectra(ops, fields, rho0, direction, frame_bins, frame_width);
+        });
+    const auto &power = spectra.at("spectra");
+    const auto rows = power.size() / spectrum_moments.size();
+    if (hydro)
+      Put(out, "spectra", {rows, hydro_spectrum_columns.size()},
+          SelectColumns(power, spectrum_moments.size(), hydro_spectrum_columns));
+    else
+      Put(out, "spectra", {rows, spectrum_moments.size()}, power);
+    if (frame_bins > 0) {
+      const auto n = static_cast<std::uint64_t>(frame_bins);
+      Put(out, "mean_frame_spectra", {n, n, spectrum_moments.size()},
+          spectra.at("mean_frame_spectra"));
+      out.coordinates["mhd_theory_mean_frame_axis"] = {direction[0], direction[1],
+                                                       direction[2]};
+      auto &edges = out.coordinates["mhd_theory_mean_frame_mode_edges"];
+      for (int i = 0; i <= frame_bins; ++i)
+        edges.push_back(i * frame_width);
+      out.descriptions["mhd_theory_mean_frame_axes"] =
+          "absolute parallel mode,perpendicular mode,moment";
+    }
+    if (!hydro) {
+      double integral = 0, magnetic = 0, peak = 0, log_peak = 0;
+      int peak_bin = -1, log_peak_bin = -1;
+      for (std::size_t row = 1; row < rows; ++row) {
+        const auto *cell = power.data() + row * spectrum_moments.size();
+        integral += cell[11];
+        magnetic += cell[4];
+        if (cell[4] > peak) {
+          peak = cell[4];
+          peak_bin = row;
+        }
+        const auto logarithmic_power = cell[0] > 0 ? cell[4] * cell[1] / cell[0] : 0.;
+        if (logarithmic_power > log_peak) {
+          log_peak = logarithmic_power;
+          log_peak_bin = row;
+        }
+      }
+      out.statistics["theory_magnetic_integral_length"] =
+          magnetic > 0 ? integral / magnetic : std::numeric_limits<double>::quiet_NaN();
+      out.statistics["theory_magnetic_power_peak_bin"] = peak_bin;
+      out.statistics["theory_log_magnetic_power_peak_bin"] = log_peak_bin;
+    }
   }
   if (!options.local_windows.empty()) {
     // The local FFTs have even widths and retain their Nyquist power,
@@ -1523,29 +1564,6 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
                data.at("local_window_moments"));
     }
   }
-  if (!hydro) {
-    double integral = 0, magnetic = 0, peak = 0, log_peak = 0;
-    int peak_bin = -1, log_peak_bin = -1;
-    for (std::size_t row = 1; row < rows; ++row) {
-      const auto *cell = power.data() + row * spectrum_moments.size();
-      integral += cell[11];
-      magnetic += cell[4];
-      if (cell[4] > peak) {
-        peak = cell[4];
-        peak_bin = row;
-      }
-      const auto logarithmic_power = cell[0] > 0 ? cell[4] * cell[1] / cell[0] : 0.;
-      if (logarithmic_power > log_peak) {
-        log_peak = logarithmic_power;
-        log_peak_bin = row;
-      }
-    }
-    out.statistics["theory_magnetic_integral_length"] =
-        magnetic > 0 ? integral / magnetic : std::numeric_limits<double>::quiet_NaN();
-    out.statistics["theory_magnetic_power_peak_bin"] = peak_bin;
-    out.statistics["theory_log_magnetic_power_peak_bin"] = log_peak_bin;
-  }
-
   const auto no = options.octaves.size();
   const auto nm = static_cast<std::size_t>(options.bins + 4), ns = nm - 2;
   std::unique_ptr<Geometry> geometry;

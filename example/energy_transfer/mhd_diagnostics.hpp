@@ -40,7 +40,7 @@ struct MhdDiagnostics {
   std::vector<int> mediators;
   std::vector<int> mediator_donors;
   std::string mode;
-  std::string input_file;
+  std::string formulation;
   int resolution = 0;
   bool magnetic_projection = false;
   bool include_mean = false;
@@ -61,7 +61,8 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
                           const Field &rho, const Field &velocity, const Field &magnetic,
                           const Field &pressure, const Field &acceleration,
                           const std::vector<double> &edges, parthenon::Real length,
-                          parthenon::Real gamma, AnalysisCheckpoint &checkpoint);
+                          parthenon::Real gamma, AnalysisCheckpoint &checkpoint,
+                          bool transfers_enabled, bool mediators_enabled);
 
 struct SnapshotIdentity {
   std::optional<int> cycle;

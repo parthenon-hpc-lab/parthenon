@@ -1,4 +1,5 @@
 #include "analysis_checkpoint.hpp"
+#include "analysis_options.hpp"
 
 #include <adios2.h>
 
@@ -71,23 +72,27 @@ std::string Signature(parthenon::ParameterInput &input, const std::string &sourc
   result << checkpoint_version << ' ' << sizeof(parthenon::Real) << ' '
          << provenance::PARTHENON_GIT_HASH << ' ' << ENERGY_TRANSFER_SOURCE_HASH << '\n';
   if (low_pass) {
-    const bool forcing = input.GetBoolean("energy_transfer", "compute_FU") ||
-                         (input.DoesParameterExist("energy_transfer", "mhd_forcing") &&
-                          input.GetBoolean("energy_transfer", "mhd_forcing"));
-    result << "low-pass " << forcing << ' '
-           << (input.GetString("energy_transfer", "mhd_mode") != "hydro") << '\n';
+    const bool forcing =
+        (Enabled(input, legacy_block) && input.GetBoolean(legacy_block, "compute_FU")) ||
+        (input.DoesParameterExist(input_block, "read_acceleration") &&
+         input.GetBoolean(input_block, "read_acceleration"));
+    result << "low-pass " << forcing << ' ' << input.GetString(input_block, "physics")
+           << '\n';
   }
   std::map<std::string, std::string> parameters;
   for (const auto &block : input.GetBlockNames()) {
-    if (!source.empty() && block != "energy_transfer" && block != "parthenon/mesh")
+    if (block == "energy_transfer" || block == output_block) continue;
+    if (!source.empty() && !block.starts_with("analysis/") && block != theory_block &&
+        !block.starts_with("theory/") && block != "parthenon/mesh")
       continue;
     for (const auto &name : input.GetParameterNames(block)) {
-      if (block == "energy_transfer" &&
-          (name == "output_file" || name == "output_number" || name == "resume" ||
-           name == "checkpoint_interval" || name == "progress_interval"))
+      if (low_pass && (block == theory_block || block.starts_with("theory/") ||
+                       block == legacy_block))
         continue;
-      if (low_pass && block == "energy_transfer" && !name.starts_with("input_") &&
-          name != "low_pass_resolution" && name != "low_pass_cutoff" && name != "gamma")
+      if (low_pass && block == low_pass_block && name != "resolution" && name != "cutoff")
+        continue;
+      if (low_pass && block == input_block &&
+          (name == "read_acceleration" || name == "provenance"))
         continue;
       if (block == "parthenon/mesh" && name == "num_packs") continue;
       parameters.emplace(block + "/" + name, input.GetAsUnresolvedString(block, name));
@@ -182,10 +187,9 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
                                        const std::string &source,
                                        const std::string &output, int iteration,
                                        bool low_pass_only)
-    : root_(IsRoot()), resume_(input.GetOrAddBoolean("energy_transfer", "resume", true)),
-      checkpoint_interval_(
-          input.GetOrAddReal("energy_transfer", "checkpoint_interval", 600)),
-      progress_interval_(input.GetOrAddReal("energy_transfer", "progress_interval", 30)),
+    : root_(IsRoot()), resume_(input.GetOrAddBoolean(output_block, "resume", true)),
+      checkpoint_interval_(input.GetOrAddReal(output_block, "checkpoint_interval", 600)),
+      progress_interval_(input.GetOrAddReal(output_block, "progress_interval", 30)),
       low_pass_only_(low_pass_only) {
   PARTHENON_REQUIRE_THROWS(
       std::isfinite(checkpoint_interval_) && checkpoint_interval_ >= 0 &&
@@ -218,7 +222,7 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
   try {
     OnRoot([&] {
       if (low_pass_only_ && output_.extension() != ".bp")
-        throw std::runtime_error("low_pass_output must end with .bp");
+        throw std::runtime_error("analysis/low_pass/file must end with .bp");
       if (output_.has_parent_path()) fs::create_directories(output_.parent_path());
       const auto lockfile = output_.string() + ".lock";
       lock_ = open(lockfile.c_str(), O_CREAT | O_RDWR, 0666);
@@ -235,13 +239,13 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
           } catch (const std::exception &exception) {
             throw std::runtime_error(
                 "Cannot read low-pass output " + output_.string() +
-                ". Set energy_transfer/resume=false to replace it. " + exception.what());
+                ". Set analysis/output/resume=false to replace it. " + exception.what());
           }
           if (!matches)
             throw std::runtime_error(
                 "Existing low-pass output " + output_.string() +
                 " does not match this restriction. Choose another "
-                "low_pass_output or set energy_transfer/resume=false "
+                "analysis/low_pass/file or set analysis/output/resume=false "
                 "to replace it.");
           completed = "yes";
         }
@@ -257,8 +261,8 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
         if (reader.Size() != checkpoint_version || reader.String() != signature_)
           throw std::runtime_error(
               "Checkpoint " + checkpoint_.string() +
-              " does not match this analysis. Choose another output_file "
-              "or set energy_transfer/resume=false to start over.");
+              " does not match this analysis. Choose another analysis/output/file "
+              "or set analysis/output/resume=false to start over.");
         replace_output_ = reader.Size() != 0;
       } else if (!resume_) {
         fs::remove(checkpoint_);
@@ -271,8 +275,8 @@ AnalysisCheckpoint::AnalysisCheckpoint(parthenon::ParameterInput &input,
             it.getAttribute(signature_attribute).get<std::string>() != signature_) {
           throw std::runtime_error(
               "Existing output " + output_.string() +
-              " does not match this analysis. Choose another output_file "
-              "or set energy_transfer/resume=false to replace it.");
+              " does not match this analysis. Choose another analysis/output/file "
+              "or set analysis/output/resume=false to replace it.");
         }
         series.close();
         completed = "yes";

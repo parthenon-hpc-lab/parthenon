@@ -29,12 +29,14 @@ enum class SnapshotQuantity {
 };
 
 struct SnapshotOptions {
-  SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostics &out);
+  SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostics &out,
+                  bool transfers_enabled);
   void Describe(MhdDiagnostics &out) const;
   double OctaveForShell(int shell, const MhdDiagnostics &out) const;
 
   bool enabled = false;
-  bool only = false;
+  bool state = false;
+  bool spectra = false;
   bool geometry = false;
   bool mean_frame = false;
   bool donor_scale = false;

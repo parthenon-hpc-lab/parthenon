@@ -4,6 +4,8 @@ The C++ `energy-transfer` executable produces all grid-scale results. This
 directory documents checks of the output and provides Python tools to rerun,
 compare, and plot the reduced results.
 
+See the [analysis schema](../analysis-schema.md) for grouped inputs and BP5 records.
+
 ## Reproduce the runs
 
 Enable MPI, heFFTe and openPMD in both builds. Set the GPU architecture for

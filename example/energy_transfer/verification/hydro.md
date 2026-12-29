@@ -1,30 +1,40 @@
 # Hydro snapshot analysis
 
 Use the ordinary periodic cubic snapshot deck with the following options
-in `<energy_transfer>`. Set the grid and the input path to match the snapshot.
+in the analysis blocks. Set the grid and the input path to match the snapshot.
 
 ```ini
-<energy_transfer>
-mhd_mode = hydro
-mhd_theory = true
-mhd_theory_joint_pairs = rho:sonic_mach,pressure:kinetic_energy
+<analysis/input>
+physics = hydro
+
+<theory/transfers>
+enabled = true
+
+<theory/state>
+enabled = true
+
+<theory/spectra>
+enabled = true
+
+<theory/joint_histograms>
+pairs = rho:sonic_mach,pressure:kinetic_energy
 ```
 
 Primitive input uses density, velocity, and pressure. For
-`input_quantity_type = conserved`, the reader uses momentum and computes
-\(p=(\gamma-1)(E-\rho\lvert u\rvert^2/2)\). `mhd_forcing = true` loads the
+`quantity_type = conserved`, the reader uses momentum and computes
+\(p=(\gamma-1)(E-\rho\lvert u\rvert^2/2)\). `read_acceleration = true` loads the
 optional acceleration field. The reader needs no magnetic data. Hydro
 restriction writes gas variables to a reusable primitive BP5 input.
 
-Hydro shares the MHD shell geometry and `mhd_` output namespace.
+Hydro shares the MHD shell geometry and the grouped theory records.
 The skew spectral operators produce kinetic advection `UU`, pressure work
 `PU`, the paired thermal exchange `SUP` and `USP`, internal-energy
 redistribution `SS`, root-density redistribution `RR`, and optional
 forcing `FU`. `PU` and `SUP` use different donor decompositions of gas
-pressure work. `mhd_mediators` enables the supported hydro mediator matrices.
-With `mhd_theory = true`, the analysis also provides state moments,
-isotropic spectra, octave kinetic and velocity power, and selected
-cell histograms. The `mhd_mode` attribute identifies hydro exports.
+pressure work. `<theory/mediators>` enables the supported hydro mediator matrices.
+The snapshot blocks also provide state moments, isotropic spectra, octave
+kinetic and velocity power, and selected cell histograms. The
+`input_physics` attribute identifies hydro exports.
 Magnetic-guide diagnostics require an MHD mode. [Histogram options](joint-histograms.md)
 
 ## Verification

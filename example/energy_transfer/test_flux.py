@@ -135,19 +135,19 @@ def main():
                         [n] * 3,
                     )
             options = {
-                "energy_transfer/input_file": str(input_path),
-                "energy_transfer/input_quantity_type": (
+                "analysis/input/file": str(input_path),
+                "analysis/input/quantity_type": (
                     "conserved" if conserved else "primitive"
                 ),
-                "energy_transfer/output_file": str(root / f"{name}_out"),
-                "energy_transfer/binning": binning,
-                "energy_transfer/num_shells": shells,
-                "energy_transfer/compute_UU": str(matrices).lower(),
-                "energy_transfer/compute_flux_U": str(flux_u).lower(),
-                "energy_transfer/compute_flux_W": str(flux_w).lower(),
+                "analysis/output/file": str(root / f"{name}_out"),
+                "theory/binning": binning,
+                "theory/num_shells": shells,
+                "analysis/legacy/compute_UU": str(matrices).lower(),
+                "analysis/legacy/compute_flux_U": str(flux_u).lower(),
+                "analysis/legacy/compute_flux_W": str(flux_w).lower(),
             }
             for field in ("U", "rho", "W", "B"):
-                options[f"energy_transfer/compute_spec_{field}"] = "false"
+                options[f"analysis/legacy/compute_spec_{field}"] = "false"
             for d in (1, 2, 3):
                 options[f"parthenon/mesh/nx{d}"] = n
                 options[f"parthenon/mesh/x{d}max"] = length

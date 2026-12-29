@@ -1,14 +1,15 @@
 # Joint snapshot histograms
 
-Enable cell histograms with `mhd_theory = true` and select ordered pairs in
-`<energy_transfer>`. These histograms use the cell values on the analysis
+Enable cell histograms by selecting ordered pairs in
+`<theory/joint_histograms>`. These histograms use the cell values on the analysis
 grid. They can be enabled in a theory-only job or alongside shell transfers.
 
 ```ini
-<energy_transfer>
-mhd_mode = compressible
-mhd_theory = true
-mhd_theory_joint_pairs = rho:sonic_mach,alfven_mach:plasma_beta
+<analysis/input>
+physics = mhd
+
+<theory/joint_histograms>
+pairs = rho:sonic_mach,alfven_mach:plasma_beta
 ```
 
 The first quantity specifies the conditioning axis. `all` selects one
@@ -28,15 +29,15 @@ Velocity and magnetic field follow the selected analysis projections.
 Density follows the source cells as in the state moments. The first three
 rows are available in hydro mode.
 
-`mhd_theory_state_joint` has axes `[pair, first bin, second bin, weight]`.
-Use the `mhd_theory_joint_pairs` and `mhd_theory_joint_weights` attributes
+`theory_joint_histograms_counts` has axes `[pair, first bin, second bin, weight]`.
+Use the record's `pairs` and `weights` attributes
 to identify pairs and weights. The weight columns are cell count and the
 sum of source density. The cell volume is constant and cancels in the
 normalization of either PDF. The regular bins are half-open in log10 space and
-use `mhd_theory_log10_bin_edges`. Four extra bins follow for underflow
+use `log10_bin_edges`. Four extra bins follow for underflow
 (including zero), overflow, weak field, and nonfinite values. Alfvén Mach
 number and plasma beta use the weak-field bin at or below
-`mhd_theory_field_floor`. Alfvén speed remains defined there. Each pair
+`<theory>/field_floor`. Alfvén speed remains defined there. Each pair
 includes the entire grid in its weight totals.
 
 ## Calculate a conditional PDF

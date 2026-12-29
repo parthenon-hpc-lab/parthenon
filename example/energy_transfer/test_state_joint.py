@@ -9,11 +9,77 @@ import tempfile
 import adios2
 import numpy as np
 
-from test_checkpoint import interrupt
+from analysis_output import read_analysis
+from test_checkpoint import expect_failure, interrupt
 from test_mhd import Fourier, deck, manufactured, read_output, run, write_input
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "verification"))
 from theory_report import conditional_pdf, summarize
+
+
+def check_grouped(executable, root, ranks, n):
+    mesh = deck(n, (n, n // 2, n // 2)).split("<energy_transfer>")[0]
+    common = (
+        mesh
+        + f"""\
+<analysis/input>
+physics = hydro
+file = {root / 'hydro.bp'}
+
+<analysis/output>
+file = transfer
+
+<theory/joint_histograms>
+pairs = rho:sonic_mach
+"""
+    )
+    only = root / "grouped_joint"
+    run(executable, only, ranks, common)
+    attrs, groups = read_analysis(only / "transfer.%05T.bp")
+    assert attrs["analysis_schema_version"] == 2 and attrs["input_physics"] == "hydro"
+    assert attrs["theory_formulation"] == "compressible"
+    assert list(groups) == ["theory/joint_histograms"]
+    assert groups["theory/joint_histograms"]["counts"][..., 0].sum() == n**3
+    attrs, matrices = read_output(only / "transfer.%05T.bp")
+    summarize(attrs, matrices, upper_mode=24)
+
+    transfer = root / "grouped_transfers"
+    run(
+        executable,
+        transfer,
+        ranks,
+        common
+        + """
+<theory>
+num_shells = 4
+
+<theory/transfers>
+enabled = true
+
+<theory/mediators>
+shells = 0,1
+donors = 1,2
+""",
+    )
+    _, groups = read_analysis(transfer / "transfer.%05T.bp")
+    matrix = groups["theory/transfers"]["matrix"]
+    assert {"UU", "PU", "SUP", "USP", "SS"} <= matrix.keys()
+    assert (
+        groups["theory/transfers"]["density_matrix"]["RR"].shape == matrix["UU"].shape
+    )
+    assert groups["theory/mediators"]["triad"]["UU"].shape[0] == 2
+    expect_failure(
+        executable,
+        root / "conflict",
+        ranks,
+        common
+        + """
+<energy_transfer>
+mhd_mode = compressible
+""",
+        "Conflicting settings for energy_transfer/mhd_mode and analysis/input/physics",
+    )
+    print("PASS grouped unit selection, BP5 mesh components, and input alias conflicts")
 
 
 def histogram_reference(attrs, data, rho, u, b, p, tolerance):
@@ -249,6 +315,7 @@ def main():
                 "vel_z",
             }
         print("PASS hydro low-pass export and restart without magnetic fields")
+        check_grouped(args.executable, root, args.ranks, n)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,9 @@ if(NOT PARTHENON_DISABLE_EXAMPLES)
           energy_transfer_driver.hpp
           analysis_checkpoint.cpp
           analysis_checkpoint.hpp
+          analysis_options.cpp
+          analysis_options.hpp
+          analysis_records.cpp
           mhd_diagnostics.cpp
           mhd_diagnostics.hpp
           mhd_snapshot_diagnostics.cpp

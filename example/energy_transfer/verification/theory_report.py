@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 import numpy as np
-import openpmd_api as opmd
 
 from verify import check, read_output
 
@@ -15,14 +14,7 @@ D = "theory_"
 
 
 def load(path):
-    attrs, data = read_output(path)
-    series = opmd.Series(str(path), opmd.Access.read_only)
-    iteration = series.iterations[next(iter(series.iterations))]
-    for key in iteration.attributes:
-        if key.startswith(("input_", "analysis_")):
-            attrs[key] = iteration.get_attribute(key)
-    series.close()
-    return attrs, data
+    return read_output(path, include_provenance=True)
 
 
 def divide(num, den):
@@ -108,15 +100,19 @@ def local_spectrum_summary(attrs, data, spectrum, tolerance):
     unassigned = data[D + "local_unassigned_spectra"].sum(axis=1)
     nyquist = data[D + "local_nyquist_spectra"].sum(axis=1)
     labels = attrs[P + "local_spectrum_moments"]
-    expected = np.array([spectrum[name].sum() for name in labels])
+
     actual = directional + unassigned + nyquist
     mean_power = data.get(D + "local_mean_power")
     if mean_power is not None:
         actual += mean_power
-    scale = np.maximum(1.0, np.abs(expected))
-    error = np.abs(actual - expected) / scale
-    if np.max(error) >= tolerance:
-        raise AssertionError(f"Local spectrum Parseval residual {np.max(error):.3g}")
+    if spectrum:
+        expected = np.array([spectrum[name].sum() for name in labels])
+        scale = np.maximum(1.0, np.abs(expected))
+        error = np.abs(actual - expected) / scale
+        if np.max(error) >= tolerance:
+            raise AssertionError(
+                f"Local spectrum Parseval residual {np.max(error):.3g}"
+            )
     windows = named(attrs, data, "local_window_moments", "local_window_moment_labels")
     side = np.atleast_1d(attrs[P + "local_window_cells"])
     np.testing.assert_array_equal(
@@ -138,23 +134,35 @@ def local_spectrum_summary(attrs, data, spectrum, tolerance):
         "directional_power_fraction": divide(directional, actual),
         "unassigned_power_fraction": divide(unassigned, actual),
         "nyquist_power_fraction": divide(nyquist, actual),
-        "max_scaled_parseval_residual": error.max(axis=1),
     }
+    if spectrum:
+        summary["max_scaled_parseval_residual"] = error.max(axis=1)
     if mean_power is not None:
         summary["mean_power_fraction"] = divide(mean_power, actual)
     return summary
 
 
 def summarize(attrs, data, upper_mode):
-    state = named(attrs, data, "state_moments", "state_moments")
-    spectra = named(attrs, data, "spectra", "spectrum_moments")
-    points = int(state["weight"][0])
-    assert spectra["mode_count"].sum() == points
+    state = (
+        named(attrs, data, "state_moments", "state_moments")
+        if D + "state_moments" in data
+        else {}
+    )
+    spectra = (
+        named(attrs, data, "spectra", "spectrum_moments")
+        if D + "spectra" in data
+        else {}
+    )
+    points = attrs["mhd_resolution"] ** 3
+    if spectra:
+        assert spectra["mode_count"].sum() == points
     check_precision = 5e-6 if attrs["mhd_real_bits"] == 32 else 2e-10
     hydro = attrs.get("mhd_mode") == "hydro"
     for term in ("kinetic_energy", "magnetic_energy"):
-        if term not in state or (
-            term == "kinetic_energy" and attrs.get("mhd_density_fraction") != 1
+        if (
+            not spectra
+            or term not in state
+            or (term == "kinetic_energy" and attrs.get("mhd_density_fraction") != 1)
         ):
             continue  # The physical state moments retain source density.
         spectrum = "weighted_kinetic_energy" if term == "kinetic_energy" else term
@@ -162,7 +170,7 @@ def summarize(attrs, data, upper_mode):
             spectra[spectrum].sum(), state[term][0] / points, rtol=check_precision
         )
     table = {}
-    for i, weight in enumerate(("volume", "mass")):
+    for i, weight in enumerate(("volume", "mass") if state else ()):
         values = {key: value[i] / state["weight"][i] for key, value in state.items()}
         for quantity in ("alfven_mach", "alfven_mach_squared", "plasma_beta"):
             if quantity in state:
@@ -198,11 +206,11 @@ def summarize(attrs, data, upper_mode):
         "signed_shell_fluxes": flux_summary(attrs, data, points, upper_mode),
         "sampling": "spatial samples in one snapshot, with overlapping pairs",
     }
-    if not hydro:
+    if "z0_plus_energy" in spectra:
         plus, minus = spectra["z0_plus_energy"], spectra["z0_minus_energy"]
         result.update(
-            box_rms_speed_ratio=attrs[P + "box_rms_speed_ratio"],
-            box_energy_ratio_sqrt=attrs[P + "energy_ratio_sqrt"],
+            box_rms_speed_ratio=attrs.get(P + "box_rms_speed_ratio"),
+            box_energy_ratio_sqrt=attrs.get(P + "energy_ratio_sqrt"),
             magnetic_integral_length=attrs[P + "magnetic_integral_length"],
             magnetic_power_peak_bin=attrs[P + "magnetic_power_peak_bin"],
             log_magnetic_power_peak_bin=attrs[P + "log_magnetic_power_peak_bin"],
@@ -218,9 +226,8 @@ def summarize(attrs, data, upper_mode):
         hist = data[D + "state_joint"]
         totals = hist.sum(axis=(1, 2))
         np.testing.assert_array_equal(totals[:, 0], points)
-        np.testing.assert_allclose(
-            totals[:, 1], state["weight"][1], rtol=check_precision
-        )
+        density_sum = state["weight"][1] if state else attrs["mhd_rho_mean"] * points
+        np.testing.assert_allclose(totals[:, 1], density_sum, rtol=check_precision)
         bins = len(attrs[P + "log10_bin_edges"]) - 1
         result["joint_histograms"] = {
             "pairs": attrs[P + "joint_pairs"],
@@ -401,8 +408,13 @@ def plot(attrs, data, report, path):
 
     fig, grid = plt.subplots(2, 2, figsize=(9, 6), layout="constrained")
     ax = grid[0, 0]
-    spectra = named(attrs, data, "spectra", "spectrum_moments")
-    radius = divide(spectra["mode_radius_sum"], spectra["mode_count"])
+    spectra = (
+        named(attrs, data, "spectra", "spectrum_moments")
+        if D + "spectra" in data
+        else {}
+    )
+    if spectra:
+        radius = divide(spectra["mode_radius_sum"], spectra["mode_count"])
     for key, label in (
         ("weighted_kinetic_energy", "Kinetic"),
         ("magnetic_energy", "Magnetic"),
@@ -415,7 +427,8 @@ def plot(attrs, data, report, path):
     if cutoff is not None:
         ax.axvline(cutoff, color="0.5", linestyle=":", label="Input cutoff")
     ax.set(xlabel="Fourier mode radius", ylabel="Energy per cell per bin")
-    ax.legend()
+    if spectra:
+        ax.legend()
 
     ax = grid[0, 1]
     flux = report["signed_shell_fluxes"]

@@ -12,6 +12,7 @@
 #include <openPMD/openPMD.hpp>
 
 #include "analysis_checkpoint.hpp"
+#include "analysis_options.hpp"
 #include "energy_transfer_driver.hpp"
 #include "mhd_diagnostics.hpp"
 #include <parthenon/driver.hpp>
@@ -20,6 +21,7 @@
 using namespace parthenon::driver::prelude;
 using energy_transfer::AnalysisCheckpoint;
 using energy_transfer::EnergyTransferDriver;
+using namespace energy_transfer;
 
 // Keep shell-transfer accumulations, MPI collectives, and output matrices in double
 // precision even when the application is built with Real=float.
@@ -43,8 +45,15 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  pman.ParthenonInitPackagesAndMesh();
   int result = 0;
+  try {
+    NormalizeAnalysisInput(*pman.pinput);
+  } catch (const std::exception &exception) {
+    if (parthenon::Globals::my_rank == 0) std::cerr << exception.what() << '\n';
+    pman.ParthenonFinalize();
+    return 1;
+  }
+  pman.ParthenonInitPackagesAndMesh();
   try {
     EnergyTransferDriver driver(pman.pinput.get(), pman.app_input.get(),
                                 pman.pmesh.get());
@@ -63,7 +72,7 @@ Packages_t ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
   auto package = std::make_shared<parthenon::StateDescriptor>("energy_transfer");
 
   // Only register mesh fields when not reading from an ADIOS2/bp5 file
-  const bool read_from_file = pin->DoesParameterExist("energy_transfer", "input_file");
+  const bool read_from_file = pin->DoesParameterExist(input_block, "file");
   if (!read_from_file) {
     parthenon::Metadata m_scalar({parthenon::Metadata::Cell, parthenon::Metadata::Derived,
                                   parthenon::Metadata::OneCopy});
@@ -342,108 +351,101 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   PreExecute();
 
   // --- Configuration ---
-  const auto binning = pinput->GetOrAddString("energy_transfer", "binning", "lin");
-  const auto num_shells = pinput->GetOrAddInteger("energy_transfer", "num_shells", 20);
-  const auto compute_BB = pinput->GetOrAddBoolean("energy_transfer", "compute_BB", false);
+  const bool legacy = Enabled(*pinput, legacy_block);
+  const auto binning = pinput->GetOrAddString(theory_block, "binning", "lin");
+  const auto side = pmesh->mesh_size.nx(parthenon::X1DIR);
+  const int default_shells =
+      std::min(20, static_cast<int>(0.5 + std::sqrt(3.) * side / 2));
+  const auto num_shells =
+      pinput->GetOrAddInteger(theory_block, "num_shells", default_shells);
+  const auto compute_BB =
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_BB", false);
   const auto compute_BUT =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_BUT", false);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_BUT", false);
   const auto compute_UBTb =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_UBTb", false);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_UBTb", false);
   const auto compute_BUPbb =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_BUPbb", false);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_BUPbb", false);
   const auto compute_UBPbb =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_UBPbb", false);
-  const auto compute_PU = pinput->GetOrAddBoolean("energy_transfer", "compute_PU", false);
-  const auto compute_FU = pinput->GetOrAddBoolean("energy_transfer", "compute_FU", false);
-  const auto mhd_mode = pinput->GetOrAddString(
-      "energy_transfer", "mhd_mode", "none",
-      "Spectral diagnostics mode: none, compressible, frozen, incompressible, or hydro");
-  PARTHENON_REQUIRE_THROWS(
-      mhd_mode == "none" || mhd_mode == "compressible" || mhd_mode == "frozen" ||
-          mhd_mode == "incompressible" || mhd_mode == "hydro",
-      "mhd_mode must be none, compressible, frozen, incompressible, or hydro");
-  const bool compute_mhd = mhd_mode != "none";
-  const bool hydro = mhd_mode == "hydro";
-  const auto compute_theory =
-      pinput->GetOrAddBoolean("energy_transfer", "mhd_theory", false);
-  PARTHENON_REQUIRE_THROWS(!compute_theory || compute_mhd,
-                           "mhd_theory requires an MHD analysis mode");
-  PARTHENON_REQUIRE_THROWS(
-      compute_theory ||
-          !pinput->DoesParameterExist("energy_transfer", "mhd_theory_joint_pairs") ||
-          pinput->GetString("energy_transfer", "mhd_theory_joint_pairs").empty(),
-      "mhd_theory_joint_pairs requires mhd_theory=true");
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_UBPbb", false);
+  const auto compute_PU =
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_PU", false);
+  const auto compute_FU =
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_FU", false);
+  const auto physics =
+      pinput->GetOrAddString(input_block, "physics", "mhd", {"hydro", "mhd"});
+  const bool hydro = physics == "hydro";
+  const bool compute_transfers = Enabled(*pinput, transfers_block);
+  const bool compute_mediators = Enabled(*pinput, mediators_block);
+  const bool compute_theory = SnapshotEnabled(*pinput);
+  const bool compute_mhd = compute_transfers || compute_mediators || compute_theory;
+  const bool restrict = Enabled(*pinput, low_pass_block);
   const auto low_pass_resolution =
-      pinput->GetOrAddInteger("energy_transfer", "low_pass_resolution", 0);
+      restrict ? pinput->GetOrAddInteger(low_pass_block, "resolution", 0) : 0;
   const bool low_pass_only =
-      pinput->GetOrAddBoolean("energy_transfer", "low_pass_only", false);
-  const bool legacy_defaults = !compute_mhd && !low_pass_only;
+      restrict && pinput->GetOrAddBoolean(low_pass_block, "only", false);
   const auto compute_UU =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_UU", legacy_defaults);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_UU", false);
   PARTHENON_REQUIRE_THROWS(low_pass_resolution >= 0 &&
                                (!low_pass_only || low_pass_resolution > 0),
                            "low_pass_only requires a positive low_pass_resolution");
   const bool need_pressure = compute_PU || compute_mhd || low_pass_resolution > 0;
   const bool need_acceleration =
       compute_FU || ((compute_mhd || low_pass_resolution > 0) &&
-                     pinput->GetOrAddBoolean("energy_transfer", "mhd_forcing", false));
+                     pinput->GetOrAddBoolean(input_block, "read_acceleration", false));
   const auto compute_flux_U =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_flux_U", false);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_flux_U", false);
   const auto compute_flux_W =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_flux_W", false);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_flux_W", false);
   const bool compute_shell_transfers = compute_UU || compute_BB || compute_BUT ||
                                        compute_UBTb || compute_BUPbb || compute_UBPbb ||
                                        compute_PU || compute_FU;
 
   // energy spectra config
   const auto compute_spec_U =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_spec_U", legacy_defaults);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_spec_U", false);
   const auto compute_spec_rho =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_spec_rho", false);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_spec_rho", false);
   const auto compute_spec_W =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_spec_W", false);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_spec_W", false);
   const auto compute_spec_B =
-      pinput->GetOrAddBoolean("energy_transfer", "compute_spec_B", false);
+      legacy && pinput->GetOrAddBoolean(legacy_block, "compute_spec_B", false);
 
   // Input data config
-  const bool read_from_file = pinput->DoesParameterExist("energy_transfer", "input_file");
+  const bool read_from_file = pinput->DoesParameterExist(input_block, "file");
   const auto input_file =
-      read_from_file ? pinput->GetString("energy_transfer", "input_file") : std::string();
-  const auto stride = pinput->GetOrAddInteger("energy_transfer", "input_stride", 1);
-  PARTHENON_REQUIRE_THROWS(stride > 0, "energy_transfer/input_stride must be positive");
+      read_from_file ? pinput->GetString(input_block, "file") : std::string();
+  const auto stride = pinput->GetOrAddInteger(input_block, "stride", 1);
+  PARTHENON_REQUIRE_THROWS(stride > 0, "analysis/input/stride must be positive");
   PARTHENON_REQUIRE_THROWS(stride == 1 || read_from_file,
-                           "energy_transfer/input_stride requires input_file");
+                           "analysis/input/stride requires input_file");
   const auto input_stride = static_cast<std::size_t>(stride);
   const auto input_quantity_type =
-      read_from_file
-          ? pinput->GetOrAddString("energy_transfer", "input_quantity_type", "primitive")
-          : std::string("primitive");
+      read_from_file ? pinput->GetOrAddString(input_block, "quantity_type", "primitive")
+                     : std::string("primitive");
   PARTHENON_REQUIRE_THROWS(input_quantity_type == "primitive" ||
                                input_quantity_type == "conserved",
-                           "energy_transfer/input_quantity_type must be 'primitive' "
+                           "analysis/input/quantity_type must be 'primitive' "
                            "or 'conserved'");
   const bool input_conserved = input_quantity_type == "conserved";
   const bool need_gamma =
       (input_conserved && need_pressure) || compute_mhd || low_pass_resolution > 0;
   const Real gamma =
-      need_gamma ? pinput->GetOrAddReal("energy_transfer", "gamma", 5.0 / 3.0) : 0.0;
+      need_gamma ? pinput->GetOrAddReal(input_block, "gamma", 5.0 / 3.0) : 0.0;
   PARTHENON_REQUIRE_THROWS(!need_gamma || (std::isfinite(gamma) && gamma > 1),
-                           "energy_transfer/gamma must be finite and greater than one");
-  const auto output_file =
-      pinput->GetOrAddString("energy_transfer", "output_file", "transfer");
-  const auto output_number =
-      pinput->GetOrAddInteger("energy_transfer", "output_number", 0);
+                           "analysis/input/gamma must be finite and greater than one");
+  const auto output_file = pinput->GetOrAddString(output_block, "file", "transfer");
+  const auto output_number = pinput->GetOrAddInteger(output_block, "iteration", 0);
   if (output_number < 0) {
-    PARTHENON_FAIL("energy_transfer/output_number must be non-negative");
+    PARTHENON_FAIL("analysis/output/iteration must be non-negative");
   }
 
   const auto low_pass_output =
-      low_pass_resolution > 0 ? pinput->GetString("energy_transfer", "low_pass_output")
-                              : std::string();
+      low_pass_resolution > 0 ? pinput->GetString(low_pass_block, "file") : std::string();
   const auto low_pass_cutoff =
-      low_pass_resolution > 0 ? pinput->GetOrAddReal("energy_transfer", "low_pass_cutoff",
-                                                     0.5 * low_pass_resolution)
-                              : Real(0);
+      low_pass_resolution > 0
+          ? pinput->GetOrAddReal(low_pass_block, "cutoff", 0.5 * low_pass_resolution)
+          : Real(0);
   AnalysisCheckpoint checkpoint(*pinput, input_file,
                                 low_pass_only ? low_pass_output : output_file,
                                 output_number, low_pass_only);
@@ -483,9 +485,8 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   // Build shell edges
   PARTHENON_REQUIRE_THROWS(num_shells > 0, "energy_transfer/num_shells must be positive");
   const int log_shells_per_octave =
-      binning == "log"
-          ? pinput->GetOrAddInteger("energy_transfer", "log_shells_per_octave", 4)
-          : 4;
+      binning == "log" ? pinput->GetOrAddInteger(theory_block, "log_shells_per_octave", 4)
+                       : 4;
   PARTHENON_REQUIRE_THROWS(log_shells_per_octave > 0,
                            "energy_transfer/log_shells_per_octave must be positive");
   const auto shell_edges =
@@ -548,10 +549,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   double source_low_pass_cutoff = std::numeric_limits<double>::quiet_NaN();
   std::string source_restriction;
   std::vector<double> source_position, source_spacing;
-  const auto provenance =
-      compute_theory
-          ? pinput->GetOrAddString("energy_transfer", "mhd_snapshot_provenance", "")
-          : std::string();
+  const auto provenance = compute_theory
+                              ? pinput->GetOrAddString(input_block, "provenance", "")
+                              : std::string();
 
   // --- Load fields: either from ADIOS2/bp5 file or from existing meshblock data ---
   const adios2::Dims mesh_shape = {static_cast<std::size_t>(Nz),
@@ -583,7 +583,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     reader.BeginStep();
 
     const auto input_variable_prefix =
-        pinput->GetOrAddString("energy_transfer", "input_variable_prefix", "");
+        pinput->GetOrAddString(input_block, "variable_prefix", "");
     auto time = io.InquireAttribute<double>("energy_transfer_time");
     const auto meshes = input_variable_prefix.find("/meshes");
     const auto source_iteration = meshes == std::string::npos
@@ -638,11 +638,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     auto input_name = [&](const std::string &mesh_param, const std::string &field_param,
                           const std::string &flat_default,
                           const std::string &component_default) -> std::string {
-      const auto mesh =
-          pinput->GetOrAddString("energy_transfer", mesh_param, std::string(""));
+      const auto mesh = pinput->GetOrAddString(input_block, mesh_param, std::string(""));
       const auto field_default = mesh.empty() ? flat_default : component_default;
-      const auto field =
-          pinput->GetOrAddString("energy_transfer", field_param, field_default);
+      const auto field = pinput->GetOrAddString(input_block, field_param, field_default);
       return join_input_name(mesh, field);
     };
 
@@ -681,8 +679,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       }
     };
 
-    const auto rho_name =
-        input_name("input_rho_mesh", "input_rho_field", "rho", "SCALAR");
+    const auto rho_name = input_name("rho_mesh", "rho_field", "rho", "SCALAR");
     if (compute_theory) {
       const auto position = io.InquireAttribute<double>(rho_name + "/position");
       if (position) source_position = position.Data();
@@ -690,60 +687,47 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     read_field(rho_name, rho_flat, 0);
 
     if (input_conserved) {
-      read_field(
-          input_name("input_momentum_mesh", "input_momentum_x_field", "mom_x", "x"),
-          vel_flat, 0);
-      read_field(
-          input_name("input_momentum_mesh", "input_momentum_y_field", "mom_y", "y"),
-          vel_flat, fft_size_inbox);
-      read_field(
-          input_name("input_momentum_mesh", "input_momentum_z_field", "mom_z", "z"),
-          vel_flat, 2 * fft_size_inbox);
+      read_field(input_name("momentum_mesh", "momentum_x_field", "mom_x", "x"), vel_flat,
+                 0);
+      read_field(input_name("momentum_mesh", "momentum_y_field", "mom_y", "y"), vel_flat,
+                 fft_size_inbox);
+      read_field(input_name("momentum_mesh", "momentum_z_field", "mom_z", "z"), vel_flat,
+                 2 * fft_size_inbox);
     } else {
-      read_field(
-          input_name("input_velocity_mesh", "input_velocity_x_field", "vel_x", "x"),
-          vel_flat, 0);
-      read_field(
-          input_name("input_velocity_mesh", "input_velocity_y_field", "vel_y", "y"),
-          vel_flat, fft_size_inbox);
-      read_field(
-          input_name("input_velocity_mesh", "input_velocity_z_field", "vel_z", "z"),
-          vel_flat, 2 * fft_size_inbox);
+      read_field(input_name("velocity_mesh", "velocity_x_field", "vel_x", "x"), vel_flat,
+                 0);
+      read_field(input_name("velocity_mesh", "velocity_y_field", "vel_y", "y"), vel_flat,
+                 fft_size_inbox);
+      read_field(input_name("velocity_mesh", "velocity_z_field", "vel_z", "z"), vel_flat,
+                 2 * fft_size_inbox);
     }
 
     if (need_mag_loaded) {
-      read_field(
-          input_name("input_magnetic_mesh", "input_magnetic_x_field", "mag_x", "x"),
-          mag_flat, 0);
-      read_field(
-          input_name("input_magnetic_mesh", "input_magnetic_y_field", "mag_y", "y"),
-          mag_flat, fft_size_inbox);
-      read_field(
-          input_name("input_magnetic_mesh", "input_magnetic_z_field", "mag_z", "z"),
-          mag_flat, 2 * fft_size_inbox);
+      read_field(input_name("magnetic_mesh", "magnetic_x_field", "mag_x", "x"), mag_flat,
+                 0);
+      read_field(input_name("magnetic_mesh", "magnetic_y_field", "mag_y", "y"), mag_flat,
+                 fft_size_inbox);
+      read_field(input_name("magnetic_mesh", "magnetic_z_field", "mag_z", "z"), mag_flat,
+                 2 * fft_size_inbox);
     }
 
     if (need_pressure) {
       if (input_conserved) {
-        read_field(input_name("input_total_energy_mesh", "input_total_energy_field",
-                              "total_energy", "SCALAR"),
+        read_field(input_name("total_energy_mesh", "total_energy_field", "total_energy",
+                              "SCALAR"),
                    pres_flat, 0);
       } else {
-        read_field(
-            input_name("input_pressure_mesh", "input_pressure_field", "pres", "SCALAR"),
-            pres_flat, 0);
+        read_field(input_name("pressure_mesh", "pressure_field", "pres", "SCALAR"),
+                   pres_flat, 0);
       }
     }
 
     if (need_acceleration) {
-      read_field(input_name("input_acceleration_mesh", "input_acceleration_x_field",
-                            "acc_x", "x"),
+      read_field(input_name("acceleration_mesh", "acceleration_x_field", "acc_x", "x"),
                  acc_flat, 0);
-      read_field(input_name("input_acceleration_mesh", "input_acceleration_y_field",
-                            "acc_y", "y"),
+      read_field(input_name("acceleration_mesh", "acceleration_y_field", "acc_y", "y"),
                  acc_flat, fft_size_inbox);
-      read_field(input_name("input_acceleration_mesh", "input_acceleration_z_field",
-                            "acc_z", "z"),
+      read_field(input_name("acceleration_mesh", "acceleration_z_field", "acc_z", "z"),
                  acc_flat, 2 * fft_size_inbox);
     }
 
@@ -870,8 +854,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
         BuildShellEdges<double>(binning, num_shells, Nx, log_shells_per_octave);
     mhd = energy_transfer::AnalyzeMhd(*pinput, *FFTMgr, rho_flat, vel_flat, mag_flat,
                                       pres_flat, acc_flat, mhd_edges, Lx, gamma,
-                                      checkpoint);
-    if (std::isfinite(input_time)) mhd.statistics["input_time"] = input_time;
+                                      checkpoint, compute_transfers, compute_mediators);
   }
 
   // --- Allocate transfer matrices (host 2D views) ---
@@ -1601,6 +1584,8 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     auto it = series.iterations[static_cast<uint64_t>(output_number)];
     it.open();
     it.setAttribute(AnalysisCheckpoint::signature_attribute, signature);
+    it.setAttribute("analysis_schema_version", 2);
+    it.setAttribute("input_physics", physics);
     it.setAttribute("shell_edges", shell_edges);
     it.setAttribute("n_shells", n_shells);
     it.setAttribute("binning", binning);
@@ -1612,7 +1597,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       it.setAttribute("analysis_shape", mesh_shape);
       if (std::isfinite(input_time)) it.setAttribute("input_time", input_time);
     }
-    if (compute_theory) {
+    if (read_from_file || compute_mhd) {
       if (std::isfinite(input_time)) it.setTime(input_time);
       it.setTimeUnitSI(identity.time_unit);
       if (identity.cycle) it.setAttribute("input_cycle", *identity.cycle);
@@ -1631,7 +1616,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       if (!source_position.empty())
         it.setAttribute("input_cell_position_zyx", source_position);
       if (!source_spacing.empty()) it.setAttribute("input_spacing_zyx", source_spacing);
-      if (!provenance.empty()) it.setAttribute("mhd_snapshot_provenance", provenance);
+      if (!provenance.empty()) it.setAttribute("input_provenance", provenance);
       it.setAttribute("analysis_origin_xyz",
                       std::vector<double>{mesh_size.xmin(parthenon::X1DIR),
                                           mesh_size.xmin(parthenon::X2DIR),
@@ -1650,6 +1635,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     auto write_matrix = [&](const std::string &name,
                             const parthenon::HostArray2D<TransferReal> &matrix) {
       auto mesh = it.meshes[name];
+      mesh.setAttribute("analysis_group", std::string(legacy_block));
       auto comp = mesh[openPMD::MeshRecordComponent::SCALAR];
       openPMD::Extent extent = {static_cast<uint64_t>(n_shells),
                                 static_cast<uint64_t>(n_shells)};
@@ -1731,6 +1717,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
           [&](const std::string &name,
               const parthenon::HostArray2D<TransferReal> &spectra, int column) {
             auto mesh = it.meshes[name];
+            mesh.setAttribute("analysis_group", std::string(legacy_block));
             mesh.setAxisLabels({"shell"});
             mesh.setGridSpacing(std::vector<double>{1.0});
             mesh.setGridGlobalOffset({0.0});
@@ -1778,6 +1765,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       auto write_flux = [&](const std::string &prefix,
                             const parthenon::HostArray2D<TransferReal> &flux) {
         auto mesh = it.meshes[prefix];
+        mesh.setAttribute("analysis_group", std::string(legacy_block));
         write_vector_from_matrix(mesh["advection"], flux, 0);
         write_vector_from_matrix(mesh["compression"], flux, 1);
         write_vector_from_matrix(mesh["total"], flux, 2);
