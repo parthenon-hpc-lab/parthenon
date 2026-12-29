@@ -1,362 +1,103 @@
-# Energy Transfer Analysis — Application Plan
-
-## Purpose
-
-GPU-portable shell-to-shell energy transfer analysis for turbulent MHD flows,
-built on the Parthenon framework's FFTManager (HeFFTe backend). Replaces the
-CPU-only Python implementation in `external/energy-transfer-analysis/`.
-
-## File Structure
-
-```
-example/energy_transfer/
-├── energy_transfer_driver.hpp   -- EnergyTransferDriver class (inherits Driver)
-├── energy_transfer_driver.cpp   -- main(), ProcessPackages(), ProblemGenerator(), Execute()
-├── CMakeLists.txt               -- builds "energy-transfer" target, links ADIOS2
-├── parthinput.example           -- sample input deck (64^3, periodic, linear bins)
-└── plan.md                      -- this file
-
-external/energy-transfer-analysis/testing/
-└── enzo_to_bp5.py              -- Python script: Enzo data (via yt) → ADIOS2/bp5
-```
-
-Registered in `example/CMakeLists.txt` via `add_subdirectory(energy_transfer)`.
-
-## Architecture
-
-Follows the standard Parthenon driver pattern:
-
-1. `main()` — ParthenonManager setup, register callbacks, init, execute, finalize
-2. `ProcessPackages()` — conditionally registers mesh fields (only when not reading
-   from file). It checks `file` in `<analysis/input>`.
-3. `ProblemGenerator()` — no-op (data loading handled in Execute)
-4. `EnergyTransferDriver::Execute()` — full analysis workflow
-
-## Data Input
-
-The presence of `file` in `<analysis/input>` selects the input mode.
-
-### Mode 1: ADIOS2/bp5 file (`file = path/to/data.bp`)
-
-- Reads directly into flat device arrays, bypassing meshblock fields entirely
-- File must end in `.bp`; validated at runtime
-- File dimensions validated against mesh configuration (`[Nz, Ny, Nx]`)
-- Always reads as `double` from file; converts to `Real` if built with single precision
-- Uses ADIOS2 deferred mode: all variables queued, single `PerformGets()` flush
-- Each rank reads its local chunk via `SetSelection` based on `UniformGridHelper::LocalMeshBox`
-- Python conversion script: `external/energy-transfer-analysis/testing/enzo_to_bp5.py`
-
-### Mode 2: Meshblock fields (file parameter omitted)
-
-- Registers `rho`, `vel`, `mag`, `acc`, `pres` fields in `ProcessPackages`
-- Gathers from meshblocks into flat arrays via `UniformGridHelper::FlatIndex`
-- Intended for use when coupled to a running simulation or custom `ProblemGenerator`
-
-Both paths feed into a shared `ComputeW` kernel: `W = sqrt(rho) * U`.
-
-## Algorithm
-
-### Phase 1: Setup
-
-- Read shared settings and enabled analysis blocks
-- Build shell edge array (linear or logarithmic binning)
-- Load fields (ADIOS2 or meshblock gather, see above)
-- Compute derived fields: `W = sqrt(rho) * U`, `b = B / sqrt(rho)`
-- Forward FFT: `FT_W`, `FT_U`, `FT_B`, `FT_b`, `FT_P`, `FT_Acc` (conditionally)
-- Precompute `div(U)` spectrally (single IFFT)
-
-### Phase 2: Shell-to-Shell Transfer (double loop)
-
-```
-For each Q shell:
-  Shell-filter Q-dependent fields (IFFT of masked Fourier coefficients)
-  Compute Q-dependent derivatives (fused shell-filter + spectral derivative)
-    - UdotGradW_Q = sum_j U_j * d(W_Q_i)/dx_j      (9 IFFTs, if UU)
-    - UdotGradB_Q = sum_j U_j * d(B_Q_i)/dx_j      (9 IFFTs, if BB)
-    - bDotGradB_Q = sum_j b_j * d(B_Q_i)/dx_j      (9 IFFTs, if BUT)
-    - bDotGradW_Q = sum_j b_j * d(W_Q_i)/dx_j      (9 IFFTs, if UBTb)
-    - grad(B.B_Q)/(2*sqrt(rho))                    (4 FFTs, if BUPbb)
-    - div(W_Q/(2*sqrt(rho)))                       (4 FFTs, if UBPbb)
-    - gradP_Q     = grad(P_Q) / sqrt(rho)           (3 IFFTs, if PU)
-    - Acc_Q       = shell-filtered acceleration      (3 IFFTs, if FU)
-
-  For each K shell:
-    Shell-filter W_K (3 IFFTs)
-    Shell-filter B_K (3 IFFTs, if BB)
-
-    Compute inner products (parallel_reduce + MPI_Allreduce):
-      UUA(K,Q) = -sum(W_K * UdotGradW_Q)
-      UUC(K,Q) = -0.5 * sum(W_K * W_Q * DivU)
-      BBA(K,Q) = -sum(B_K * UdotGradB_Q)
-      BBC(K,Q) = -0.5 * sum(B_K * B_Q * DivU)
-      BUT(K,Q) = +sum(W_K * bDotGradB_Q)
-      UBTb(K,Q) = +sum(B_K * (bDotGradW_Q + W_Q * Divb))
-      BUPbb(K,Q) = -sum(W_K * grad(B.B_Q)/(2*sqrt(rho)))
-      UBPbb(K,Q) = -sum(B_K * B * div(W_Q/(2*sqrt(rho))))
-      PU(K,Q)  = -sum(W_K * gradP_Q)
-      FU(K,Q)  = +sum(W_K * sqrt(rho) * Acc_Q)
-```
-
-### Phase 3: Output
-
-Single ADIOS2/bp5 file via openPMD. Each transfer term stored as a named
-2D mesh dataset. Shell edges and metadata stored as iteration attributes.
-
-### Optional Direct Hydrodynamic Cross-Scale Flux
-
-`compute_flux_U` and `compute_flux_W` independently enable direct fluxes for
-`X = U` and `X = W = sqrt(rho) U`, respectively. Both default to false. To run
-only the direct flux calculation, set `compute_UU = false` (its default is true)
-and leave all other shell-transfer switches false. Disable all `compute_spec_*`
-switches as well when only fluxes are needed. No transfer matrices are allocated
-and the double loop is skipped when all shell-transfer switches are false.
-
-At cutoff `c = shell_edges[s]`, define `X_<` using modes in
-`(shell_edges.front(), c]` and `X_>` using `(c, shell_edges.back()]`. Then compute
-
-```
-flux_X/advection   = -sum_x X_> . (U . grad) X_<
-flux_X/compression = -0.5 sum_x X_> . X_< div(U)
-flux_X/total       = advection + compression
-```
-
-The advecting velocity and its divergence are unfiltered. The unweighted option
-uses the same advection/compression decomposition with `W` replaced by `U`;
-for incompressible velocity the compression contribution vanishes. This is the
-hydrodynamic redistribution term; pressure work and forcing are not included.
-
-Positive flux denotes transfer from lower to higher wavenumbers. Values are
-spatial sums, matching the transfer matrices; divide by `Nx*Ny*Nz` for spatial
-averages. In particular, the weighted flux at index `s` equals
-`sum(UU[s:, :s])`, and its components equal the corresponding sums of `UUA`
-and `UUC`. The unweighted result equals this construction with `W` replaced by
-`U`. At uniform density `rho0`, weighted flux is `rho0` times unweighted flux.
-
-The mode range deliberately matches the configured shells, including their
-exclusion of the mean mode and any truncation at the last edge. The mean velocity
-is still included in the advecting field. Each output contains `n_shells + 1`
-values, one per shell edge; the first and last are exactly zero because one
-filtered set is empty. Shell edges must be strictly increasing.
-
-The direct calculation needs 15 inverse transforms per interior cutoff per
-enabled field (six for the two filtered vectors and nine for derivatives),
-with linear work in the number of cutoffs and fixed-size device scratch arrays.
-It does not sum or construct individual shell transfers. Device and MPI
-reductions, and flux output, use double precision even in single-precision builds.
-
-Output meshes `flux_u` and `flux_w` each have the components `advection`,
-`compression`, and `total`. Iteration attributes `flux_cutoffs`,
-`flux_sign`, `flux_normalization`, and `flux_mode_range` describe the conventions.
-For example:
-
-```python
-s = io.Series("transfer.%05T.bp", io.Access.read_only)
-it = s.iterations[0]
-cutoffs = it.get_attribute("flux_cutoffs")
-flux_w = it.meshes["flux_w"]["total"].load_chunk()
-s.flush()
-```
-
-`test_flux.py` checks against an independent NumPy shell-transfer calculation
-and against the driver's weighted matrices. It covers varying and constant
-density, primitive and conserved inputs, each flux enabled alone, linear/log/test
-bins, and a single shell. It requires `numpy`, `adios2`, and `openpmd_api`:
-
-```bash
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python example/energy_transfer/test_flux.py \
-    build-test/example/energy_transfer/energy-transfer
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python example/energy_transfer/test_flux.py \
-    build-test/example/energy_transfer/energy-transfer --ranks 4
-# Add --single when testing a Real=float build.
-```
-
-When regression testing is enabled and these Python modules are available at
-configuration time, the serial check is also registered as the CTest test
-`energy_transfer_flux`.
-
-### Optional Power Spectra
-
-The driver can also compute shell-averaged power spectra with
-`utils::fft::CalcSpectrum`, reusing the flat fields already loaded for the
-transfer analysis. These spectra use FFTManager's normalized forward transform,
-so the summed spectral power is comparable to the volume-averaged real-space
-power.
-
-Each enabled spectrum is a 1D scalar openPMD record.
-
-| Switch | Input field | Output record | Quantity |
-|--------|-------------|---------------|----------|
-| `compute_spec_U` | `U` | `spec_u_pow_sum` | Shell-summed squared velocity Fourier amplitude |
-| `compute_spec_rho` | `rho` | `spec_rho_pow_sum` | Shell-summed squared density Fourier amplitude |
-| `compute_spec_W` | `W = sqrt(rho) * U` | `spec_w_pow_sum` | Shell-summed squared density-weighted velocity Fourier amplitude |
-| `compute_spec_B` | `B` | `spec_b_pow_sum` | Shell-summed squared magnetic-field Fourier amplitude |
-
-When any spectrum is enabled, the iteration also contains `spec_k_sum` and
-`spec_count_sum` with the shared sum of mode radii and weighted mode count.
-The radius uses the integer Fourier mode vector. All six possible records
-use the `shell` axis and share the `bin_set`
-attribute `spec_integer_mode_shells`. Bin `i` covers `i <= |k_mode| < i + 1`
-independently of the transfer-matrix binning. Power records describe their
-physical dimensions in `unitDimension` and retain their input code units.
-
-`compute_spec_U` also reports the real-space and spectral sums for total
-velocity power and the mean mode. The `energy_transfer_spectra` CTest
-regression checks the output layout and values against NumPy.
-
-## Implemented Transfer Terms
-
-| Term | Formula | Description |
-|------|---------|-------------|
-| UUA  | `-W_K * (U . grad)W_Q` | Kinetic advection |
-| UUC  | `-0.5 * W_K * W_Q * div(U)` | Kinetic compression |
-| UU   | UUA + UUC | Total kinetic |
-| BBA  | `-B_K * (U . grad)B_Q` | Magnetic advection |
-| BBC  | `-0.5 * B_K * B_Q * div(U)` | Magnetic compression |
-| BB   | BBA + BBC | Total magnetic |
-| BUT  | `+W_K * (b . grad)B_Q` | Magnetic tension -> KE |
-| UBTb | `+B_K * div(b W_Q)` | KE -> magnetic tension |
-| BUPbb | `-W_K * grad(B.B_Q)/(2*sqrt(rho))` | Magnetic pressure -> KE |
-| UBPbb | `-B_K * B * div(W_Q/(2*sqrt(rho)))` | KE -> magnetic pressure |
-| PU   | `-W_K * (1/sqrt(rho)) * grad(P_Q)` | Pressure -> KE |
-| FU   | `+W_K * sqrt(rho) * Acc_Q` | Forcing -> KE |
-
-## Key Design Decisions
-
-- **Spectral derivatives** instead of real-space finite differences (more accurate,
-  no ghost cell communication needed)
-- **Fused shell-filter + derivative**: single Fourier-space kernel followed by one
-  IFFT, halving the FFT count for derivative terms
-- **Conditional allocation**: arrays sized to 0 when their term is disabled
-- **Kokkos::fence()** after every Backward FFT (HeFFTe is async on GPU)
-- **HostArray2D** for transfer matrices (dynamically sized, no arbitrary cap)
-- **openPMD/ADIOS2** output for self-describing, Python-friendly I/O
-- **Dual input modes**: direct ADIOS2 file read OR meshblock gather, selected by
-  presence of `input_file` parameter (not a sentinel value)
-- **Type-safe I/O**: always reads doubles from ADIOS2, converts to Real if needed
-- **Dimension validation**: file shape checked against mesh at startup
-- **Batched I/O**: ADIOS2 deferred mode with single PerformGets for all variables
-
-## Configuration
-
-The input, output, legacy, and theory units use separate blocks.
-See the [analysis schema](analysis-schema.md) for all parameters and records.
-
-```ini
-<analysis/input>
-physics = mhd
-file = data.bp
-
-<theory>
-binning = lin
-num_shells = 20
-
-<analysis/legacy>
-compute_UU = true
-compute_spec_U = true
-
-<analysis/output>
-file = transfer
-iteration = 0
-```
-
-## Python Conversion Script
-
-`external/energy-transfer-analysis/testing/enzo_to_bp5.py`
-
-Converts Enzo simulation data to the expected ADIOS2/bp5 format:
-
-```bash
-python enzo_to_bp5.py DD0024/data0024 --output enzo_data.bp --gamma 1.001
-python enzo_to_bp5.py DD0024/data0024 --output enzo_data_64.bp --res 64 --gamma 1.001
-```
-
-- Reads via yt (`covering_grid`), transposes to `[k, j, i]` order
-- Stores all fields as float64 in shape `[Nz, Ny, Nx]`
-- Fields: `rho`, `vel_{x,y,z}`, `mag_{x,y,z}`, `acc_{x,y,z}` (optional), `pres` (optional)
-- Supports downsampling via `--res` (volume averaging)
-- Attributes: `resolution`, `domain_left`, `domain_right`, `gamma`
-
-## Output Format
-
-The following Python example reads the transfer and spectrum records through
-openPMD.
-
-```python
-import openpmd_api as io
-
-s = io.Series("transfer.%05T.bp", io.Access.read_only)
-it = s.iterations[0]
-shell_edges = it.get_attribute("shell_edges")
-n_shells = it.get_attribute("n_shells")
-scalar = io.Mesh_Record_Component.SCALAR
-if "UU" in it.meshes:
-    UU = it.meshes["UU"][scalar].load_chunk()
-power = {
-    field: it.meshes[f"spec_{field}_pow_sum"][scalar].load_chunk()
-    for field in ("u", "rho", "w", "b")
-    if f"spec_{field}_pow_sum" in it.meshes
-}
-k_sum = it.meshes["spec_k_sum"][scalar].load_chunk()
-mode_count = it.meshes["spec_count_sum"][scalar].load_chunk()
-s.flush()
-s.close()
-```
-
-Divide the power and wavenumber sums by the mode count on nonempty bins to
-obtain shell averages. The power values use code units without an inferred
-SI conversion. The magnetic spectrum contains the squared magnetic-field
-Fourier amplitude with a factor of one. Multiply by `1/2` for magnetic energy
-in the analysis convention.
-
-## Dependencies
-
-- Parthenon with HeFFTe enabled (`PARTHENON_ENABLE_HEFFTE`)
-- ADIOS2 with CXX and MPI components (linked explicitly in CMakeLists.txt)
-- openPMD with ADIOS2 backend (for output)
-- Uniform grid only (`refinement = none`, `pack_size = -1`)
-- Periodic boundary conditions in all directions
-
-## Known Limitations / TODO
-
-- Assumes isotropic (cubic) domain: spectral derivatives use `2*pi/Lx` for all directions
-- Missing terms: SS (internal energy), UBT, nuU, etaB (dissipation)
-- The legacy path assumes a cubic domain. The MHD diagnostics check the
-  grid and domain before the spectral analysis.
-- Python script requires `yt` and `adios2` Python packages
-
-## Post-processing for weakly compressible MHD shell models
-
-This phase delivers GPU-capable snapshot post-processing, independently verified
-transfer diagnostics in the standard and Elsässer bases, and data products for a
-later modeling effort. It ends with cross-verification of the snapshots and
-documented exports. Shell-model development and fitting belong to a later phase.
-
-### C++ and Python responsibilities
-
-- Implement all grid-scale snapshot processing in the Parthenon C++
-  `energy-transfer` executable. This includes BP5 reads, conserved-to-primitive
-  reconstruction, low-pass filtering and restriction, frozen-density and
-  solenoidal variants, FFTs, transfer operators, spectra, and flow statistics.
-  An optional separate Parthenon package with its own `StateDescriptor` can
-  make flow diagnostics and transfer analysis independently selectable while
-  sharing snapshot loading, derived fields, and the FFT infrastructure.
-- Use distributed GPU execution as the production path. Read rank-local
-  selections, reuse device scratch across shells and mediators, and write
-  reduced diagnostics through openPMD. Keep mesh-sized work distributed and
-  record peak per-rank memory and phase timings on representative GPU runs.
-- Use Python for orchestration, reading the exported diagnostics, checking and
-  plotting results, and comparisons across snapshots or simulations. Use NumPy
-  FFTs as an independent oracle on small manufactured fields. Reproduction
-  scripts for simulation snapshots invoke the C++ executable for grid-scale
-  calculations, including creation of the low-pass inputs.
-
-### Fields, bins, and transfer conventions
-
-Use the simulation's magnetic units, in which the magnetic energy density is
-`|B|²/2`. Let `r = sqrt(rho)`, `W = r U`, and `b = B/r`. Define the compressible
-Elsässer fields `z^± = U ± b` and use their energy-weighted forms
-`Z^± = r z^± = W ± B` as the fields to shell-filter. Their shell mechanical
-energies follow from the same spatial inner product.
+# Energy-transfer analysis plan and current status
+
+`energy-transfer` analyzes periodic, uniform hydro and MHD snapshots with
+Parthenon, Kokkos, and heFFTe. It exports shell interactions, energy budgets,
+and flow statistics for the weakly compressible turbulence study. The
+current work delivers post-processing data and verifies the measurements.
+Shell-model development and fitting are a later phase.
+
+The C++ executable performs snapshot reads, reconstruction, filtering,
+FFTs, and reductions. Python launches cases, reads compact BP5 outputs,
+checks identities, plots results, and compares snapshots. Independent NumPy
+calculations on manufactured fields serve as regression references.
+[Analysis schema](analysis-schema.md) · [Verification overview](verification/README.md)
+
+## Build and configure
+
+Build the `energy-transfer` target with MPI, `PARTHENON_ENABLE_FFT=ON`,
+and `PARTHENON_DISABLE_OPENPMD=OFF`. The openPMD build needs the ADIOS2
+backend, and the executable links ADIOS2 C++ and MPI. Use a single-level
+cubic mesh with periodic boundaries and a decomposition supported by
+`FFTManager`. The theory and Fourier restriction paths validate the cube
+and periodicity at startup. The legacy spectral path assumes this geometry.
+[CPU and CUDA build commands](verification/README.md#reproduce-the-runs)
+
+Use a GPU build on GPU nodes for large boxes and native reference runs.
+CPU builds are suitable for manufactured cases and the small low-pass
+verification boxes. Match the build precision and analysis settings when
+reproducing a result. The Python verification scripts use `numpy`,
+`adios2`, and `openpmd_api`. Plotting also uses `matplotlib`.
+
+### Input and analysis blocks
+
+| Block | Role |
+|---|---|
+| `<analysis/input>` | Snapshot `physics` (`hydro` or `mhd`), BP5 path, primitive or conserved layout, source variable names, sampling stride, gas `gamma`, and optional acceleration and provenance. |
+| `<analysis/output>` | BP5 basename and iteration, progress, checkpoint interval, and resume policy. |
+| `<analysis/low_pass>` | Optional Fourier restriction and separately reusable coarse BP5 input. |
+| `<theory>` | Shared formulation, projections, shell definitions, histogram bins, and field floor. |
+| `<theory/transfers>`, `<theory/mediators>` | Shell-pair and mediator-resolved transfers. |
+| `<theory/state>`, `<theory/spectra>`, `<theory/local_spectra>`, `<theory/joint_histograms>`, `<theory/octaves>`, `<theory/geometry>`, `<theory/pairs>` | Independently selected state, spectral, and flow statistics. |
+| `<theory/conditioned_work>` | Mach-conditioned work using the shell transfer operators. Requires the transfer unit. |
+| `<analysis/legacy>` | Legacy transfer matrices, direct cutoff fluxes, and power spectra. |
+
+A diagnostic block with settings is enabled by default. Set
+`enabled = true` explicitly in a block that needs no options, or
+`enabled = false` to turn a unit off. A snapshot-only job can select
+individual statistics without requesting shell matrices. The mesh and
+meshblock settings remain in the usual Parthenon blocks. The driver
+accepts legacy `<energy_transfer>` keys as aliases and rejects conflicting
+old and new settings. [Parameter reference](analysis-schema.md#input-blocks)
+
+### Snapshot reads and resolution
+
+- The executable reads rank-local ADIOS2 selections from BP5. It accepts
+  float and double variables and converts them to the analysis build's
+  `Real` type. Three-dimensional variables use the `[z, y, x]` order.
+  Field mappings can address flat names or openPMD mesh components. When
+  `<analysis/input>/file` is omitted, the driver gathers the registered
+  meshblock fields.
+- For conserved input, reconstruct `U` from momentum and `p` from total
+  energy. In MHD the pressure reconstruction subtracts both kinetic
+  energy and `|B|²/2`. Hydro uses the gas variables and subtracts kinetic
+  energy. Select forcing only when the acceleration fields are available.
+  [Hydro verification and example](verification/hydro.md)
+- First-cell subsampling with `analysis/input/stride=s` reads source indices
+  `0,s,2s,…` on each axis. The source shape must equal the analysis mesh
+  shape multiplied by `s`. For conserved input, reconstruction follows
+  sampling. This is the path used for the half-resolution comparison.
+  [Stride verification](verification/stride-sampling.md)
+- Fourier restriction runs on the input analysis grid and applies an
+  exclusive radial cutoff to reconstructed primitive fields. It shifts
+  the filtered fields to the coarse cell centers and samples them at the
+  requested resolution. The result is a separate primitive BP5 input.
+  The coarse size must be a proper divisor of the input grid size.
+  Use `analysis/low_pass/only=true` to finish after restriction.
+  [Independent restriction check](verification/resolution-and-numerics.md)
+- The optional [Enzo converter](enzo_to_bp5.py) uses yt to create a BP5
+  input from an Enzo covering grid and supports volume averaging with
+  `--res`. Its default fields can mix yt-derived units with native code
+  units, so verify unit consistency before using its output for budgets.
+
+<a id="running-the-mhd-diagnostics"></a>
+
+## Transfer analysis
+
+### Formulations and fields
+
+The MHD formulations are `compressible`, `frozen_density`, and
+`incompressible`. Compressible uses the analyzed density and velocity.
+Frozen density holds the energy weight at the source mean density and
+retains the configured velocity divergence. Incompressible combines the
+mean density with solenoidal velocity and magnetic fields. In the
+compressible formulation, `density_fraction` and `longitudinal_fraction`
+vary density contrast and divergent velocity independently.
+`project_magnetic` selects magnetic projection separately. Hydro supports
+the compressible formulation and shares the gas transfer operators.
+
+In the simulation's magnetic units let `r = sqrt(rho)`, `W = r U`, and
+`b = B/r`. The energy-weighted Elsässer fields are `Z^± = W ± B`.
+With the spatial inner product `<.,.>`, the shell energies satisfy:
 
 ```text
 E_U(K) = ||W_K||²/2          E_B(K) = ||B_K||²/2
@@ -365,217 +106,195 @@ E_+(K) - E_-(K) = <W_K, B_K>
 E_U(K) - E_B(K) = <Z^+_K, Z^-_K>/2
 ```
 
-Here `<.,.>` is the real spatial sum, and `K` receives from donor shell `Q`
-as in the existing output. `<W,B>` and the physical cross helicity `<U,B>`
-should be output separately. They differ by a factor of `sqrt(rho0)` at
-constant density and have different dynamics when density varies. Compare the
-same shell masks, derivative conventions, normalization, and mean-field
-treatment in both bases. Keep the existing fluctuation-shell default and add
-explicit accounting for the mean and any excluded high modes in full-budget
-checks. Retain the mean fields as mediators and report their contribution
-separately when measuring local and nonlocal interactions.
-
-The standard transfer definitions and the classical incompressible Elsässer
-transfers provide the two starting points. The fields `z^± = U ± b` also
-occur in the isothermal compressible two-point law. The shell diagnostic here
-uses `Z^±` and the adiabatic equations of the reference simulation.
-[Grete et al.](https://arxiv.org/abs/1706.06339),
-[Carati et al.](https://doi.org/10.1080/14685240600774017),
+The shell products include both `<W,B>` and the physical cross helicity
+`<U,B>`, as well as a fluctuation magnetic-helicity spectrum from the
+periodic Coulomb-gauge vector potential. The separate snapshot Elsässer
+spectra use the fixed reference density
+`rho0 = mean(rho_source)` and the fields `U ± B/sqrt(rho0)`.
+[Grete et al.](https://arxiv.org/abs/1706.06339) ·
+[Carati et al.](https://doi.org/10.1080/14685240600774017) ·
 [Banerjee and Galtier](https://arxiv.org/abs/1301.2470)
 
-### 1. Implement the standard and Elsässer transfer operators
+<a id="1-implement-the-standard-and-elsässer-transfer-operators"></a>
 
-- Preserve the current `UU`, `BB`, `BUT`, `UBTb`, `BUPbb`, `UBPbb`, `PU`,
-  and `FU` definitions and switches as the legacy reference. For the new
-  diagnostics offer an explicit discrete skew form for advection. For a
-  mediator `v`, define `J_v X = (v·grad)X` and
-  `(D_v X)_i = sum_j d_j(v_j X_i)`. Use `A_v = (J_v + D_v)/2` and
-  `M_v = (D_v - J_v)/2`.
-  With the same periodic spectral derivative on each side, `A_v` is
-  skew-adjoint, and the matched tension pair `J_b B_Q` and `D_b W_Q` is
-  antisymmetric in its receiver and donor. In the continuum,
-  `A_v X = J_v X + X div(v)/2` and `M_v X = X div(v)/2`.
-  Measure the discrete difference from the legacy product-rule split. In
-  particular, the divergence-form `UBTb` and the split `UBTbTot` can differ
-  on underresolved products. Use divergence form for the matched tension
-  check and report the difference as a numerical diagnostic.
-- For the ideal mechanical transfer, use the standard right-hand sides
-  below. `C_U` and `C_B` are the existing magnetic-pressure exchange
-  operators, and `p` is thermal pressure.
+### Standard and Elsässer operators
 
-  ```text
-  R_W(Q) = -A_U W_Q + J_b B_Q + C_U(B_Q) - grad(p_Q)/r + r a_Q
-  R_B(Q) = -A_U B_Q + D_b W_Q + C_B(W_Q)
-  C_U(B_Q) = -grad(B · B_Q)/(2r)
-  C_B(W_Q) = -B div(W_Q/(2r))
-  ```
-
-- Evaluate the Elsässer operator directly on the same input and compare
-  it with the independently assembled `R_W(Q) + s R_B(Q)`, where `s = ±1`.
-  Accumulate each term against `Z^s_K/2`.
-
-  ```text
-  R_s(Q) = -A_(U-s b) Z^s_Q + s M_b Z^(-s)_Q
-           + C_U(B_Q) + s C_B(W_Q) - grad(p_Q)/r + r a_Q
-  ```
-
-  Output the counterpropagating self-cascade, the compressible
-  opposite-sign coupling, and the magnetic-pressure, thermal-pressure and
-  forcing contributions. When resolving a contribution by Elsässer donor
-  sign, expand `W_Q = (Z^+_Q + Z^-_Q)/2` and
-  `B_Q = (Z^+_Q - Z^-_Q)/2` in the pressure operators. Thermal pressure and
-  forcing have their own donors. Keep the mixed Elsässer receiver/RHS
-  contractions for the residual-energy budget and reconstruction of
-  the separate kinetic and magnetic tendencies. For mechanism-by-mechanism
-  comparisons, group the `b` part of the self-cascade with the `M_b` term
-  before comparing with the standard tension pair.
-- Add an incompressible mode using `rho0 = mean(rho)` and the Fourier
-  solenoidal projection of velocity and magnetic field. Its standard
-  channels reduce to velocity and magnetic advection plus the two
-  tension exchanges. Its direct Elsässer channels reduce to
-  `-(rho0/2) <z^s_K, (z^(-s)·grad) z^s_Q>` with
-  `z^s = U ± B/sqrt(rho0)`. Project the RHS for vector-rate comparisons.
-  Pressure gradients have zero work in these solenoidal shell budgets.
-- Reuse the FFT manager, shell filters, spectral derivatives, and existing
-  reduction infrastructure. For new matrix diagnostics, compute donor RHSs
-  in real space and evaluate receiver-shell contractions by Parseval in
-  Fourier space where this saves repeated receiver inverse FFTs. Verify
-  the real-to-complex mode weights against real-space sums. Use double
-  accumulations and batch the MPI reductions. Output per-shell energies,
-  transfer matrices, shell tendencies, and cumulative fluxes, with legal
-  openPMD record and component names. Record basis, normalization, shell
-  ranges, projection, and derivative/product conventions in metadata.
-  Use the existing low-donor to high-receiver quadrant sum for the signed
-  conservative flux across each cutoff. Keep pressure conversion and forcing
-  identifiable as reservoir and external contributions, respectively.
-
-### 2. Add density and internal-energy diagnostics
-
-Keep thermal pressure work available with its current pressure-shell
-decomposition for comparison. Add the adiabatic internal-energy variable
-`S = sqrt(2 p/(gamma - 1))`, so `||S_K||²/2` is the shell internal energy.
-The ideal redistribution term is `-A_U S_Q`. The two pressure-work terms
-use matched donor definitions.
+For a mediator `v`, define `J_v X = (v·grad)X` and
+`(D_v X)_i = sum_j d_j(v_j X_i)`. The theory operators use
+`A_v = (J_v + D_v)/2` and `M_v = (D_v - J_v)/2`. The periodic spectral
+derivative zeros the component Nyquist wavenumber. This gives
+skew-adjoint `A_v` and a matched tension pair. The legacy product-rule
+splits provide separate measures of the discretization difference.
 
 ```text
-R_(W<-S)(Q) = -grad(((gamma - 1)/2) S S_Q)/r
-R_(S<-W)(Q) = -((gamma - 1)/2) S div(W_Q/r)
+R_W(Q) = -A_U W_Q + J_b B_Q + C_U(B_Q) - grad(p_Q)/r + r a_Q
+R_B(Q) = -A_U B_Q + D_b W_Q + C_B(W_Q)
+C_U(B_Q) = -grad(B · B_Q)/(2r)
+C_B(W_Q) = -B div(W_Q/(2r))
 ```
 
-The pair is antisymmetric on exchange of receiver and donor, and summing
-all shells gives `+<p,div U>` for kinetic energy and `-<p,div U>` for internal
-energy. The shell donor is `S_Q` in this pair and `p_Q` in the existing
-`PU` diagnostic. Compare the two decompositions after a complete donor sum
-at fixed kinetic receiver. Add the continuity diagnostic
-`R_r(Q) = -A_U r_Q`, together with the `rho` spectrum. The complete `r` norm
-squared equals the mass sum.
-Treat forcing, explicit dissipation, heating, and divergence cleaning as
-separate terms when their inputs are available. Quantifying numerical
-dissipation and checking the full simulation budget require the discrete
-simulation RHS or time-resolved output.
+These terms give `UU`, `BB`, `BUT`, `UBTb`, `BUPbb`, `UBPbb`, `PU`,
+and optional `FU`. In hydro the gas terms are `UU`, `PU`, and optional
+`FU`, together with the thermal and density terms below.
 
-### 3. Cross-check the formulations
+The direct Elsässer calculation evaluates counterpropagating self-cascade
+and opposite-sign coupling, and includes the pressure and forcing
+contributions. For polarity `s = ±1`, it forms
 
-| Comparison | Acceptance check |
+```text
+R_s(Q) = -A_(U-s b) Z^s_Q + s M_b Z^(-s)_Q
+         + C_U(B_Q) + s C_B(W_Q) - grad(p_Q)/r + r a_Q
+```
+
+The receiver contraction is with `Z^s_K/2`. The transformed standard
+channels and mixed contractions support component budgets and changes of
+basis. The incompressible calculation also exports an advective classical
+comparison. Optional pressure-donor polarity and inverse-density
+decompositions are described in the verification records.
+[Compressible basis](verification/compressible-basis.md) ·
+[Incompressible basis](verification/incompressible-basis.md) ·
+[Inverse density](verification/inverse-density.md)
+
+<a id="2-add-density-and-internal-energy-diagnostics"></a>
+
+### Internal energy and density
+
+For adiabatic gas with `gamma > 1`, use
+`S = sqrt(2 p/(gamma - 1))`. The shell internal energy is `||S_K||²/2`.
+`SS` measures redistribution by `-A_U S_Q` and `RR` measures
+root-density redistribution by `-A_U r_Q`. The full root-density norm
+squared gives the mass sum in cell units. A separate density-power
+spectrum measures the density field itself.
+
+```text
+SUP donor RHS = -grad(((gamma - 1)/2) S S_Q)/r
+USP donor RHS = -((gamma - 1)/2) S div(W_Q/r)
+```
+
+`SUP` and `USP` form an antisymmetric thermal pressure-exchange pair.
+Their full spatial sums give `+<p,div U>` for kinetic energy and
+`-<p,div U>` for internal energy. `PU` uses pressure-shell donors
+`p_Q` and `SUP` uses thermal-variable donors `S_Q`. Their complete
+donor sums agree at each kinetic receiver. Use one decomposition for
+a kinetic pressure-work budget. [Conservative pairs](verification/conservative-pairs.md)
+
+<a id="5-export-interactions-and-flow-diagnostics"></a>
+
+### Shells, mediators, and reductions
+
+- The theory path uses double-precision shell edges and radii with the
+  half-open rule `(low, high]`. Mean and overflow coverage are enabled by
+  default. Matrices use `[receiver K, donor Q]` and mediator records add a
+  leading `P` axis. Mediators include `U_P`, `(B/r)_P`, `B_P`, and
+  `S_P` in the corresponding operators. Available subsets and complete
+  mediator sums are documented separately. [Mediator verification](verification/mediators.md)
+- Donor right-hand sides use real-space products. The theory path
+  transforms them and contracts against cached receiver spectra via
+  Parseval, with real-to-complex multiplicity and double-precision
+  accumulation. It reuses work arrays across donors and mediators and
+  reduces the resulting columns over MPI. Transfer rates sum over donors.
+  A signed flux across cutoff `s` sums `T[K,Q]` for `K >= s, Q < s`.
+  Conversion and forcing terms have separate channels.
+- The legacy path also provides direct kinetic fluxes from filtered
+  velocity `U` or density-weighted velocity `W`. `flux_u` and `flux_w`
+  store advection, compression, and total. The weighted direct flux
+  matches the corresponding legacy `UU` quadrant sum for the same shell
+  coverage. Legacy `spec_*_pow_sum` spectra use unit integer-mode bins,
+  independent of the transfer shells. [Direct-flux test](test_flux.py) ·
+  [Legacy power-spectrum test](test_spectra.py)
+
+## Snapshot diagnostics
+
+| Unit | Current outputs |
 |---|---|
-| Standard and Elsässer, variable density | Compare direct and transformed donor RHSs, using the same product and pressure decomposition. Sum the two Elsässer energy transfers and compare with the standard mechanical transfer for each `(K,Q)` and matching mechanism. Use the mixed contractions to reconstruct each standard reservoir tendency. Repeat for fluxes with the same cutoffs. |
-| Conservative transfer pairs | Check antisymmetry of skew `UU` and `BB`, tension and its transpose, magnetic-pressure exchange and its transpose, and the matched internal-energy pair. Verify ideal total energy exchange with complete shell coverage. Report separately the defect in the legacy product-rule formulas, the raw-versus-projected magnetic difference, and the effects of truncation. |
-| Standard and Elsässer, incompressible | For constant density and solenoidal fields, the two routes give identical total transfers and fluxes. The two Elsässer self-cascades are separately antisymmetric and the opposite-sign coupling and pressure work vanish. Verify that the discrete `M_b` vanishes for solenoidal `b` with dealiased products, and quantify its product-rule defect with the legacy discretization. In an aligned Alfvénic test with one polarity absent, the nonlinear cascade vanishes. Check physical cross helicity in the unforced ideal limit. |
-| Compressible to incompressible on the same fields | First freeze the density used in the weights while holding primitive fields fixed. This isolates density weighting with the original velocity divergence still present. Then use the solenoidal velocity and magnetic projections at constant density. With projected magnetic field fixed, optionally vary density contrast and the longitudinal velocity amplitude independently, using `rho0 + lambda (rho-rho0)` and `U_sol + eta U_long`. Confirm convergence to the incompressible result at `lambda = eta = 0` and measure scale-by-scale changes on the full snapshot. |
+| State and box spectra | Volume and mass-weighted state moments, isotropic powers, forcing availability and work, and reference-density Elsässer and current-helicity spectra. MHD can also bin spectra by the box mean-field direction when the guide field passes the validity check. |
+| Joint histograms | Requested ordered pairs of cell quantities, with cell counts and source-density sums. Regular logarithmic bins and exceptional bins support volume- or mass-weighted conditional PDFs. [Histogram conventions and Python example](verification/joint-histograms.md) |
+| Local spectra | Windowed fluctuation power relative to the window's magnetic guide, including in zero-net-flux data with a valid local guide. The FFT uses squared-taper-weighted mean subtraction. Separate records retain removed mean power, unresolved-guide power, and window Nyquist power. [Estimator and closure](verification/local-spectrum.md) |
+| Octaves and conditioned work | Power in `[k,2k)`, sharp magnetic guides at `q < k` and `q < k/2`, heat-filtered analysis density, and local Mach bins. Conditioned work uses `UU`, `BUT`, `BUPbb`, and `PU` donor terms, optional mediator selections, and retains signed work in exceptional bins for closure. [Conditioned work](verification/theory-work.md) |
+| Magnetic geometry and pairs | Curvature, magnetic tension `(B·grad)B`, current, filtered stress and EMF, guide propagation and strain proxies, and local-frame increments on Cartesian-axis separations. Pair products include alignment, polarity, third-order vectors, and timescale-ratio histograms across guide estimators. [Guide checks](verification/theory-guide.md) |
 
-Use full-complex NumPy FFTs as the independent reference on small periodic
-manufactured fields. Include variable density with nonzero velocity divergence,
-a variable-density solenoidal-velocity case, a band-limited incompressible
-triad, a single-polarity case, and nonzero means. Compare against the primitive
-compressible Elsässer equations on a resolved fixture using
-`dZ^s/dt = r dz^s/dt + z^s dr/dt`. Use precision-scaled tolerances with a common
-physical scale for near-zero channels. Explicitly test the derivative convention
-on Nyquist planes and the effect of aliasing, using low-pass or dealiased products
-for reference checks that require the continuum product rule. Use serial and MPI
-CPU builds for the small manufactured cases and optionally for the low-pass
-verification boxes. Include representative GPU and single-precision cases.
-Keep `test_flux.py` as the existing hydrodynamic regression and cover the
-additional identities in a separate MHD regression.
+Hydro provides state, joint histograms, isotropic spectra, octave kinetic
+and velocity power, and the gas transfer and mediator channels.
+Magnetic-guide products require MHD. Local window FFTs stage bounded
+batches of windows and reuse a heFFTe plan and its single-transform
+workspace for the individual component transforms.
+[Snapshot products and conventions](verification/theory-snapshot.md)
 
-### 4. Validate on the reference turbulence data
+## Output and restart
 
-- Read `/scratch/B/pgrete/hpc-workspace/data_ref/mhd/parthenon.opmd.00020.bp`
-  as conserved BP5 input. It contains iteration 20 at `t = 5`, with periodic
-  boundaries on a unit cube and a `512³` mesh. The source configuration uses
-  `256³` meshblocks and `gamma = 1.6666666667`. The pointwise sonic Mach number
-  has RMS 0.422, and the RMS density fluctuation is 9.4% of the mean. Compute
-  the velocity longitudinal energy fraction and spectral `div B` diagnostic
-  alongside the transfers. The output contains `magnetic_psi` from GLM cleaning
-  and has no acceleration field.
-- Use `input_quantity_type = conserved` and
-  `input_variable_prefix = /data/20/meshes/cons_lvl0`. Set the density field to
-  `density`, momentum components to `momentum_density_{1,2,3}`, magnetic
-  components to `magnetic_field_{1,2,3}`, and total energy to
-  `total_energy_density`. Reconstruct velocity and pressure before freezing
-  density or projecting fields. Record magnetic projection sensitivity and
-  use the projected fields for ideal solenoidal identities. Disable forcing
-  for this file.
-- Use the GPU build for the `512³` native input, including the run that creates
-  the periodic `64³` and `128³` low-pass inputs from reconstructed primitive
-  fields. Retain the mean and record the cutoff and restriction procedure.
-  Run the low-pass cross-checks on GPU, with CPU builds also available for
-  those small input boxes. Use GPU builds on GPU nodes for all larger boxes and
-  all native-resolution checks. Start the native runs with a modest logarithmic
-  shell count.
-- Compare transfers and signed fluxes over the common resolved shells.
-  Quantify cutoff sensitivity, compare raw and projected magnetic fields,
-  and record transfer residuals, GPU count, memory, and run time. Compare
-  other snapshots with the same diagnostics and analysis conventions, using
-  Python to compare the exported results on common physical wavenumbers.
+Schema version 2 writes grouped openPMD records to BP5. Shared attributes
+include `input_physics`, formulation, and shell edges. Each record has an
+`analysis_group` and the relevant axes and bin metadata. For example,
+`theory_transfers_matrix` has components `UU` and `PU`, and density
+redistribution uses separate records with the same axis conventions.
+Legacy records carry the `analysis/legacy` group. Reduced analysis
+outputs are published by rank 0. Coarse field exports are written by all
+ranks to a staged BP5, then published by rank 0 after the writers finish.
 
-### 5. Export interactions and flow diagnostics
+With `example/energy_transfer` on your Python path:
 
-- Add selected mediator-resolved transfers `T(K,Q|P)` on configurable
-  logarithmic shells. Filter `U_P` or `b_P` in the advective and tension
-  operators, `B_P` in the matched magnetic-pressure pair, and `S_P` in the
-  matched internal-energy pressure pair. Keep `1/r` as a full coefficient
-  and measure the contribution from its fluctuations. Start with chosen
-  mediator bands and selected shell triples to bound the number of FFTs.
-  For checks with complete mediator coverage, include the mean and verify
-  that the sum over mediators recovers `T(K,Q)`. Label coverage explicitly
-  in partial exports.
-- Export the transfer matrices, signed fluxes, shell energies and tendencies,
-  pressure conversion, helicity diagnostics, and compressibility measures
-  needed to compare snapshots. Record snapshot identity and time, grid and
-  domain, units and normalization, shell edges, mediator coverage, and the
-  filtering and projection choices with each result. The mediator axis
-  provides data on individual shell triples for the downstream modeling effort.
-  [Lessinnes et al.](https://arxiv.org/abs/0807.5076)
+```python
+from analysis_output import read_analysis
 
-### Running the theory diagnostics
+attrs, results = read_analysis("mhd.00020.bp")
+uu = results["theory/transfers"]["matrix"]["UU"]
+```
 
-Set the source physics in `<analysis/input>` and the formulation in
-`<theory>`. Add `<theory/transfers>` for shell-pair matrices and
-`<theory/mediators>` for mediator columns. Double-precision shell edges
-give consistent mode membership across CPU and GPU precision.
+The grouped reader and verification tools also read retained flat BP5
+exports. Transfer matrices, rates, fluxes, and shell energies use spatial
+sums. Divide by the analyzed cell count for per-cell values. Snapshot
+spectral powers and octave powers use volume means. Histogram counts,
+density sums, and conditioned-work sums retain their individual
+normalizations. Convert integer box modes to physical wavenumbers with
+`2*pi/L`. [Record and axis reference](analysis-schema.md#grouped-output)
 
-The grouped BP5 records carry the receiver and donor axes, cutoff axes,
-and mediator axes. The thermal pressure pair uses `SUP` for kinetic work
-and `USP` for internal-energy work. The separate `RR` records describe
-root-density redistribution. Hydro and MHD share the kinetic and thermal
-transfer products. [Grouped schema](analysis-schema.md) ·
-[Hydro verification](verification/hydro.md)
+### Progress and restart
+
+Rank 0 reports completed phases and periodic progress. In
+`<analysis/output>`, `progress_interval` defaults to 30 seconds and
+`checkpoint_interval` defaults to 600 seconds. A checkpoint is saved at
+the next completed work unit after the interval. Use zero to disable
+periodic checkpoint writes. Phase messages still appear when the progress
+interval is zero.
+
+All ranks plan from the same restored work units. Rank 0 writes the
+reduced checkpoint to a temporary file and renames it over the previous
+file. Write errors propagate to the ranks at the work-unit boundary. The
+file contains completed reduced results such as donor columns, mediator
+columns, individual joint histograms, and local FFT window sizes.
+An interrupted unit is computed again, and the restart rebuilds the
+FFT inputs needed by the missing work.
+
+`resume=true` checks the settings, source identity, analysis revision
+and source fingerprint, and precision. File-backed runs can change
+MPI rank counts for compatible layouts. A matching completed BP5 is
+reused. The low-pass BP5 carries its own restriction signature and can
+be reused with periodic checkpointing disabled. Use a new path or
+`analysis/output/resume=false` to regenerate outputs from another build
+or settings. [Restart tests and reproduction](verification/checkpoint-restart.md)
+
+<a id="4-validate-on-the-reference-turbulence-data"></a>
+
+## Reference snapshot and runs
+
+The reference is [snapshot 00020](../../../data_ref/mhd/parthenon.opmd.00020.bp)
+at `t = 5`, with a periodic unit cube, a `512³` mesh, and conserved MHD
+variables. Its RMS sonic Mach number is 0.422, and the RMS density contrast
+is 9.40%. The snapshot includes `magnetic_psi` and lacks acceleration.
+The sample decks supply the source path, variable mappings, and
+`gamma = 1.6666666667`. [Reference properties](verification/README.md#findings-to-carry-forward)
 
 ### Reference snapshot input decks
 
-The legacy deck computes transfers, spectra, and direct fluxes. The MHD deck
-computes variable-density MHD and Elsässer transfers, including selected
-mediator and donor bands. [parthinput.legacy](parthinput.legacy) ·
-[parthinput.mhd](parthinput.mhd)
+The [legacy deck](parthinput.legacy) selects legacy matrices, spectra,
+and direct fluxes. The [MHD deck](parthinput.mhd) selects variable-density
+standard and Elsässer transfers, selected mediator bands, inverse-density
+and pressure-donor diagnostics, and legacy spectra. Both use the raw
+magnetic field, one requested transfer shell per octave, and iteration 20.
 
-Both decks analyze the original magnetic field, use one transfer shell per
-octave, and write iteration 20. The legacy shell calculation excludes the
-mean mode. The MHD deck exports the mean as a separate band.
-
-Run each deck from a separate output directory with a CUDA build. For the
+Run the decks in separate output directories with a CUDA build. For the
 native grid, run `mpiexec -n 2 "$gpu" -i "$input"` with absolute paths for
-the executable and deck. For the half grid, run the same deck with the
-following overrides.
+the executable and deck. For the half-grid run:
 
 ```bash
 half=(analysis/input/stride=2)
@@ -587,84 +306,57 @@ done
 mpiexec -n 2 "$gpu" -i "$input" "${half[@]}"
 ```
 
-The half grid uses source indices `0, 2, …, 510` on all three axes. The
-reader gathers the conserved values before primitive reconstruction,
-without averaging or a spectral cutoff. The shifted bounds align the
-coarse cell centers with those of the retained fine cells while keeping
-the box length at one. Both BP5 exports record the source and analysis
-shapes, stride, and available source time.
+The half grid uses source indices `0,2,…,510` on each axis. The shifted
+bounds align the coarse cell centers with the retained fine cells while
+keeping the box length at one. Use the Fourier restriction workflow for
+the independent `64³` and `128³` low-pass comparisons.
+[Retained native and half-grid runs](verification/stride-sampling.md) ·
+[Low-pass and common-cutoff runs](verification/theory-snapshot.md#reproduce-the-gpu-pilot)
 
-### Progress and restart
+<a id="3-cross-check-the-formulations"></a>
 
-Rank 0 reports analysis phases and timed progress to the terminal. The
-following controls belong to `<analysis/output>` and times are in seconds.
+## Verification status and interpretation
 
-| Parameter | Default | Effect |
-|---|---:|---|
-| `progress_interval` | 30 | Minimum time between progress messages within a phase. Zero leaves phase and checkpoint messages enabled. |
-| `checkpoint_interval` | 600 | Save reduced results after this interval at the next completed work unit. Zero disables new checkpoint writes. |
-| `resume` | true | Restore an existing checkpoint or exit successfully when the requested BP5 output is already complete. Use false to start a fresh calculation and replace that output. |
+| Check | Current evidence |
+|---|---|
+| Basis and closures | Manufactured NumPy comparisons exercise primitive Elsässer tendencies and individual transfers. Retained reference runs check standard–Elsässer changes of basis, pressure exchange, transpose pairs, and mediator reconstruction. The earlier native CUDA verification had a maximum required scaled residual of `2.62e-7`. [Verification overview](verification/README.md#verification-records) |
+| Hydro and joint PDFs | Manufactured gas-only primitive and conserved inputs reproduce the zero-field MHD limit for shared terms. All four selected joint histograms matched bin-for-bin between CPU and CUDA on the `128³` low-pass reference. About 27.3% of cells exceed the default plasma-beta upper edge of 100, and the overflow bin retains them. [Hydro](verification/hydro.md) · [Joint histograms](verification/joint-histograms.md) |
+| Local diagnostics | The `128³` CUDA local-spectrum pilot resumed after the first window size and closed the power budget to `5.12e-8` with the mean contribution included. In the common-cutoff theory pilot, the local sub-Alfvénic fraction at the same octave changed from about 0.64 to 0.36 when the magnetic guide cutoff decreased from 8 to 4. [Local spectrum](verification/local-spectrum.md) · [Theory pilot](verification/theory-snapshot.md) |
+| Grouped I/O and restart | Seven CPU energy-transfer regressions passed in the grouped-schema check. The grouped-schema and restart checks passed on two A100 GPUs. The updated reference decks ran at `64³` using stride 8, and the grouped MHD export had a maximum required scaled residual of `3.41e-7`. The earlier `512³` and `256³` datasets remain readable through the compatibility reader. [Schema verification](analysis-schema.md#verification) · [Restart](verification/checkpoint-restart.md) |
 
-During analysis, the restart file is named after the output iteration,
-for example `transfer.00000.bp.checkpoint`. All ranks decide which work to
-skip from the same set of restored results. Rank 0 retains new reduced
-results, writes a temporary file, and renames it over the previous checkpoint.
-A write error is reported to all ranks at the work-unit boundary. Checkpoints
-include donor columns, direct flux cutoffs, spectra, MHD setup diagnostics,
-mediator–donor combinations, and completed theory products such as individual
-local FFT window widths. An interruption inside a work unit restarts that unit.
+The verification notes retain the source or fixture, configuration,
+precision and backend, measured residuals, and commands or code to
+reproduce the checks. The CTest selector is `-L energy_transfer` for a
+build with the analysis regressions enabled.
+[Verification index and build instructions](verification/README.md)
 
-Restart with the same analysis settings and output path. The file-based
-reader checks the source BP5 path, file sizes and modification times, and
-the recorded settings, code revision, analysis and FFT source fingerprint,
-and precision. MPI rank counts and
-MeshBlock sizes may change for the same file-backed grid. The analysis
-rebuilds the FFT inputs needed by the missing work. Once results are
-complete, it stages and publishes the usual openPMD BP5 and removes the
-restart file. Checkpoints and completed analysis outputs from earlier versions
-require a new output name or `resume = false`.
+### Interpretation limits and remaining work
 
-For `<analysis/low_pass>/file`, rank 0 reads the BP5 restriction signature and shares
-the reuse decision. This works with `checkpoint_interval = 0`. An absent
-restricted snapshot is regenerated, including when a combined job's transfer
-output is already complete. All ranks write their subdomains into a staging
-directory. Rank 0 publishes the closed BP5 output after all writers finish.
-Use a new path or `resume = false` when the existing file lacks the matching
-restriction signature. Progress is reported per field during restriction.
-
-### Snapshot diagnostics
-
-Select the state, spectra, local spectra, histogram, octave, geometry,
-pair, or conditioned-work blocks described in the
-[analysis schema](analysis-schema.md). A snapshot job can enable these
-units without requesting shell matrices. The units share input fields and
-discrete spectral operators.
-
-See the [snapshot theory verification](verification/theory-snapshot.md),
-[joint histograms](verification/joint-histograms.md), and
-[local spectra](verification/local-spectrum.md) for conventions and examples.
-
-### 6. Document each verification and maintain an overview
-
-- Write a separate Markdown document, Python script, or Python notebook for
-  **each verification check** under `example/energy_transfer/verification/`.
-  Cover the two basis comparisons, conservative transfer pairs, the
-  compressible-to-incompressible comparison, numerical and resolution
-  sensitivity, CPU/GPU agreement on permitted small cases, and recovery of
-  pair transfers from mediator sums. Give additional snapshot comparisons
-  their own records as they are run.
-- Each record includes a summary of what was checked, why it matters with
-  references to the relevant literature, derivation, or implementation, and
-  the observed results against the stated acceptance criteria. Include runnable
-  commands to rerun the C++ analysis and provide Python code, inline or linked,
-  to confirm the numerical results and regenerate the plots from the exports.
-  Record the source revision, input or fixture, parameter deck, build and run
-  flags, rank and GPU count, precision, and the paths or identifiers for the
-  exported data.
-- Maintain `verification/README.md` as the overview. Index every check by
-  snapshot or fixture, resolution, backend, and verification status. Link
-  the individual records and summarize failures, deviations, and unexpected
-  behavior, including findings about the weakly compressible regime. For each
-  anomaly, record the affected terms and scales, any sensitivity to resolution,
-  filtering, projection or precision, and whether its origin is established
-  or open.
+- Compare raw and projected fields to measure sensitivity to magnetic
+  divergence. The reference's raw-field diagnostic budget covers the
+  implemented ideal terms. GLM cleaning, explicit dissipation, and
+  numerical losses require additional solver data. The Python
+  `--bracket PREVIOUS FOLLOWING` report measures the time-difference
+  tendency and unaccounted work for compatible exports. Establishing
+  solver budget closure remains a separate verification.
+- Low-pass filtering changes both field structure and the set of
+  receivers available above a cutoff. In the retained comparison,
+  the mean pressure dilatation changes from about `-0.01773` at
+  `512³` to `+0.00141` at `128³` and `+0.00454` at `64³`.
+  Compare common shell ranges and cutoff conventions before interpreting
+  resolution trends. Testing common-support partial fluxes and a Favre
+  decomposition would add independent checks.
+  [Resolution and numerics](verification/resolution-and-numerics.md) ·
+  [Pressure exchange](verification/conservative-pairs.md)
+- Current transfers use spherical shells. Local and mean-field
+  anisotropy are measured through spectra and spatial increments.
+  Directional shell transfers, transfers between solenoidal and
+  compressive components, and helicity transfers remain possible
+  extensions. Guide strength, window width, and filter choice matter
+  when comparing directional diagnostics across runs.
+- The legacy product-rule path has its own Nyquist and shell-edge
+  precision conventions. The paired theory operators supply the
+  reference for discrete closure. The retained field and time coverage
+  support measurement and cross-verification ahead of shell-model
+  calibration. Multi-time coverage and full solver budget checks are
+  needed to constrain temporal evolution and unresolved losses.
