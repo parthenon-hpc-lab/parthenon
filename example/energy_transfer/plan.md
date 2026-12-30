@@ -219,11 +219,11 @@ a kinetic pressure-work budget. [Conservative pairs](verification/conservative-p
 
 | Unit | Current outputs |
 |---|---|
-| State and box spectra | Volume and mass-weighted state moments, isotropic powers, forcing availability and work, and reference-density Elsässer and current-helicity spectra. MHD can also bin spectra by the box mean-field direction when the guide field passes the validity check. |
+| State and box spectra | Volume and mass-weighted state moments, isotropic powers with their solenoidal and compressive parts, density, vorticity, current, and helicity spectra, integral and Taylor lengths, forcing availability and work, and reference-density Elsässer spectra. MHD can also bin spectra by the box mean-field direction when the guide field passes the validity check, and split the velocity into linear MHD modes for a strong mean field. |
 | Joint histograms | Requested ordered pairs of cell quantities, with cell counts and source-density sums. Regular logarithmic bins and exceptional bins support volume- or mass-weighted conditional PDFs. [Histogram conventions and Python example](verification/joint-histograms.md) |
 | Local spectra | Windowed fluctuation power relative to the window's magnetic guide, including in zero-net-flux data with a valid local guide. The FFT uses squared-taper-weighted mean subtraction. Separate records retain removed mean power, unresolved-guide power, and window Nyquist power. [Estimator and closure](verification/local-spectrum.md) |
 | Octaves and conditioned work | Power in `[k,2k)`, sharp magnetic guides at `q < k` and `q < k/2`, heat-filtered analysis density, and local Mach bins. Conditioned work uses `UU`, `BUT`, `BUPbb`, and `PU` donor terms, optional mediator selections, and retains signed work in exceptional bins for closure. [Conditioned work](verification/theory-work.md) |
-| Magnetic geometry and pairs | Curvature, magnetic tension `(B·grad)B`, current, filtered stress and EMF, guide propagation and strain rates with their local ratio, and local-frame increments for separations along the grid axes and diagonals in uniform bins of the angle to the guide. Pair products include alignment, polarity, third-order vectors, and local Mach histograms across guide estimators. [Guide checks](verification/theory-guide.md) |
+| Magnetic geometry and pairs | Curvature, magnetic tension `(B·grad)B`, current, filtered stress and EMF, guide propagation and strain rates with their local ratio, and local-frame increments for separations along the grid axes and diagonals in uniform bins of the angle to the guide. Pair products include alignment, polarity, third-order vectors, and local Mach histograms across guide estimators. `structure_orders` adds higher-order structure functions and increment distributions. [Guide checks](verification/theory-guide.md) |
 
 Hydro provides state, joint histograms, isotropic spectra, octave kinetic
 and velocity power, and the gas transfer and mediator channels.
@@ -346,11 +346,12 @@ build with the analysis regressions enabled.
 
 - Compare raw and projected fields to measure sensitivity to magnetic
   divergence. The reference's raw-field diagnostic budget covers the
-  implemented ideal terms. GLM cleaning, explicit dissipation, and
-  numerical losses require additional solver data. The Python
-  `--bracket PREVIOUS FOLLOWING` report measures the time-difference
-  tendency and unaccounted work for compatible exports. Establishing
-  solver budget closure remains a separate verification.
+  implemented ideal terms. Explicit dissipation and GLM cleaning need the
+  coefficients and the cleaning field of the solver. The Python
+  `--bracket PREVIOUS FOLLOWING` report compares all terms with the time
+  difference, and the residual measures numerical losses. The budget
+  closes for one driven `256³` run with explicit dissipation. Snapshot
+  `00020` has no such data. [Budget](verification/dissipation.md)
 - Low-pass filtering changes both field structure and the set of
   receivers available above a cutoff. In the retained comparison,
   the mean pressure dilatation changes from about `-0.01773` at
