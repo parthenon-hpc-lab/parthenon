@@ -42,6 +42,7 @@ struct SnapshotOptions {
   bool geometry = false;
   bool mean_frame = false;
   bool donor_scale = false;
+  double mean_frame_min_ratio = 0;
   int bins = 0;
   double log_min = 0, log_max = 0, field_floor = 0;
   std::vector<double> octaves, guide_ratios;

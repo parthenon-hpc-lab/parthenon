@@ -21,7 +21,7 @@ alone do not request diagnostics.
 | `<theory/mediators>` | `shells`, `donors`, and `elsasser`. The shell selections take indices or `all`. |
 | `<theory/conditioned_work>` | `receivers`, `donors`, `mediators`, and `donor_scale`. This unit uses the transfer operators and requires `<theory/transfers>`. |
 | `<theory/state>` | `enabled = true` computes volume- and mass-weighted state moments. |
-| `<theory/spectra>` | Global isotropic spectra and an optional `mean_frame` spectrum. |
+| `<theory/spectra>` | Global isotropic spectra and an optional `mean_frame` spectrum. The box mean defines an axis only if the mean field is at least `mean_frame_min_ratio` (0.01) times the RMS field. |
 | `<theory/local_spectra>` | `windows` in cells and `min_coherence`. |
 | `<theory/joint_histograms>` | `pairs` as comma-separated `first:second` entries or `all`. |
 | `<theory/octaves>` | `lower_modes`. These default to `2,4`. |

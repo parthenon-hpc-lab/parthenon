@@ -281,6 +281,35 @@ def main():
             close(power["velocity_power"][[3, 5], 0], 0.5, tol)
         print("PASS modes on bin edges of the mean-field frame", flush=True)
 
+        # A residual mean far below the fluctuations does not define a frame.
+        fluctuations = np.array([zeros, np.sin(2 * x), zeros])
+        for ratio, minimum in ((1e-3, None), (0.02, None), (0.02, 0.05)):
+            b = fluctuations.copy()
+            b[0] = ratio / np.sqrt(2)
+            source = root / f"residual_{ratio}.bp"
+            write_input(source, rho, u, b, pressure, None)
+            settings = deck(
+                n,
+                (n, n // 2, n // 2),
+                input_file=source,
+                mhd_theory="true",
+                mhd_theory_only="true",
+                mhd_theory_octaves="",
+                mhd_theory_mean_frame="true",
+            )
+            if minimum:
+                settings += f"<theory/spectra>\nmean_frame_min_ratio = {minimum}\n"
+            check = root / f"residual_{ratio}_{minimum}"
+            run(args.executable, check, args.ranks, settings)
+            attrs, data = read_output(check / "transfer.%05T.bp")
+            np.testing.assert_allclose(
+                attrs["mhd_theory_mean_field_ratio"], ratio, rtol=1e-3
+            )
+            available = ratio > (minimum or 0.01)
+            assert attrs["mhd_theory_mean_frame_available"] == available
+            assert ("theory_mean_frame_spectra" in data) == available
+        print("PASS relative threshold of the mean-field frame", flush=True)
+
         u = 0.25 * np.array([np.cos(2 * z), np.sin(2 * z), np.zeros(shape)])
         # Counterpropagating waves of amplitude a on B0 e_z with modes (p,0,m) and
         # (0,p,m): the strain is a^2 p/2 rms and the propagation a B0 m/sqrt(2) rms,

@@ -13,7 +13,7 @@ checks or plots reduced BP5 arrays. [Alfvénic Mach number and tension plan](../
 
 | Product | Contents and axes |
 |---|---|
-| State and spectra | Volume and mass-weighted raw moments, actual forcing-field availability, physical energy/power and a separate constant-reference-density Elsässer spectrum. The optional mean-field-frame spectrum has axes `[abs(k_parallel), k_perp, moment]` and a validity flag. |
+| State and spectra | Volume and mass-weighted raw moments, actual forcing-field availability, physical energy/power and a separate constant-reference-density Elsässer spectrum. The optional mean-field-frame spectrum has axes `[abs(k_parallel), k_perp, moment]` and a validity flag. It needs a mean field above both `field_floor` and `mean_frame_min_ratio` times the RMS field. |
 | Cell joint histograms | Requested pairs of cell quantities with volume and mass weights. The same selection works for gas quantities in hydro mode. [Conditional PDFs](joint-histograms.md) |
 | Windowed local spectrum | With `windows` in `<theory/local_spectra>`, subtract each squared-taper-weighted window mean and accumulate fluctuation power relative to the window's magnetic guide. Save removed mean power separately. Retain radial fluctuation power for windows with an unresolved guide and for the window Nyquist planes. [Estimator and verification](local-spectrum.md) |
 | Local octave statistics | Half-open velocity band `[k,2k)`, two magnetic guides `q < k` and `q < k/2`, and positive discrete heat-kernel density averages at the corresponding scales. Joint speed bins and Mach moments carry cell counts and mass weights. The magnetic field is filtered as a vector. |

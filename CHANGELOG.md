@@ -19,6 +19,7 @@
 
 ### Fixed (not changing behavior/API/variables/...)
 - Fix a crash of the energy-transfer example with CUDA and the bins of modes on the edges of the mean-field frame.
+- Require a minimum ratio of mean and RMS magnetic field for the mean-field frame of the energy-transfer example.
 - [[PR 1502]](https://github.com/parthenon-hpc-lab/parthenon/pull/1502) Make Toth & Roe internal prolongation divergence free for non-cubic cells and curvilinear coordinates
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Support coalesced communication with multiple comm lanes (e.g. multigrid with `do_coalesced_comms=true`), fix coalesced communication for partitions that don't communicate with every neighboring rank and for partitions on different grids
 - [[PR 1445]](https://github.com/parthenon-hpc-lab/parthenon/pull/1445) Fix ownership for self-bordering blocks

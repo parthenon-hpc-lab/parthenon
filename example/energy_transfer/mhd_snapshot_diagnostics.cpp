@@ -1193,6 +1193,13 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
   spectra = Enabled(input, spectra_block);
   geometry = Enabled(input, geometry_block);
   mean_frame = spectra && input.GetOrAddBoolean(spectra_block, "mean_frame", false);
+  if (mean_frame) {
+    mean_frame_min_ratio = input.GetOrAddReal(
+        spectra_block, "mean_frame_min_ratio", 0.01,
+        "Smallest |<B>|/B_rms that defines the axis of the mean-field frame");
+    PARTHENON_REQUIRE_THROWS(mean_frame_min_ratio >= 0 && mean_frame_min_ratio <= 1,
+                             "theory/spectra/mean_frame_min_ratio must be in [0,1]");
+  }
   const bool conditioned = Enabled(input, conditioned_block);
   donor_scale =
       conditioned && input.GetOrAddBoolean(conditioned_block, "donor_scale", true);
@@ -1456,6 +1463,12 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
     v = Work(checkpoint, "theory/state", "Computing MHD theory state", [&] {
           return Global(ops, fields, options, out.gamma);
         }).at("state_moments");
+  double mean_b = 0, mean_b_ratio = 0;
+  if (!v.empty() && !hydro) {
+    mean_b = Norm({v[7] / v[0], v[8] / v[0], v[9] / v[0]});
+    mean_b_ratio = v[10] > 0 ? mean_b / std::sqrt(v[10] / v[0]) : 0.;
+    out.statistics["theory_mean_field_ratio"] = mean_b_ratio;
+  }
   if (options.state && hydro)
     Put(out, "state_moments", {2, hydro_state_columns.size()},
         SelectColumns(v, state_moments.size(), hydro_state_columns));
@@ -1477,7 +1490,6 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
   }
   if (options.state) {
     const auto mean_u = Norm({v[3] / v[0], v[4] / v[0], v[5] / v[0]});
-    const auto mean_b = Norm({v[7] / v[0], v[8] / v[0], v[9] / v[0]});
     const auto fluct_u = std::sqrt(std::max(0., v[6] / v[0] - mean_u * mean_u));
     const auto fluct_b = std::sqrt(std::max(0., v[10] / v[0] - mean_b * mean_b));
     const auto va = std::sqrt(v[14] / v[0]);
@@ -1497,13 +1509,12 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
   }
 
   if (options.spectra) {
-    const auto mean_b =
-        options.mean_frame ? Norm({v[7] / v[0], v[8] / v[0], v[9] / v[0]}) : 0.;
     const auto max_k = std::sqrt(3.) * (out.resolution / 2);
     const auto frame_width = std::max(1., std::ceil((max_k + 1) / 64));
-    const int frame_bins = options.mean_frame && mean_b > options.field_floor
-                               ? int(max_k / frame_width) + 1
-                               : 0;
+    // A residual mean of zero-net-flux data does not define an axis.
+    const bool has_axis = options.mean_frame && mean_b > options.field_floor &&
+                          mean_b_ratio >= options.mean_frame_min_ratio;
+    const int frame_bins = has_axis ? int(max_k / frame_width) + 1 : 0;
     const auto direction =
         frame_bins > 0 ? Scale({v[7], v[8], v[9]}, 1 / (v[0] * mean_b)) : Vec{};
     out.statistics["theory_mean_frame_available"] = frame_bins > 0;
