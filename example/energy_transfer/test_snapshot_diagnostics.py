@@ -79,6 +79,27 @@ def consistency(attrs, data, rho, velocity, magnetic, pressure, force, tolerance
     ):
         parts = [spectra[f"{prefix}_{part}_{unit}"] for part in ("solenoidal", "compressive")]
         close(sum(parts), spectra[total], tolerance)
+    curl = lambda v: np.array(
+        [
+            fourier.derivative(v[(d + 2) % 3], (d + 1) % 3)
+            - fourier.derivative(v[(d + 1) % 3], (d + 2) % 3)
+            for d in range(3)
+        ]
+    )
+    vorticity = curl(velocity)
+    gradient = sum(np.sum(fourier.grad(component) ** 2) for component in velocity)
+    close(spectra["vorticity_power"].sum(), np.sum(vorticity**2) / points, tolerance)
+    close(spectra["velocity_gradient_power"].sum(), gradient / points, tolerance)
+    close(
+        spectra["kinetic_helicity"].sum(), np.sum(velocity * vorticity) / points, tolerance
+    )
+    close(spectra["current_power"].sum(), np.sum(curl(magnetic) ** 2) / points, tolerance)
+    fluctuation = np.sum((velocity - velocity.mean(axis=dims, keepdims=True)) ** 2)
+    close(
+        attrs["mhd_theory_velocity_taylor_length"] ** 2,
+        5 * fluctuation / gradient if gradient > 0 else np.nan,
+        tolerance,
+    )
     if attrs["mhd_density_fraction"] == 1:
         close(spectra["density_power"].sum(), np.mean(rho**2), tolerance)
         close(spectra["density_dilatation"].sum(), np.mean(rho * dilatation), tolerance)

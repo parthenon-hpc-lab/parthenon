@@ -47,6 +47,26 @@ fluctuations and their correlation with the divergence. For `sqrt(rho) u`
 the compressive part includes solenoidal flow in density gradients, so use the
 velocity split for the mode content of the flow.
 
+The spectra also contain the vorticity and current power, the velocity
+gradient power `k²|u|²`, and the kinetic helicity `Re(conj(u)·(i k × u))`,
+next to the current helicity. From these follow, with all sums over the
+fluctuations,
+
+```text
+velocity_integral_length = sum(|u|²/k) / sum(|u|²)
+velocity_taylor_length   = sqrt(5 sum(|u|²) / sum(k²|u|²))
+magnetic_taylor_length   = sqrt(5 sum(|B|²) / sum(|k × B|²))
+```
+
+The integral lengths are means of `1/k`. Multiply them by `2π` for a
+wavelength, or by `3π/4` for the longitudinal integral scale of isotropic
+incompressible turbulence. If `viscosity` or `resistivity` is given in
+`<analysis/input>`, the report entry `scales` adds the Reynolds numbers
+`u_rms L/nu` and `(u_rms/√3) λ/nu`, and those with `eta`. They describe the
+flow only if explicit dissipation dominates.
+In the `256³` run of the [shell budget](dissipation.md) with `nu = 3e-4` they
+are 108 and 64 with `λ = 0.071` box lengths.
+
 If the mean field is at least as strong as the RMS fluctuations, the
 `mean_frame` option also projects the velocity on the Alfvén, slow, and fast
 eigenvectors of a uniform state with the mean density, pressure, and field.

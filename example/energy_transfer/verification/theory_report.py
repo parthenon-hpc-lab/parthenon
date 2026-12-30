@@ -322,6 +322,7 @@ def summarize(attrs, data, upper_mode, cone=10.0):
             / attrs[P + "reference_density"],
             "density_dilatation_by_mode_bin": spectra["density_dilatation"],
         }
+        result["scales"] = characteristic_scales(attrs, spectra)
     if D + "wave_mode_spectra" in data:
         waves = named(attrs, data, "wave_mode_spectra", "wave_moments")
         powers = {name: waves[name + "_power"] for name in ("alfven", "slow", "fast")}
@@ -573,6 +574,31 @@ def budget(attrs, data, previous, following):
             "residual_per_cell": residual,
             "residual_over_largest_term": divide(np.abs(residual), largest),
         }
+    return result
+
+
+def characteristic_scales(attrs, spectra):
+    """Integral and Taylor lengths, helicity, and Reynolds numbers if known."""
+    velocity = np.sqrt(spectra["velocity_power"][1:].sum())
+    vorticity = np.sqrt(spectra["vorticity_power"][1:].sum())
+    names = ["velocity_integral_length", "velocity_taylor_length"]
+    if "current_power" in spectra:
+        names += ["magnetic_integral_length", "magnetic_taylor_length"]
+    result = {name: attrs[P + name] for name in names}
+    result["velocity_rms"] = velocity
+    result["relative_kinetic_helicity"] = float(
+        divide(spectra["kinetic_helicity"].sum(), velocity * vorticity)
+    )
+    # The Taylor-scale numbers use the RMS of one velocity component.
+    for coefficient, prefix in (("viscosity", ""), ("resistivity", "magnetic_")):
+        value = attrs.get("mhd_" + coefficient, 0)
+        if value > 0:
+            result[prefix + "reynolds_number"] = (
+                velocity * result["velocity_integral_length"] / value
+            )
+            result[prefix + "taylor_reynolds_number"] = (
+                velocity / np.sqrt(3) * result["velocity_taylor_length"] / value
+            )
     return result
 
 

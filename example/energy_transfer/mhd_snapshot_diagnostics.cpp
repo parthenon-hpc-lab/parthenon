@@ -525,8 +525,15 @@ const std::vector<std::string> spectrum_moments{"mode_count",
                                                 "weighted_solenoidal_energy",
                                                 "weighted_compressive_energy",
                                                 "density_power",
-                                                "density_dilatation"};
-constexpr std::array hydro_spectrum_columns{0, 1, 2, 3, 9, 12, 13, 14, 15, 16, 17};
+                                                "density_dilatation",
+                                                "vorticity_power",
+                                                "velocity_gradient_power",
+                                                "kinetic_helicity",
+                                                "velocity_power_over_physical_k",
+                                                "current_power"};
+constexpr std::array hydro_spectrum_columns{0,  1,  2,  3,  9,  12, 13, 14,
+                                            15, 16, 17, 18, 19, 20, 21};
+constexpr int gradient_moment = 19, velocity_length_moment = 21, current_moment = 22;
 const std::vector<std::string> wave_moments{"mode_count", "alfven_power", "slow_power",
                                             "fast_power"};
 
@@ -543,7 +550,7 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
   const auto ft_u = f.velocity_ft, ft_b = f.magnetic_ft, ft_w = f.weighted_ft;
   const auto ft_a = f.force_ft, ft_rho = f.density_ft;
   const auto inverse_root_rho = 1 / std::sqrt(rho0);
-  const auto wave_scale = ops.scale;
+  const double wave_scale = ops.scale, scale2 = wave_scale * wave_scale;
   const auto rows = int(std::ceil(std::sqrt(3.) * (grid.grid.nx1 / 2))) + 1;
   Hist hist("MHD theory spectra", rows, spectrum_moments.size());
   Hist frame("MHD mean-field frame spectra", std::max(1, frame_bins * frame_bins),
@@ -557,8 +564,8 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
         const auto bin = int(radius);
         const auto weight = grid.Multiplicity(i);
         const auto k = grid.DerivativeMode(i);
-        double uu = 0, bb = 0, ww = 0, ub = 0, aa = 0, current = 0, k2 = 0;
-        Kokkos::complex<double> ku{}, kw{};
+        double uu = 0, bb = 0, ww = 0, ub = 0, aa = 0, current = 0, helicity = 0, k2 = 0;
+        Kokkos::complex<double> ku{}, kw{}, kb{};
         for (int d = 0; d < 3; ++d) {
           const int j = (d + 1) % 3, l = (d + 2) % 3;
           const auto u = ft_u(i + d * n);
@@ -566,12 +573,17 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
           ww += Kokkos::norm(ft_w(i + d * n));
           k2 += double(k[d]) * k[d];
           ku += double(k[d]) * Kokkos::complex<double>(u);
+          // Re(conj(u) . (i k x u))
+          const auto cross = double(k[j]) * Kokkos::complex<double>(ft_u(i + l * n)) -
+                             double(k[l]) * Kokkos::complex<double>(ft_u(i + j * n));
+          helicity += wave_scale * (u.imag() * cross.real() - u.real() * cross.imag());
           kw += double(k[d]) * Kokkos::complex<double>(ft_w(i + d * n));
           if (ft_b.extent(0)) {
             const auto b = ft_b(i + d * n);
             const auto curl = Complex(0, wave_scale) * (Real(k[j]) * ft_b(i + l * n) -
                                                         Real(k[l]) * ft_b(i + j * n));
             bb += Kokkos::norm(b);
+            kb += double(k[d]) * Kokkos::complex<double>(b);
             ub += double(u.real()) * b.real() + double(u.imag()) * b.imag();
             current += double(b.real()) * curl.real() + double(b.imag()) * curl.imag();
           }
@@ -603,7 +615,12 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
                               0.5 * (ww - ww_comp),
                               0.5 * ww_comp,
                               Kokkos::norm(density),
-                              dilatation};
+                              dilatation,
+                              scale2 * Kokkos::max(0., k2 * uu - Kokkos::norm(ku)),
+                              scale2 * k2 * uu,
+                              helicity,
+                              radius > 0 ? uu / (wave_scale * radius) : 0.,
+                              scale2 * Kokkos::max(0., k2 * bb - Kokkos::norm(kb))};
         for (int j = 0; j < int(sizeof(values) / sizeof(*values)); ++j)
           hist.Add(bin, i, j, weight * values[j]);
         if (frame_bins > 0) {
@@ -1626,7 +1643,23 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
       out.statistics["theory_wave_sound_speed"] = std::sqrt(speeds.sound_squared);
       out.statistics["theory_wave_alfven_speed"] = std::sqrt(speeds.alfven_squared);
     }
+    const auto fluctuations = [&](int moment) {
+      double sum = 0;
+      for (std::size_t row = 1; row < rows; ++row)
+        sum += power[row * spectrum_moments.size() + moment];
+      return sum;
+    };
+    const auto ratio = [](double a, double b) {
+      return b > 0 ? a / b : std::numeric_limits<double>::quiet_NaN();
+    };
+    // Same definition as for the magnetic field, i.e., the mean of 1/k.
+    out.statistics["theory_velocity_integral_length"] =
+        ratio(fluctuations(velocity_length_moment), fluctuations(2));
+    out.statistics["theory_velocity_taylor_length"] =
+        std::sqrt(ratio(5 * fluctuations(2), fluctuations(gradient_moment)));
     if (!hydro) {
+      out.statistics["theory_magnetic_taylor_length"] =
+          std::sqrt(ratio(10 * fluctuations(4), fluctuations(current_moment)));
       double integral = 0, magnetic = 0, peak = 0, log_peak = 0;
       int peak_bin = -1, log_peak_bin = -1;
       for (std::size_t row = 1; row < rows; ++row) {
