@@ -112,6 +112,7 @@ UniformGridHelper::UniformGridHelper(Mesh *mesh) : mesh_(mesh) {
   mesh_block_box.low[2] = kb.s;
   mesh_block_box.high[2] = kb.e;
 
+  if (parthenon::Globals::my_rank != 0) return;
   std::cout << "Initialized UniformGridHelper" << "\n";
   std::cout << "Mesh layout:" << "\n";
   std::cout << "Rank " << parthenon::Globals::my_rank << " local mesh box: low = ("
