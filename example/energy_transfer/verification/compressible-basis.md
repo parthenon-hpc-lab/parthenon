@@ -13,6 +13,10 @@ identical across the two bases. [Grete et al.](https://arxiv.org/abs/1706.06339)
 [Banerjee and Galtier](https://arxiv.org/abs/1301.2470),
 [operator derivation](../plan.md#1-implement-the-standard-and-elsässer-transfer-operators)
 
+Both bases now combine the same shell products, so the `*_basis` residuals of new
+exports are zero by construction. The NumPy reference and the primitive equations
+remain independent. [Details](conservative-pairs.md#what-the-pair-residuals-test)
+
 ## Results
 
 The four-rank double-precision CPU manufactured primitive and conserved

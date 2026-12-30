@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from verify import check, read_output
+from verify import check, has_all_terms, read_output
 
 P = "mhd_theory_"
 D = "theory_"
@@ -193,7 +193,8 @@ def intermittency(attrs, data, cone=10.0, minimum_samples=100):
 
 
 def flux_summary(attrs, data, points, upper_mode):
-    if "UU" not in data:
+    hydro = attrs.get("mhd_mode") == "hydro"
+    if not {"UU"}.union(() if hydro else ("BB", "BUT", "BUPbb")) <= data.keys():
         return {}
     edges = np.asarray(attrs["mhd_shell_edges"])
     upper = edges[1:]
@@ -202,7 +203,7 @@ def flux_summary(attrs, data, points, upper_mode):
     cuts = upper[kept][:-1]
     if cuts.size == 0:
         return {}
-    if attrs.get("mhd_mode") == "hydro":
+    if hydro:
         uu = data["UU"][np.ix_(kept, kept)] / points
         return {
             "cutoffs_mode": cuts,
@@ -442,7 +443,7 @@ def summarize(attrs, data, upper_mode, cone=10.0):
         result["local_spectra"] = local_spectrum_summary(
             attrs, data, spectra, check_precision
         )
-    if "BUT" in data:
+    if has_all_terms(data):
         basis = check(attrs, data)
         assert not basis["failures"], basis["failures"]
         result["mhd_max_required_residual"] = basis["max_required_residual"]
@@ -521,6 +522,8 @@ def summarize(attrs, data, upper_mode, cone=10.0):
         max_residual = {}
         profiles = {}
         for term in ("UU", "BUT", "BUPbb", "PU"):
+            if D + "condition_" + term not in data:
+                continue
             work = named(attrs, data, "condition_" + term, "condition_moments")
             matrix = data[term][np.ix_(ks, qs)].T
             actual = work["signed_work"][:, :, 0].sum(axis=-1)
@@ -615,6 +618,9 @@ def budget(attrs, data, previous, following, scales=None):
             "dissipation": ("resistive",),
         }
     for energy, groups in channels.items():
+        missing = [term for term in groups["ideal"] if "rate_" + term not in data]
+        if missing:
+            raise ValueError(f"The budget of {energy} needs the transfers {missing}")
         derivative = (
             (hl / hr) * (d2[energy] - data[energy])
             + (hr / hl) * (data[energy] - d0[energy])

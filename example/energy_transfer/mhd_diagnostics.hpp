@@ -59,13 +59,14 @@ struct MhdDiagnostics {
 
 std::vector<int> SelectShellIndices(const std::string &text, int count);
 
+// With overwrite_input, a projection replaces the velocity and the magnetic field.
 MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManager &fft,
                           const Field &rho, const Field &velocity, const Field &magnetic,
                           const Field &pressure, const Field &acceleration,
                           const Field &psi, const std::vector<double> &edges,
                           parthenon::Real length, parthenon::Real gamma,
                           AnalysisCheckpoint &checkpoint, bool transfers_enabled,
-                          bool mediators_enabled);
+                          bool mediators_enabled, bool overwrite_input);
 
 struct SnapshotIdentity {
   std::optional<int> cycle;

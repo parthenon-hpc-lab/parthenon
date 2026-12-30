@@ -13,6 +13,24 @@ redistribution and conversion between reservoirs.
 [Grete et al.](https://arxiv.org/abs/1706.06339),
 [pressure-work derivation](../plan.md#2-add-density-and-internal-energy-diagnostics)
 
+## What the pair residuals test
+
+The analysis computes one member of each pair and obtains the other from the
+discrete identity `<Y_K, D_v X_Q> = -<X_Q, J_v Y_K>`, see the
+[plan](../plan.md#5-export-interactions-and-flow-diagnostics). For complete donors, the
+`pair_*` residuals of [verify.py](verify.py) are therefore zero by construction,
+and the same holds for the `*_basis` residuals, because both Elsässer totals
+combine the same products. They only check exports of versions before this change
+and the assembly. Independent checks are:
+
+- [test_mhd.py](../test_mhd.py) evaluates each right-hand side with NumPy,
+  including both members of each pair and the Elsässer equations.
+- The same test compares mediator transfers of a subset of the donors, which
+  evaluate both members, with the ones of all donors, which use the transpose.
+- On snapshot `00020` (stride 4), all 171 datasets of a run with every option agree
+  with the previous implementation, which evaluated each term separately. The
+  largest difference is `1e-16` of the transfer scale.
+
 ## Results
 
 The manufactured four-rank CPU cases passed the transpose and

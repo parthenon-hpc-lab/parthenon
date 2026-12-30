@@ -24,6 +24,8 @@ if(NOT PARTHENON_DISABLE_EXAMPLES)
           mhd_local_spectra.hpp
           mhd_snapshot_diagnostics.hpp
           mhd_spectral.hpp
+          transfer_terms.cpp
+          transfer_terms.hpp
   )
   # Include local edits to the analysis and its FFT implementation in restart identity.
   get_target_property(analysis_sources energy-transfer SOURCES)

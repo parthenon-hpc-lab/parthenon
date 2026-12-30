@@ -712,10 +712,11 @@ class Geometry {
     const auto factor = ops.scale;
     const auto ft = fields.magnetic_ft;
     auto curl = ops.inverse;
-    Kokkos::deep_copy(T, Real{});
-    Kokkos::deep_copy(A, Real{});
-    ops.Transport(B, B, ft, T, 1, 0);
-    ops.Transport(U, U, fields.velocity_ft, A, 1, 0);
+    for (int c = 0; c < 3; ++c) {
+      ops.Advect(ft.data() + c * nf, {{{{B.data(), n}, T.data() + c * n}}}, 1);
+      ops.Advect(fields.velocity_ft.data() + c * nf,
+                 {{{{U.data(), n}, A.data() + c * n}}}, 1);
+    }
     for (int d = 0; d < 3; ++d) {
       Kokkos::parallel_for(
           "MHD curl B", Policy(0, nf), KOKKOS_LAMBDA(std::size_t i) {
@@ -1947,8 +1948,7 @@ MachConditioning::MachConditioning(const SpectralOperators &ops,
     receivers_.emplace_back("MHD conditioned receiver", 3 * ops.nr);
     const auto low = out.edges[k], high = out.edges[k + 1];
     // Exactly the same (lo, hi] convention as the transfer contractions.
-    FourierField filtered_ft("MHD conditioned receiver Fourier scratch", 3 * ops.nf);
-    ops.Filter(fields.weighted_ft, receivers_.back(), filtered_ft, low, high);
+    ops.Filter(fields.weighted_ft, receivers_.back(), low, high);
     receiver_mach_.emplace_back("MHD receiver Mach bins", 2, ops.nr);
     MakeMach(ops_, fields_, band, LogBins(options), options.OctaveForShell(k, out),
              receiver_mach_.back());

@@ -68,6 +68,18 @@ donors = 1,2
         groups["theory/transfers"]["density_matrix"]["RR"].shape == matrix["UU"].shape
     )
     assert groups["theory/mediators"]["triad"]["UU"].shape[0] == 2
+    for terms, message in (
+        ("BB", "'BB' is unknown or not available"),
+        ("", "selects no transfer"),
+        ("UU\nelsasser = true", "Hydro analysis cannot use"),
+    ):
+        expect_failure(
+            executable,
+            root / "terms",
+            ranks,
+            common + f"\n<theory/transfers>\nterms = {terms}\n",
+            message,
+        )
     expect_failure(
         executable,
         root / "conflict",

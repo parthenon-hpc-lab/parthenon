@@ -19,7 +19,15 @@ def relative_error(a, b, scale=None):
     return float(np.max(np.abs(a - b)) / scale)
 
 
+def has_all_terms(data):
+    """Whether an export has the transfers of both bases that the checks compare."""
+    totals = {"mechanical_total", "z_plus_total", "z_minus_total"}
+    return totals | {"SUP", "USP", "SS", "RR"} <= data.keys()
+
+
 def check(attrs, data):
+    if not has_all_terms(data):
+        raise ValueError("The checks need an MHD export with all transfer terms")
     scale = max(
         np.max(np.abs(data[term])) for term in ("UU", "BB", "BUT", "UBTb", "PU")
     )

@@ -20,8 +20,10 @@ These are the terms of AthenaPK with `viscosity_coeff = fixed` and
 `resistivity_coeff = fixed`. The derivatives are spectral, whereas a
 finite volume code uses second-order differences, which dissipate less close to
 the grid scale. The components `viscous_unit` and `resistive_unit` hold the same
-rates for `nu = 1` and `eta = 1` and are always stored. `read_psi = true` reads the cleaning field of GLM-MHD
-(`psi_field`, default `psi`). Its term vanishes for a solenoidal field.
+rates for `nu = 1` and `eta = 1`. `dissipation` in `<theory/transfers>` controls these
+rates. It is on by default with all terms or a nonzero coefficient. `read_psi = true`
+reads the cleaning field of GLM-MHD (`psi_field`, default `psi`). Its term vanishes for a
+solenoidal field.
 
 ## Budget
 

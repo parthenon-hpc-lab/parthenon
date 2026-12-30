@@ -5,6 +5,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 import adios2
@@ -532,6 +533,87 @@ def check_sparse_mediators(executable, root, ranks, blocks, tolerance):
     print("PASS indexed partial mediator and donor coverage", flush=True)
 
 
+def check_selection(executable, root, ranks, blocks, tolerance):
+    """Selected terms equal those of the complete run, and no others are computed."""
+    # The report imports this module, so it cannot be imported at the top.
+    sys.path.insert(0, str(Path(__file__).parent / "verification"))
+    from theory_report import summarize
+
+    _, full = read_output(root / "compressible-primitive" / "transfer.%05T.bp")
+    kinetic, magnetic = {"energy_u"}, {"energy_b", "magnetic_helicity", "cross_helicity"}
+    both = {"energy_plus", "energy_minus", "residual_energy", "weighted_cross_helicity"}
+    incompressible = {"UU", "BB", "BUT", "UBTb"}
+    channels = {
+        f"z_{sign}_{name}" for sign in ("plus", "minus") for name in ("cascade", "coupling")
+    }
+    rates = {"rate_viscous_unit", "rate_resistive_unit"}
+    pairs, triads = "\n<theory/transfers>\n", "\n<theory/mediators>\n"
+    for label, settings, transfers, others in (
+        (
+            "incompressible",
+            pairs + "terms = incompressible\n",
+            incompressible,
+            kinetic | magnetic | both,
+        ),
+        (
+            "elsasser",
+            pairs + "terms = incompressible\nelsasser = true\n",
+            incompressible | channels,
+            kinetic | magnetic | both,
+        ),
+        (
+            "gas",
+            pairs + "terms = UU, USP\ndissipation = true\n",
+            {"UU", "USP"},
+            kinetic | {"energy_internal"} | rates,
+        ),
+        (
+            "splits",
+            pairs + "terms = UBTb,RR\nlegacy_split = true\ninverse_density = true\n",
+            {"UBTb", "UBTb_split", "UBTb_inverse_density", "RR"},
+            kinetic | magnetic | both | {"mass_spectrum", "density_power"},
+        ),
+        (
+            "triads",
+            pairs
+            + "terms = BUT\n"
+            + triads
+            + "terms = UBTb,SUP\nshells = 1,3\ndonors = 0,2\n",
+            {"BUT"},
+            kinetic
+            | magnetic
+            | both
+            | {"energy_internal", "triad_UBTb", "triad_SUP"},
+        ),
+    ):
+        case = root / f"selection-{label}"
+        run(
+            executable,
+            case,
+            ranks,
+            deck(16, blocks, input_file=root / "primitive.bp") + settings,
+        )
+        attrs, data = read_output(case / "transfer.%05T.bp")
+        summarize(attrs, data, 24, 10)
+        expected = others | {
+            prefix + name for name in transfers for prefix in ("", "rate_", "flux_")
+        }
+        assert data.keys() == expected, (label, data.keys() ^ expected)
+        for name, value in data.items():
+            reference = full[name]
+            if name.startswith("triad_"):
+                reference = reference[[1, 3]][:, :, [0, 2]]
+            scale = max(1.0, np.max(np.abs(reference)))
+            np.testing.assert_allclose(
+                value,
+                reference,
+                rtol=tolerance,
+                atol=tolerance * scale,
+                err_msg=f"{label}: {name}",
+            )
+    print("PASS selected terms without the products of the others", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=lambda p: Path(p).resolve())
@@ -607,6 +689,7 @@ def main():
     check_log_edge(args.executable, root, args.ranks, blocks, tolerance)
     check_nyquist(args.executable, root, args.ranks, blocks, tolerance)
     check_sparse_mediators(args.executable, root, args.ranks, blocks, tolerance)
+    check_selection(args.executable, root, args.ranks, blocks, tolerance)
     if temporary:
         temporary.cleanup()
 

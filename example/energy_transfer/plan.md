@@ -149,10 +149,12 @@ C_B(W_Q) = -B div(W_Q/(2r))
 
 These terms give `UU`, `BB`, `BUT`, `UBTb`, `BUPbb`, `UBPbb`, `PU`,
 and optional `FU`. In hydro the gas terms are `UU`, `PU`, and optional
-`FU`, together with the thermal and density terms below.
+`FU`, together with the thermal and density terms below. `terms` in
+`<theory/transfers>` selects a subset, e.g., `incompressible` for `UU`,
+`BB`, `BUT`, and `UBTb`. [Selection of terms](analysis-schema.md#selection-of-terms)
 
-The direct Elsässer calculation evaluates counterpropagating self-cascade
-and opposite-sign coupling, and includes the pressure and forcing
+The Elsässer transfers separate counterpropagating self-cascade and
+opposite-sign coupling, and include the pressure and forcing
 contributions. For polarity `s = ±1`, it forms
 
 ```text
@@ -202,11 +204,24 @@ a kinetic pressure-work budget. [Conservative pairs](verification/conservative-p
   leading `P` axis. Mediators include `U_P`, `(B/r)_P`, `B_P`, and
   `S_P` in the corresponding operators. Available subsets and complete
   mediator sums are documented separately. [Mediator verification](verification/mediators.md)
-- Donor right-hand sides use real-space products. The theory path
-  transforms them and contracts against cached receiver spectra via
-  Parseval, with real-to-complex multiplicity and double-precision
-  accumulation. It reuses work arrays across donors and mediators and
-  reduces the resulting columns over MPI. Transfer rates sum over donors.
+- Every transfer is a linear combination of shell products
+  `<Y_K, F(X_Q)>` of a receiver and an operator on a donor, e.g.,
+  `F(X) = (v·grad) X`. The analysis computes each product once and only
+  if a selected transfer needs it. The Elsässer transfers and the
+  standard ones use the same products of `W` and `B`.
+- The discrete derivative is skew-adjoint, so `<Y_K, D_v X_Q> =
+  -<X_Q, J_v Y_K>` holds to roundoff. The conservative and compressive
+  products are therefore the negative transpose of the advective and
+  gradient products. Mediator runs with a subset of the donors lack part
+  of the transpose and evaluate both.
+  [Consequences for the checks](verification/conservative-pairs.md)
+- The products are formed in real space, one vector component at a time,
+  transformed, and contracted with the receiver spectra via Parseval, with
+  real-to-complex multiplicity and double-precision accumulation. Fields
+  such as `W`, `B/r`, or `S` are evaluated in the kernels. Spectra are
+  released when no remaining step uses them.
+  [Cost and memory](verification/performance.md)
+- The columns of a donor are reduced over MPI. Transfer rates sum over donors.
   A signed flux across cutoff `s` sums `T[K,Q]` for `K >= s, Q < s`.
   Conversion and forcing terms have separate channels.
 - The legacy path also provides direct kinetic fluxes from filtered

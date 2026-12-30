@@ -953,9 +953,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     // an exactly on-edge lattice mode belongs to the lower shell.
     const auto mhd_edges =
         BuildShellEdges<double>(binning, num_shells, Nx, log_shells_per_octave);
-    mhd = energy_transfer::AnalyzeMhd(*pinput, *FFTMgr, rho_flat, vel_flat, mag_flat,
-                                      pres_flat, acc_flat, psi_flat, mhd_edges, Lx, gamma,
-                                      checkpoint, compute_transfers, compute_mediators);
+    mhd = energy_transfer::AnalyzeMhd(
+        *pinput, *FFTMgr, rho_flat, vel_flat, mag_flat, pres_flat, acc_flat, psi_flat,
+        mhd_edges, Lx, gamma, checkpoint, compute_transfers, compute_mediators, !legacy);
   }
 
   // --- Allocate transfer matrices (host 2D views) ---

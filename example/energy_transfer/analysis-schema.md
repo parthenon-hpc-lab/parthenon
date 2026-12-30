@@ -17,8 +17,8 @@ alone do not request diagnostics.
 | `<analysis/low_pass>` | `resolution`, `cutoff` in box modes, `file`, and `only`. The cutoff defaults to half of the coarse resolution. |
 | `<analysis/legacy>` | The existing `compute_*` switches for legacy transfer matrices, spectra, and direct fluxes. |
 | `<theory>` | `formulation` (`compressible`, `frozen_density`, or `incompressible`), `density_fraction`, `longitudinal_fraction`, `project_magnetic`, `binning`, `num_shells`, `log_shells_per_octave`, `shell_stride`, `include_mean`, `include_overflow`, `log_bins`, `log_min`, `log_max`, and `field_floor`. Hydro uses the compressible formulation. |
-| `<theory/transfers>` | `legacy_split`, `pressure_donors`, and `inverse_density`. Use `enabled = true` to compute shell matrices, rates, and fluxes with the defaults. |
-| `<theory/mediators>` | `shells`, `donors`, and `elsasser`. The shell selections take indices or `all`. |
+| `<theory/transfers>` | `terms`, `elsasser`, `dissipation`, `legacy_split`, `pressure_donors`, and `inverse_density`. Use `enabled = true` to compute shell matrices, rates, and fluxes with the defaults. [Selection of terms](#selection-of-terms) |
+| `<theory/mediators>` | `shells`, `donors`, `terms`, and `elsasser`. The shell selections take indices or `all`. `terms` works as for the transfers, without `PU` and `FU`. |
 | `<theory/conditioned_work>` | `receivers`, `donors`, `mediators`, and `donor_scale`. This unit uses the transfer operators and requires `<theory/transfers>`. |
 | `<theory/state>` | `enabled = true` computes volume- and mass-weighted state moments. |
 | `<theory/spectra>` | Global isotropic spectra and an optional `mean_frame` spectrum. The box mean defines an axis only if the mean field is at least `mean_frame_min_ratio` (0.01) times the RMS field. |
@@ -43,6 +43,34 @@ pairs = rho:sonic_mach,pressure:kinetic_energy
 
 [Sample spectra deck](parthinput.example) · [Legacy reference deck](parthinput.legacy) · [MHD reference deck](parthinput.mhd)
 
+### Selection of terms
+
+`terms` in `<theory/transfers>` is a comma-separated list of `UU`, `BB`, `BUT`,
+`UBTb`, `BUPbb`, `UBPbb`, `PU`, `FU`, `SUP`, `USP`, `SS`, and `RR`, or one of the
+groups `incompressible` (the first four) and `all` (the default). The analysis only
+transforms and stores the fields that the selection needs. For example, this block
+computes the terms of the incompressible equations and nothing else:
+
+```ini
+<theory/transfers>
+terms = incompressible
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `elsasser` | with all terms | Cascade and coupling of the Elsässer energies, and their pressure and forcing channels for the selected terms |
+| `dissipation` | with all terms or a nonzero `viscosity` or `resistivity` | Rates of the explicit terms, including divergence cleaning |
+| `legacy_split` | with all terms | Product-rule splits of `UU`, `BB`, and `UBTb`, if selected |
+| `pressure_donors` | `false` | Magnetic pressure by donor polarity. Requires `elsasser`, `BUPbb`, and `UBPbb` |
+| `inverse_density` | `false` | Contributions of the density contrast to the selected tension and pressure terms |
+
+- The totals (`mechanical_total` and `z_*_total`, `z_*_mixed`, `z_*_transformed`) are
+  only written if all terms of the momentum and induction equations are selected.
+- The shell energies are written for the fields of the selected terms.
+- The selection of terms does not change the fields. Use `formulation` for a constant
+  density or solenoidal fields.
+- The time difference budget of `theory_report.py` needs all ideal terms of an energy.
+
 ## Grouped output
 
 The iteration carries `analysis_schema_version = 2`, `input_physics`, and
@@ -53,7 +81,7 @@ groups as the input deck.
 
 | Group | Example records and components |
 |---|---|
-| `theory/transfers` | `theory_transfers_matrix`, `theory_transfers_rate`, and `theory_transfers_flux` with transfer components such as `UU` and `PU`. The rates also include `viscous_unit` and `resistive_unit`, i.e., the dissipation for unit coefficients. With a nonzero `viscosity` or `resistivity`, or with `read_psi`, the rates include the components `viscous`, `resistive`, and `cleaning`. The `density_matrix`, `density_rate`, and `density_flux` records carry `RR`, whose units differ from energy transfer. |
+| `theory/transfers` | `theory_transfers_matrix`, `theory_transfers_rate`, and `theory_transfers_flux` with transfer components such as `UU` and `PU`. With `dissipation`, the rates include `viscous_unit` and `resistive_unit`, i.e., the dissipation for unit coefficients. With a nonzero `viscosity` or `resistivity`, or with `read_psi`, the rates include the components `viscous`, `resistive`, and `cleaning`. The `density_matrix`, `density_rate`, and `density_flux` records carry `RR`, whose units differ from energy transfer. |
 | `theory/mediators` | `theory_mediators_triad` with transfer components such as `UU` and `BUT`, and `theory_mediators_density_triad` for `RR`. |
 | `theory/state` | `theory_state_moments`. |
 | `theory/spectra` | `theory_spectra_isotropic`, `theory_spectra_mean_frame`, and, with a mean field at least as strong as the RMS fluctuations, `theory_spectra_wave_modes`. |

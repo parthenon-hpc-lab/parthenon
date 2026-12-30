@@ -78,6 +78,63 @@ int ModeBin(double component, double radius, double width, int count) {
                      int(component / width + roundoff * Kokkos::max(1., radius / width)));
 }
 
+// Square root of the analyzed density, whose contrast can be reduced
+struct RootDensity {
+  const Real *density = nullptr;
+  double mean = 1, fraction = 1;
+
+  KOKKOS_INLINE_FUNCTION Real Square(std::size_t p) const {
+    return Real(mean + fraction * (double(density[p]) - mean));
+  }
+  KOKKOS_INLINE_FUNCTION Real operator()(std::size_t p) const {
+    return Kokkos::sqrt(Square(p));
+  }
+};
+
+// Component d of an input field with a local weight. Evaluating the weight in the
+// kernels avoids storing fields such as W, b = B/sqrt(rho), or S.
+struct CellField {
+  enum class Weight { none, root, inverse_root, inverse_root_deviation, internal_energy };
+
+  const Real *data = nullptr;
+  std::size_t n = 0;
+  Weight weight = Weight::none;
+  RootDensity root{};
+  Real parameter = 0; // reference inverse root density or gamma - 1
+
+  KOKKOS_INLINE_FUNCTION Real operator()(std::size_t p, int d = 0) const {
+    const Real value = data[p + d * n];
+    switch (weight) {
+    case Weight::root:
+      return root(p) * value;
+    case Weight::inverse_root:
+      return value / root(p);
+    case Weight::inverse_root_deviation:
+      return value * (1 / root(p) - parameter);
+    case Weight::internal_energy:
+      return Kokkos::sqrt(2 * value / parameter);
+    default:
+      return value;
+    }
+  }
+};
+
+// Modes of one shell, or all modes without a lookup table
+struct ShellMask {
+  const int *bin = nullptr;
+  int shell = 0;
+  KOKKOS_INLINE_FUNCTION bool operator()(std::size_t p) const {
+    return bin == nullptr || bin[p] == shell;
+  }
+};
+
+// Destination of sum_d v_d d_d(source)
+struct Advection {
+  CellField velocity;
+  Real *destination = nullptr;
+};
+
+// The operators share the scratch arrays below. Each method lists those it overwrites.
 class SpectralOperators {
  public:
   SpectralOperators(parthenon::FFTManager &fft, Real length)
@@ -100,32 +157,88 @@ class SpectralOperators {
     Kokkos::fence();
   }
 
-  void Filter(const FourierField &original, const Field &filtered,
-              const FourierField &filtered_ft, double low, double high) const {
+  // Overwrites inverse.
+  void Select(const Complex *source, const ShellMask &mask, Real *destination) const {
+    const auto work = inverse.data();
+    Kokkos::parallel_for(
+        "MHD shell mask", Policy(0, nf),
+        KOKKOS_LAMBDA(std::size_t p) { work[p] = mask(p) ? source[p] : Complex{}; });
+    Backward(work, destination);
+  }
+
+  // Overwrites inverse.
+  void Filter(const FourierField &original, const Field &filtered, double low,
+              double high) const {
     PARTHENON_INSTRUMENT
-    const auto n = nf;
     const auto grid = geometry;
+    const auto work = inverse.data();
     for (std::size_t c = 0; c < filtered.extent(0) / nr; ++c) {
-      auto src = original.data() + c * nf;
-      auto dst = filtered_ft.data() + c * nf;
+      const auto src = original.data() + c * nf;
       Kokkos::parallel_for(
-          "MHD shell mask", Policy(0, n), KOKKOS_LAMBDA(std::size_t p) {
+          "MHD band mask", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
             const auto radius = grid.Radius(p);
-            dst[p] = radius > low && radius <= high ? src[p] : Complex{};
+            work[p] = radius > low && radius <= high ? src[p] : Complex{};
           });
-      Backward(dst, filtered.data() + c * nr);
+      Backward(work, filtered.data() + c * nr);
     }
   }
 
-  void Derivative(const Complex *source, int d, Real *destination) const {
+  // Overwrites inverse.
+  void Derivative(const Complex *source, int d, Real *destination,
+                  const ShellMask &mask = {}) const {
     const auto grid = geometry;
     const auto factor = scale;
     const auto work = inverse.data();
     Kokkos::parallel_for(
         "MHD spectral derivative", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
-          work[p] = Complex(0, factor * grid.DerivativeMode(p)[d]) * source[p];
+          work[p] = mask(p) ? Complex(0, factor * grid.DerivativeMode(p)[d]) * source[p]
+                            : Complex{};
         });
     Backward(work, destination);
+  }
+
+  // Add the derivative of source along d in Fourier space. The first call sets sum.
+  void AddDerivative(const Complex *source, int d, Complex *sum, bool first) const {
+    const auto grid = geometry;
+    const auto factor = scale;
+    Kokkos::parallel_for(
+        "MHD add spectral derivative", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
+          const auto value = Complex(0, factor * grid.DerivativeMode(p)[d]) * source[p];
+          sum[p] = first ? value : sum[p] + value;
+        });
+  }
+
+  // Set the destinations to (v.grad) of one component. All velocities share the three
+  // derivatives. Overwrites temporary and inverse.
+  void Advect(const Complex *source, const Kokkos::Array<Advection, 3> &terms, int count,
+              const ShellMask &mask = {}) const {
+    PARTHENON_INSTRUMENT
+    const auto derivative = temporary.data();
+    for (int d = 0; d < 3; ++d) {
+      Derivative(source, d, derivative, mask);
+      Kokkos::parallel_for(
+          "MHD advective form", Policy(0, nr), KOKKOS_LAMBDA(std::size_t p) {
+            for (int i = 0; i < count; ++i) {
+              const auto &term = terms[i];
+              const Real value = term.velocity(p, d) * derivative[p];
+              term.destination[p] = d == 0 ? value : term.destination[p] + value;
+            }
+          });
+    }
+  }
+
+  // Set inverse to the spectrum of div(v x) for one component x. Overwrites scalar and
+  // spectrum.
+  void Conserve(const CellField &v, const Real *x) const {
+    PARTHENON_INSTRUMENT
+    const auto product = scalar.data();
+    for (int d = 0; d < 3; ++d) {
+      Kokkos::parallel_for(
+          "MHD conservative product", Policy(0, nr),
+          KOKKOS_LAMBDA(std::size_t p) { product[p] = v(p, d) * x[p]; });
+      Forward(product, spectrum.data());
+      AddDerivative(spectrum.data(), d, inverse.data(), d == 0);
+    }
   }
 
   void Gradient(const Field &source, const Field &target) const {
@@ -170,11 +283,6 @@ class SpectralOperators {
     for (int d = 0; d < 3; ++d)
       Backward(ft.data() + d * nf, field.data() + d * nr);
   }
-
-  // Add j_coeff * J_v X + d_coeff * D_v X. Accumulate all three
-  // conservative derivatives in Fourier space before transforming back.
-  void Transport(const Field &v, const Field &x, const FourierField &x_ft,
-                 const Field &rhs, Real j_coeff, Real d_coeff) const;
 
   parthenon::FFTManager &fft;
   SpectralGrid geometry;

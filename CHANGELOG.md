@@ -15,9 +15,11 @@
 - Add vorticity, current, and kinetic helicity spectra, integral and Taylor lengths, and Reynolds numbers to the energy-transfer example.
 - Add structure functions up to a given order and distributions of the increments to the pair statistics of the energy-transfer example.
 - Add profiling regions to `FFTManager` and the energy-transfer example.
+- Add a selection of the transfer terms to the energy-transfer example (`terms`, `elsasser`, and `dissipation` in `<theory/transfers>`). Only the fields and FFTs of the selected terms are computed.
 
 ### Changed (changing behavior/API/variables/...)
 - Group energy-transfer inputs and BP5 diagnostics by analysis unit. Existing flat decks and BP5 exports have compatibility readers.
+- Reduce the FFTs and the memory of the shell transfers in the energy-transfer example by about a factor of three. Runs with only `<theory/mediators>` no longer write dissipation rates.
 - Measure the critical balance ratio of the energy-transfer example from band-filtered rates instead of pair separations.
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
 - [[PR 1481]](https://github.com/parthenon-hpc-lab/parthenon/pull/1481) Show warning for non standard compliant characters field labels and support internal replacement on output

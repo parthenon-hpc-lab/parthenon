@@ -36,6 +36,11 @@ struct SnapshotOptions {
   void Describe(MhdDiagnostics &out) const;
   double OctaveForShell(int shell, const MhdDiagnostics &out) const;
 
+  // Units that work on the spectra of the fields
+  bool NeedsSpectra() const {
+    return spectra || geometry || !octaves.empty() || !separations.empty();
+  }
+
   bool enabled = false;
   bool state = false;
   bool spectra = false;
@@ -64,6 +69,7 @@ class MachConditioning {
   MachConditioning(const SpectralOperators &ops, const SnapshotFields &fields,
                    const SnapshotOptions &options, const MhdDiagnostics &out);
   void Prepare(int donor);
+  bool Active() const { return active_; }
   void Record(AnalysisCheckpoint::Values &columns, const std::string &term,
               const Field &rhs) const;
   static void Place(MhdDiagnostics &out, const SnapshotOptions &options, int donor,
