@@ -12,7 +12,7 @@ alone do not request diagnostics.
 
 | Block | Parameters |
 |---|---|
-| `<analysis/input>` | `physics` (`hydro` or `mhd`), `file`, `quantity_type` (`primitive` or `conserved`), `stride`, `pad`, `gamma`, `read_acceleration`, `provenance`, and source variable mappings such as `variable_prefix`, `rho_field`, or `velocity_mesh`. |
+| `<analysis/input>` | `physics` (`hydro` or `mhd`), `file`, `quantity_type` (`primitive` or `conserved`), `stride`, `pad`, `gamma`, `read_acceleration`, `viscosity`, `resistivity`, `read_psi`, `provenance`, and source variable mappings such as `variable_prefix`, `rho_field`, or `velocity_mesh`. |
 | `<analysis/output>` | `file`, `iteration`, `progress_interval`, `checkpoint_interval`, and `resume`. |
 | `<analysis/low_pass>` | `resolution`, `cutoff` in box modes, `file`, and `only`. The cutoff defaults to half of the coarse resolution. |
 | `<analysis/legacy>` | The existing `compute_*` switches for legacy transfer matrices, spectra, and direct fluxes. |
@@ -53,7 +53,7 @@ groups as the input deck.
 
 | Group | Example records and components |
 |---|---|
-| `theory/transfers` | `theory_transfers_matrix`, `theory_transfers_rate`, and `theory_transfers_flux` with transfer components such as `UU` and `PU`. The `density_matrix`, `density_rate`, and `density_flux` records carry `RR`, whose units differ from energy transfer. |
+| `theory/transfers` | `theory_transfers_matrix`, `theory_transfers_rate`, and `theory_transfers_flux` with transfer components such as `UU` and `PU`. With a nonzero `viscosity` or `resistivity`, or with `read_psi`, the rates include the components `viscous`, `resistive`, and `cleaning`. The `density_matrix`, `density_rate`, and `density_flux` records carry `RR`, whose units differ from energy transfer. |
 | `theory/mediators` | `theory_mediators_triad` with transfer components such as `UU` and `BUT`, and `theory_mediators_density_triad` for `RR`. |
 | `theory/state` | `theory_state_moments`. |
 | `theory/spectra` | `theory_spectra_isotropic` and `theory_spectra_mean_frame`. |

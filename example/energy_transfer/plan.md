@@ -63,6 +63,10 @@ old and new settings. [Parameter reference](analysis-schema.md#input-blocks)
   energy. In MHD the pressure reconstruction subtracts both kinetic
   energy and `|B|²/2`. Hydro uses the gas variables and subtracts kinetic
   energy. Select forcing only when the acceleration fields are available.
+- `viscosity` and `resistivity` in `<analysis/input>` take the coefficients
+  of the simulation and add the explicit dissipation of each shell to the
+  transfer rates. `read_psi` adds the divergence cleaning term of GLM-MHD.
+  [Budget and definitions](verification/dissipation.md)
   [Hydro verification and example](verification/hydro.md)
 - First-cell subsampling with `analysis/input/stride=s` reads source indices
   `0,s,2s,…` on each axis. The source shape must equal the analysis mesh

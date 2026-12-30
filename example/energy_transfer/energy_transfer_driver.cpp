@@ -444,6 +444,8 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   const bool need_acceleration =
       compute_FU || ((compute_mhd || low_pass_resolution > 0) &&
                      pinput->GetOrAddBoolean(input_block, "read_acceleration", false));
+  const bool need_psi =
+      compute_mhd && !hydro && pinput->GetOrAddBoolean(input_block, "read_psi", false);
   const auto compute_flux_U =
       legacy && pinput->GetOrAddBoolean(legacy_block, "compute_flux_U", false);
   const auto compute_flux_W =
@@ -485,6 +487,8 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
                                input_quantity_type == "conserved",
                            "analysis/input/quantity_type must be 'primitive' "
                            "or 'conserved'");
+  PARTHENON_REQUIRE_THROWS(!need_psi || read_from_file,
+                           "analysis/input/read_psi requires an input file");
   const bool input_conserved = input_quantity_type == "conserved";
   const bool need_gamma =
       (input_conserved && need_pressure) || compute_mhd || low_pass_resolution > 0;
@@ -602,6 +606,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   parthenon::ParArray1D<Real> pres_flat("pres_flat", need_pressure ? fft_size_inbox : 0);
   parthenon::ParArray1D<Real> acc_flat("acc_flat",
                                        need_acceleration ? 3 * fft_size_inbox : 0);
+  parthenon::ParArray1D<Real> psi_flat("psi_flat", need_psi ? fft_size_inbox : 0);
   double input_time = std::numeric_limits<double>::quiet_NaN();
   energy_transfer::SnapshotIdentity identity;
   double source_low_pass_cutoff = std::numeric_limits<double>::quiet_NaN();
@@ -788,6 +793,9 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       }
     }
 
+    if (need_psi)
+      read_field(input_name("psi_mesh", "psi_field", "psi", "SCALAR"), psi_flat, 0);
+
     if (need_acceleration) {
       read_field(input_name("acceleration_mesh", "acceleration_x_field", "acc_x", "x"),
                  acc_flat, 0);
@@ -839,7 +847,8 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     reader.Close();
     if (pad > 1) {
       checkpoint.Report("Zero-padding input spectra", true);
-      for (const auto &field : {rho_flat, vel_flat, mag_flat, pres_flat, acc_flat})
+      for (const auto &field :
+           {rho_flat, vel_flat, mag_flat, pres_flat, acc_flat, psi_flat})
         PadSpectrally(FFTMgr, field, pad);
       Real min_rho;
       Kokkos::parallel_reduce(
@@ -936,7 +945,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     const auto mhd_edges =
         BuildShellEdges<double>(binning, num_shells, Nx, log_shells_per_octave);
     mhd = energy_transfer::AnalyzeMhd(*pinput, *FFTMgr, rho_flat, vel_flat, mag_flat,
-                                      pres_flat, acc_flat, mhd_edges, Lx, gamma,
+                                      pres_flat, acc_flat, psi_flat, mhd_edges, Lx, gamma,
                                       checkpoint, compute_transfers, compute_mediators);
   }
 

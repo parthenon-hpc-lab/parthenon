@@ -528,6 +528,66 @@ class TransferAnalysis {
                 products.Contract(vector_spectrum, 3, magnetic_ft, {})[0]);
   }
 
+  // Shell rates of the explicit terms of the solver. The stress uses the kinematic
+  // viscosity nu, i.e., nu rho (d_i u_j + d_j u_i - 2/3 delta_ij div u), and the
+  // resistive term is the curl of eta curl B. A cleaning field psi of the GLM-MHD
+  // equations adds -grad(psi) to the induction equation.
+  void ExportExplicitTerms(double nu, double eta, const Field &psi) {
+    const auto nr = ops.nr, nf = ops.nf;
+    const auto grid = ops.geometry;
+    const auto scale = ops.scale;
+    const auto rhs = vector_rhs, stress = scalar_work, div = scalar_rhs, r = radius;
+    const auto sum = vector_spectrum;
+    if (nu > 0) {
+      const auto term = ops.spectrum;
+      const auto du = vector_work;
+      Kokkos::deep_copy(sum, Complex{});
+      ops.Divergence(velocity_ft, div);
+      for (int i = 0; i < 3; ++i) {
+        for (int j = i; j < 3; ++j) {
+          ops.Derivative(velocity_ft.data() + i * nf, j, du.data());
+          ops.Derivative(velocity_ft.data() + j * nf, i, du.data() + nr);
+          const Real trace = i == j ? 2. / 3. : 0.;
+          Kokkos::parallel_for(
+              "MHD viscous stress", Policy(0, nr), KOKKOS_LAMBDA(std::size_t p) {
+                stress(p) = nu * r(p) * r(p) * (du(p) + du(p + nr) - trace * div(p));
+              });
+          ops.Forward(stress.data(), term.data());
+          Kokkos::parallel_for(
+              "MHD viscous force", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
+                const auto k = grid.DerivativeMode(p);
+                sum(p + i * nf) += Complex(0, scale * k[j]) * term(p);
+                if (i != j) sum(p + j * nf) += Complex(0, scale * k[i]) * term(p);
+              });
+        }
+      }
+      for (int i = 0; i < 3; ++i)
+        ops.Backward(sum.data() + i * nf, rhs.data() + i * nr);
+      Kokkos::parallel_for(
+          "MHD weighted viscous force", Policy(0, 3 * nr),
+          KOKKOS_LAMBDA(std::size_t p) { rhs(p) /= r(p % nr); });
+      AddEnergies(out, "mhd_rate_viscous", products.Contract(rhs, weighted_ft, {})[0]);
+    }
+    if (eta > 0) {
+      const auto B = magnetic_ft;
+      Kokkos::parallel_for(
+          "MHD current spectrum", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
+            const auto k = grid.DerivativeMode(p);
+            for (int d = 0; d < 3; ++d) {
+              const int j = (d + 1) % 3, l = (d + 2) % 3;
+              sum(p + d * nf) = Complex(0, scale) *
+                                (Real(k[j]) * B(p + l * nf) - Real(k[l]) * B(p + j * nf));
+            }
+          });
+      AddEnergies(out, "mhd_rate_resistive", products.Contract(sum, 3, sum, {})[0], -eta);
+    }
+    if (psi.extent(0) > 0) {
+      ops.Gradient(psi, rhs);
+      AddEnergies(out, "mhd_rate_cleaning", products.Contract(rhs, magnetic_ft, {})[0],
+                  -1.);
+    }
+  }
+
   void Filter(const FourierField &original, const ShellField &field, int q) const {
     ops.Filter(original, field.real, field.ft, out.edges[q], out.edges[q + 1]);
   }
@@ -885,9 +945,9 @@ class TransferAnalysis {
 MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManager &fft,
                           const Field &rho, const Field &velocity, const Field &magnetic,
                           const Field &pressure, const Field &acceleration,
-                          const std::vector<double> &edges, Real length, Real gamma,
-                          AnalysisCheckpoint &checkpoint, bool transfers_enabled,
-                          bool mediators_enabled) {
+                          const Field &psi, const std::vector<double> &edges, Real length,
+                          Real gamma, AnalysisCheckpoint &checkpoint,
+                          bool transfers_enabled, bool mediators_enabled) {
   Kokkos::Timer timer;
   MhdDiagnostics out;
   out.formulation = input.GetOrAddString(
@@ -914,6 +974,15 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
                                  inverse_density || elsasser_mediators),
                            "Hydro analysis cannot use magnetic projection, inverse "
                            "density, or Elsasser options");
+  const double viscosity = input.GetOrAddReal(input_block, "viscosity", 0.,
+                                              "Kinematic viscosity of the simulation");
+  const double resistivity = input.GetOrAddReal(input_block, "resistivity", 0.,
+                                                "Magnetic diffusivity of the simulation");
+  PARTHENON_REQUIRE_THROWS(std::isfinite(viscosity) && viscosity >= 0 &&
+                               std::isfinite(resistivity) && resistivity >= 0 &&
+                               !(hydro && resistivity > 0),
+                           "analysis/input/viscosity and resistivity must be finite and "
+                           "non-negative, and hydro has no resistivity");
   out.resolution = fft.GetKernelHelper().nx1;
   out.box_length = length;
   out.gamma = gamma;
@@ -999,6 +1068,8 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
     SpectralOperators ops(fft, length);
     if (!setup) {
       ValidateInput(ops, rho, pressure);
+      out.statistics["viscosity"] = viscosity;
+      out.statistics["resistivity"] = resistivity;
       out.statistics["density_fraction"] = density_fraction;
       out.statistics["longitudinal_fraction"] = longitudinal_fraction;
       FlowStatistics(out, ops, rho, velocity, pressure, gamma);
@@ -1014,6 +1085,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
                                         : "Computing MHD shell energies and helicities",
                           true);
         analysis.ExportEnergies();
+        analysis.ExportExplicitTerms(viscosity, resistivity, psi);
       }
       out.statistics["setup_seconds"] = Maximum(timer.seconds());
       Columns values;

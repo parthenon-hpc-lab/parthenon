@@ -319,6 +319,8 @@ def summarize(attrs, data, upper_mode, cone=10.0):
                 "energy_plus_over_minus": divide(plus, minus),
             },
         )
+    if explicit := dissipation(attrs, data):
+        result["dissipation"] = explicit
     if D + "state_joint" in data:
         hist = data[D + "state_joint"]
         totals = hist.sum(axis=(1, 2))
@@ -468,6 +470,8 @@ def budget(attrs, data, previous, following):
         "mhd_magnetic_projection",
         "mhd_density_fraction",
         "mhd_longitudinal_fraction",
+        "mhd_viscosity",
+        "mhd_resistivity",
     ):
         if not (a0.get(name) == attrs.get(name) == a2.get(name)):
             raise ValueError(f"Incompatible budget outputs for {name}")
@@ -479,30 +483,97 @@ def budget(attrs, data, previous, following):
         raise ValueError("Budget outputs require three strictly ordered source times")
     hl, hr = t1 - t0, t2 - t1
     points = attrs["mhd_resolution"] ** 3
+
+    def average(name):
+        """Rate over the bracket with the weights of the difference quotient.
+
+        The quotient combines the mean rates of both intervals, so variations of
+        the rates between the snapshots, e.g., of random forcing, do not enter the
+        residual to leading order.
+        """
+        if name in d0 and name in d2:
+            left, right = (d0[name] + data[name]) / 2, (data[name] + d2[name]) / 2
+            return (hl * right + hr * left) / (hl + hr)
+        return data[name]
+
     result = {
         "times": [t0, t1, t2],
         "forcing_available": "FU" in data,
-        "losses": "explicit and numerical losses are unavailable in these exports",
+        "explicit_terms": [
+            term
+            for term in ("viscous", "resistive", "cleaning")
+            if "rate_" + term in data
+        ],
+        "residual": "time difference minus all listed terms: numerical losses, "
+        "terms without data, and errors of the bracket",
     }
-    channels = (
-        ("energy_u", ("UU", "BUT", "BUPbb", "PU")),
-        ("energy_b", ("BB", "UBTb", "UBPbb")),
-    )
-    if attrs.get("mhd_mode") == "hydro":
-        channels = (("energy_u", ("UU", "PU")),)
-    for energy, terms in channels:
+    hydro = attrs.get("mhd_mode") == "hydro"
+    channels = {
+        "energy_u": {
+            "ideal": ("UU", "PU") if hydro else ("UU", "BUT", "BUPbb", "PU"),
+            "forcing": ("FU",),
+            "dissipation": ("viscous",),
+        }
+    }
+    if not hydro:
+        channels["energy_b"] = {
+            "ideal": ("BB", "UBTb", "UBPbb"),
+            "cleaning": ("cleaning",),
+            "dissipation": ("resistive",),
+        }
+    for energy, groups in channels.items():
         derivative = (
             (hl / hr) * (d2[energy] - data[energy])
             + (hr / hl) * (data[energy] - d0[energy])
         ) / (hl + hr)
-        if energy == "energy_u" and "FU" in data:
-            terms += ("FU",)
-        known = sum(data["rate_" + term] for term in terms)
+        rates = {}
+        for group, terms in groups.items():
+            terms = [term for term in terms if "rate_" + term in data]
+            if terms:
+                rates[group] = sum(average("rate_" + term) for term in terms) / points
+        residual = derivative / points - sum(rates.values())
+        largest = np.max([np.abs(value) for value in rates.values()], axis=0)
         result[energy] = {
             "time_difference_per_cell": derivative / points,
-            "included_rate_per_cell": known / points,
-            "unaccounted_per_cell": (derivative - known) / points,
+            **{f"{group}_per_cell": value for group, value in rates.items()},
+            "residual_per_cell": residual,
+            "residual_over_largest_term": divide(np.abs(residual), largest),
         }
+    return result
+
+
+def dissipation(attrs, data):
+    """Dissipation rates and scales for known viscosity and resistivity."""
+    points = attrs["mhd_resolution"] ** 3
+    length = attrs["mhd_box_length"]
+    coefficients = {
+        name: attrs.get("mhd_" + name, 0) for name in ("viscosity", "resistivity")
+    }
+    rates = {
+        name: -data["rate_" + name].sum() / points
+        for name in ("viscous", "resistive")
+        if "rate_" + name in data
+    }
+    result = {
+        "coefficients": coefficients,
+        "rate_per_volume": rates,
+        "spectrum_per_cell": {
+            name: -data["rate_" + name] / points for name in rates
+        },
+    }
+    if not rates:
+        return {}
+    # Dissipation lengths (c^3/epsilon)^(1/4) with the total rate per mass.
+    epsilon = sum(rates.values()) / attrs["mhd_rho_mean"]
+    for name, label in (("viscosity", "viscous"), ("resistivity", "resistive")):
+        if coefficients[name] > 0 and epsilon > 0:
+            scale = (coefficients[name] ** 3 / epsilon) ** 0.25
+            result[label + "_length"] = scale
+            result[label + "_mode"] = length / (2 * np.pi * scale)
+    if all(value > 0 for value in coefficients.values()):
+        result["magnetic_prandtl_number"] = (
+            coefficients["viscosity"] / coefficients["resistivity"]
+        )
     return result
 
 

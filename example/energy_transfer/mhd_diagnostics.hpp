@@ -1,3 +1,5 @@
+// This file was made in part with generative AI.
+
 #ifndef EXAMPLE_ENERGY_TRANSFER_MHD_DIAGNOSTICS_HPP_
 #define EXAMPLE_ENERGY_TRANSFER_MHD_DIAGNOSTICS_HPP_
 
@@ -60,9 +62,10 @@ std::vector<int> SelectShellIndices(const std::string &text, int count);
 MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManager &fft,
                           const Field &rho, const Field &velocity, const Field &magnetic,
                           const Field &pressure, const Field &acceleration,
-                          const std::vector<double> &edges, parthenon::Real length,
-                          parthenon::Real gamma, AnalysisCheckpoint &checkpoint,
-                          bool transfers_enabled, bool mediators_enabled);
+                          const Field &psi, const std::vector<double> &edges,
+                          parthenon::Real length, parthenon::Real gamma,
+                          AnalysisCheckpoint &checkpoint, bool transfers_enabled,
+                          bool mediators_enabled);
 
 struct SnapshotIdentity {
   std::optional<int> cycle;
