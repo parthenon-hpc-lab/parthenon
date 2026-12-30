@@ -11,6 +11,7 @@ _SNAPSHOT_RECORDS = {
     "state_joint": ("joint_histograms", "counts"),
     "spectra": ("spectra", "isotropic"),
     "mean_frame_spectra": ("spectra", "mean_frame"),
+    "wave_mode_spectra": ("spectra", "wave_modes"),
     "local_frame_spectra": ("local_spectra", "directional"),
     "local_unassigned_spectra": ("local_spectra", "unassigned"),
     "local_nyquist_spectra": ("local_spectra", "nyquist"),

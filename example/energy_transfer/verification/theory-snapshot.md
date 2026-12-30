@@ -38,6 +38,27 @@ retained. Pair differences remove constant modes. Source density is used for
 physical state weights and accelerations. The filtered density for a local
 Alfvén speed uses the density of the configured MHD analysis.
 
+The isotropic and mean-field-frame spectra split the velocity power and the
+energy of `sqrt(rho) u` into solenoidal and compressive parts with the
+projection used by the MHD analysis. The mean and Nyquist modes without a
+discrete derivative count as solenoidal. `density_power` and
+`density_dilatation = Re(conj(rho_k) (i k·u_k))` describe the density
+fluctuations and their correlation with the divergence. For `sqrt(rho) u`
+the compressive part includes solenoidal flow in density gradients, so use the
+velocity split for the mode content of the flow.
+
+If the mean field is at least as strong as the RMS fluctuations, the
+`mean_frame` option also projects the velocity on the Alfvén, slow, and fast
+eigenvectors of a uniform state with the mean density, pressure, and field.
+The record `wave_modes` has the axes `[abs(k_parallel), k_perp, moment]`. For
+`k_perp = 0` both transverse components count as Alfvén. The split is a
+linear one. It does not show that the fluctuations propagate as waves, and it
+mixes the modes when the local field direction varies.
+`theory_wave_modes_available` and the speeds are stored as attributes.
+In a driven 256³ run with `v_A = 1`, a sound speed of 1.36, and a compressive
+fraction of 0.4 %, the modes carry 56 % (Alfvén), 44 % (slow), and 0.5 %
+(fast) of the velocity power. [Test](../test_snapshot_diagnostics.py)
+
 The guide propagation and strain outputs are band-scale spatial estimates.
 Their ratio `chi± = |dz∓·∇dz±| / |v_A·∇dz±|` compares the nonlinear and
 Alfvén rates of the same band and is the quantity to use for critical

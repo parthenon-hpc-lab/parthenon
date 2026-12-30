@@ -54,10 +54,37 @@ def consistency(attrs, data, rho, velocity, magnetic, pressure, force, tolerance
             (force**2).sum(axis=0).mean(),
             tolerance,
         )
+    fourier = Fourier(rho.shape[0])
+    dilatation = fourier.div(velocity)
+    compressive = np.sum(np.abs(fourier.fft(dilatation)) ** 2) / points**2
+    k2 = np.sum(fourier.wave**2, axis=0)
+    longitudinal = {
+        label: np.sum(
+            np.abs((fourier.wave * fourier.fft(v)).sum(axis=0)) ** 2
+            / np.maximum(k2, 1)
+        )
+        / points**2
+        for label, v in (("velocity", velocity), ("weighted", velocity * np.sqrt(rho)))
+    }
+    close(spectra["velocity_compressive_power"].sum(), longitudinal["velocity"], tolerance)
+    close(
+        spectra["weighted_compressive_energy"].sum(),
+        0.5 * longitudinal["weighted"],
+        tolerance,
+    )
+    assert spectra["velocity_compressive_power"].sum() <= compressive + tolerance
+    for total, prefix, unit in (
+        ("velocity_power", "velocity", "power"),
+        ("weighted_kinetic_energy", "weighted", "energy"),
+    ):
+        parts = [spectra[f"{prefix}_{part}_{unit}"] for part in ("solenoidal", "compressive")]
+        close(sum(parts), spectra[total], tolerance)
+    if attrs["mhd_density_fraction"] == 1:
+        close(spectra["density_power"].sum(), np.mean(rho**2), tolerance)
+        close(spectra["density_dilatation"].sum(), np.mean(rho * dilatation), tolerance)
     if "theory_mean_frame_spectra" in data:
         frame = data["theory_mean_frame_spectra"]
         close(frame.sum(axis=(0, 1)), data["theory_spectra"].sum(axis=0), tolerance)
-    fourier = Fourier(rho.shape[0])
     k = attrs["mhd_theory_octave_lower_mode"]
     W = velocity * np.sqrt(rho)
     e_u = 0.5 * np.sum(np.abs(np.fft.fftn(W, axes=dims) / points) ** 2, axis=0)
@@ -309,6 +336,63 @@ def main():
             assert attrs["mhd_theory_mean_frame_available"] == available
             assert ("theory_mean_frame_spectra" in data) == available
         print("PASS relative threshold of the mean-field frame", flush=True)
+
+        # Superpose eigenvectors of the linearized equations for a uniform state.
+        b = np.zeros((3, *shape))
+        b[0] = 1.5
+        alfven, sound_squared = np.array([1.5, 0, 0]), 5 / 3
+        u = np.zeros_like(b)
+        expected = {}
+        for wave, amplitudes in {
+            (1, 2, 0): (0.1, 0.2, 0.3),
+            (3, -1, 1): (0.3, 0.1, 0.2),
+            (0, 0, 4): (0.2, 0.3, 0.1),
+            (5, 0, 0): (0.1, 0.1, 0.2),
+        }.items():
+            k = np.array(wave, dtype=float)
+            ka = k @ alfven
+            operator = (
+                (sound_squared + alfven @ alfven) * np.outer(k, k)
+                + ka**2 * np.eye(3)
+                - ka * (np.outer(k, alfven) + np.outer(alfven, k))
+            )
+            modes = {}
+            if not any(wave[1:]):
+                # Both transverse polarizations are Alfven waves. The sound speed
+                # is below the Alfven speed, so the sound wave is the slow mode.
+                modes = {"alfven": np.array([0, 0.6, 0.8]), "slow": np.array([1.0, 0, 0])}
+            else:
+                normal = np.cross(alfven, k) / np.linalg.norm(np.cross(alfven, k))
+                # Shift the Alfven wave behind the other modes, which are in order.
+                _, vectors = np.linalg.eigh(operator + 1e3 * np.outer(normal, normal))
+                modes = dict(zip(("slow", "fast", "alfven"), vectors.T))
+            phase = wave[0] * x + wave[1] * y + wave[2] * z
+            cell = abs(wave[0]), int(np.hypot(*wave[1:]))
+            for name, amplitude in zip(("alfven", "slow", "fast"), amplitudes):
+                if name in modes:
+                    u += amplitude * modes[name][:, None, None, None] * np.cos(phase)
+                    expected[(name, *cell)] = amplitude**2 / 2
+        attrs, data = analyze(
+            args.executable,
+            root,
+            "wave_modes",
+            (ones, u, b, ones, None),
+            args.ranks,
+            mhd_theory_only="true",
+            mhd_theory_geometry="false",
+            mhd_theory_octaves="",
+            mhd_theory_pair_separations="",
+        )
+        waves = moments(attrs, data, "wave_mode_spectra", "wave_moments")
+        for name in ("alfven", "slow", "fast"):
+            reference = np.zeros_like(waves[name + "_power"])
+            for (mode, *cell), power in expected.items():
+                if mode == name:
+                    reference[tuple(cell)] = power
+            close(waves[name + "_power"], reference, tol, name)
+        close(attrs["mhd_theory_wave_sound_speed"] ** 2, sound_squared, tol)
+        close(attrs["mhd_theory_wave_alfven_speed"], 1.5, tol)
+        print("PASS linear mode decomposition", flush=True)
 
         u = 0.25 * np.array([np.cos(2 * z), np.sin(2 * z), np.zeros(shape)])
         # Counterpropagating waves of amplitude a on B0 e_z with modes (p,0,m) and

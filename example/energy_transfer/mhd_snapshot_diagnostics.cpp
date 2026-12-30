@@ -347,6 +347,7 @@ const std::vector<std::string> state_moments{"weight",
                                              "magnetic_energy",
                                              "internal_energy",
                                              "forcing_power"};
+constexpr int internal_energy_moment = 23;
 constexpr std::array hydro_state_columns{0, 1, 2, 3, 4, 5, 6, 11, 12, 15, 16, 21, 23, 24};
 
 struct GlobalMoments {
@@ -507,27 +508,48 @@ const std::vector<std::string> work_moments{"count",         "density_sum",
                                             "negative_work", "work_squared"};
 const std::string work_prefix = "theory_work/";
 
-const std::vector<std::string> spectrum_moments{
-    "mode_count",        "mode_radius_sum",
-    "velocity_power",    "weighted_kinetic_energy",
-    "magnetic_energy",   "z0_plus_energy",
-    "z0_minus_energy",   "z0_residual_energy",
-    "z0_cross_helicity", "acceleration_power",
-    "current_helicity",  "magnetic_energy_over_physical_k"};
-constexpr std::array hydro_spectrum_columns{0, 1, 2, 3, 9};
+const std::vector<std::string> spectrum_moments{"mode_count",
+                                                "mode_radius_sum",
+                                                "velocity_power",
+                                                "weighted_kinetic_energy",
+                                                "magnetic_energy",
+                                                "z0_plus_energy",
+                                                "z0_minus_energy",
+                                                "z0_residual_energy",
+                                                "z0_cross_helicity",
+                                                "acceleration_power",
+                                                "current_helicity",
+                                                "magnetic_energy_over_physical_k",
+                                                "velocity_solenoidal_power",
+                                                "velocity_compressive_power",
+                                                "weighted_solenoidal_energy",
+                                                "weighted_compressive_energy",
+                                                "density_power",
+                                                "density_dilatation"};
+constexpr std::array hydro_spectrum_columns{0, 1, 2, 3, 9, 12, 13, 14, 15, 16, 17};
+const std::vector<std::string> wave_moments{"mode_count", "alfven_power", "slow_power",
+                                            "fast_power"};
+
+// Speeds of the uniform state that defines the linear MHD modes.
+struct WaveSpeeds {
+  double sound_squared, alfven_squared;
+};
 
 Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho0,
-               Vec guide, int frame_bins, double frame_width) {
+               Vec guide, int frame_bins, double frame_width, bool wave_modes,
+               WaveSpeeds speeds) {
   const auto grid = ops.geometry;
   const auto n = ops.nf;
   const auto ft_u = f.velocity_ft, ft_b = f.magnetic_ft, ft_w = f.weighted_ft;
-  const auto ft_a = f.force_ft;
+  const auto ft_a = f.force_ft, ft_rho = f.density_ft;
   const auto inverse_root_rho = 1 / std::sqrt(rho0);
   const auto wave_scale = ops.scale;
   const auto rows = int(std::ceil(std::sqrt(3.) * (grid.grid.nx1 / 2))) + 1;
   Hist hist("MHD theory spectra", rows, spectrum_moments.size());
   Hist frame("MHD mean-field frame spectra", std::max(1, frame_bins * frame_bins),
              spectrum_moments.size());
+  Hist waves("MHD linear mode spectra", wave_modes ? frame_bins * frame_bins : 1,
+             wave_moments.size());
   Kokkos::parallel_for(
       "MHD reference-density Elsasser spectra", Policy(0, n),
       KOKKOS_LAMBDA(std::size_t i) {
@@ -535,12 +557,16 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
         const auto bin = int(radius);
         const auto weight = grid.Multiplicity(i);
         const auto k = grid.DerivativeMode(i);
-        double uu = 0, bb = 0, ww = 0, ub = 0, aa = 0, current = 0;
+        double uu = 0, bb = 0, ww = 0, ub = 0, aa = 0, current = 0, k2 = 0;
+        Kokkos::complex<double> ku{}, kw{};
         for (int d = 0; d < 3; ++d) {
           const int j = (d + 1) % 3, l = (d + 2) % 3;
           const auto u = ft_u(i + d * n);
           uu += Kokkos::norm(u);
           ww += Kokkos::norm(ft_w(i + d * n));
+          k2 += double(k[d]) * k[d];
+          ku += double(k[d]) * Kokkos::complex<double>(u);
+          kw += double(k[d]) * Kokkos::complex<double>(ft_w(i + d * n));
           if (ft_b.extent(0)) {
             const auto b = ft_b(i + d * n);
             const auto curl = Complex(0, wave_scale) * (Real(k[j]) * ft_b(i + l * n) -
@@ -553,6 +579,13 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
         }
         const auto b0b0 = bb * inverse_root_rho * inverse_root_rho;
         const auto ub0 = ub * inverse_root_rho;
+        // Modes without a direction (mean and pure Nyquist) are divergence-free.
+        const auto uu_comp = k2 > 0 ? Kokkos::norm(ku) / k2 : 0.;
+        const auto ww_comp = k2 > 0 ? Kokkos::norm(kw) / k2 : 0.;
+        // Real part of conj(rho) * (i k.u)
+        const auto density = Kokkos::complex<double>(ft_rho(i));
+        const auto dilatation =
+            wave_scale * (density.imag() * ku.real() - density.real() * ku.imag());
         const double values[]{1,
                               radius,
                               uu,
@@ -564,7 +597,13 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
                               ub0,
                               aa,
                               current,
-                              radius > 0 ? 0.5 * bb / (wave_scale * radius) : 0.};
+                              radius > 0 ? 0.5 * bb / (wave_scale * radius) : 0.,
+                              uu - uu_comp,
+                              uu_comp,
+                              0.5 * (ww - ww_comp),
+                              0.5 * ww_comp,
+                              Kokkos::norm(density),
+                              dilatation};
         for (int j = 0; j < int(sizeof(values) / sizeof(*values)); ++j)
           hist.Add(bin, i, j, weight * values[j]);
         if (frame_bins > 0) {
@@ -576,10 +615,39 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
               ModeBin(Norm(Cross(guide, wave)), radius, frame_width, frame_bins);
           for (int j = 0; j < int(sizeof(values) / sizeof(*values)); ++j)
             frame.Add(bpar * frame_bins + bperp, i, j, weight * values[j]);
+          if (wave_modes && k2 > 0) {
+            // Project on the eigenvectors of the linear modes. Slow and fast modes
+            // span the plane of k and the guide, in which the symmetric matrix m has
+            // the squared frequencies as eigenvalues.
+            const Vec dk{double(k[0]), double(k[1]), double(k[2])};
+            const auto kpar = Dot(guide, dk);
+            const auto across = Cross(guide, dk);
+            const auto kperp = Norm(across);
+            const auto normal = Kokkos::max(kperp, 1e-300);
+            Kokkos::complex<double> parallel{}, perpendicular{};
+            for (int d = 0; d < 3; ++d) {
+              const auto u = Kokkos::complex<double>(ft_u(i + d * n));
+              parallel += guide[d] * u;
+              perpendicular += (dk[d] - kpar * guide[d]) / normal * u;
+            }
+            if (kperp <= 1e-10 * Kokkos::abs(kpar)) perpendicular = 0; // all Alfven
+            const auto cs2 = speeds.sound_squared, va2 = speeds.alfven_squared;
+            const auto m_parallel = cs2 * kpar * kpar;
+            const auto m_perpendicular = cs2 * kperp * kperp + va2 * k2;
+            const auto angle =
+                0.5 * Kokkos::atan2(2 * cs2 * kpar * kperp, m_parallel - m_perpendicular);
+            const auto c = Kokkos::cos(angle), s = Kokkos::sin(angle);
+            const auto fast = Kokkos::norm(c * parallel + s * perpendicular);
+            const auto slow = Kokkos::norm(c * perpendicular - s * parallel);
+            const double modes[]{1, Kokkos::max(0., uu - fast - slow), slow, fast};
+            for (int j = 0; j < 4; ++j)
+              waves.Add(bpar * frame_bins + bperp, i, j, weight * modes[j]);
+          }
         }
       });
   Values result{{"spectra", hist.Reduce()}};
   if (frame_bins > 0) result.emplace("mean_frame_spectra", frame.Reduce());
+  if (wave_modes) result.emplace("wave_mode_spectra", waves.Reduce());
   return result;
 }
 
@@ -1518,9 +1586,18 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
     const auto direction =
         frame_bins > 0 ? Scale({v[7], v[8], v[9]}, 1 / (v[0] * mean_b)) : Vec{};
     out.statistics["theory_mean_frame_available"] = frame_bins > 0;
+    // Linear modes require a mean field that exceeds the RMS fluctuations.
+    const bool wave_modes = frame_bins > 0 && 2 * mean_b_ratio * mean_b_ratio >= 1;
+    WaveSpeeds speeds{};
+    if (options.mean_frame && !hydro) {
+      const auto pressure = (out.gamma - 1) * v[internal_energy_moment] / v[0];
+      speeds = {out.gamma * pressure / rho0, mean_b * mean_b / rho0};
+      out.statistics["theory_wave_modes_available"] = wave_modes;
+    }
     const auto spectra =
         Work(checkpoint, "theory/spectra", "Computing theory spectra", [&] {
-          return Spectra(ops, fields, rho0, direction, frame_bins, frame_width);
+          return Spectra(ops, fields, rho0, direction, frame_bins, frame_width,
+                         wave_modes, speeds);
         });
     const auto &power = spectra.at("spectra");
     const auto rows = power.size() / spectrum_moments.size();
@@ -1540,6 +1617,14 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
         edges.push_back(i * frame_width);
       out.descriptions["mhd_theory_mean_frame_axes"] =
           "absolute parallel mode,perpendicular mode,moment";
+    }
+    if (wave_modes) {
+      const auto n = static_cast<std::uint64_t>(frame_bins);
+      Put(out, "wave_mode_spectra", {n, n, wave_moments.size()},
+          spectra.at("wave_mode_spectra"));
+      out.labels["mhd_theory_wave_moments"] = wave_moments;
+      out.statistics["theory_wave_sound_speed"] = std::sqrt(speeds.sound_squared);
+      out.statistics["theory_wave_alfven_speed"] = std::sqrt(speeds.alfven_squared);
     }
     if (!hydro) {
       double integral = 0, magnetic = 0, peak = 0, log_peak = 0;

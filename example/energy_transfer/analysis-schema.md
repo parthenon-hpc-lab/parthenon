@@ -56,7 +56,7 @@ groups as the input deck.
 | `theory/transfers` | `theory_transfers_matrix`, `theory_transfers_rate`, and `theory_transfers_flux` with transfer components such as `UU` and `PU`. With a nonzero `viscosity` or `resistivity`, or with `read_psi`, the rates include the components `viscous`, `resistive`, and `cleaning`. The `density_matrix`, `density_rate`, and `density_flux` records carry `RR`, whose units differ from energy transfer. |
 | `theory/mediators` | `theory_mediators_triad` with transfer components such as `UU` and `BUT`, and `theory_mediators_density_triad` for `RR`. |
 | `theory/state` | `theory_state_moments`. |
-| `theory/spectra` | `theory_spectra_isotropic` and `theory_spectra_mean_frame`. |
+| `theory/spectra` | `theory_spectra_isotropic`, `theory_spectra_mean_frame`, and, with a mean field at least as strong as the RMS fluctuations, `theory_spectra_wave_modes`. |
 | `theory/joint_histograms` | `theory_joint_histograms_counts`, with pair names, bin edges, and weight labels on the record. |
 | `theory/local_spectra` | `theory_local_spectra_directional`, `theory_local_spectra_unassigned`, `theory_local_spectra_nyquist`, and `theory_local_spectra_mean_power`. |
 | `analysis/legacy` | Existing record keys such as `UU`, `flux_w`, or `spec_u_pow_sum`, with the group attribute added for discovery. |

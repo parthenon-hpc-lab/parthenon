@@ -80,6 +80,9 @@ Layout RecordLayout(std::string_view key) {
   if (key == "mean_frame_spectra")
     return scalar(spectra_block, "mean_frame", "parallel_mode,perpendicular_mode,moment",
                   "volume-mean power; mode sums");
+  if (key == "wave_mode_spectra")
+    return scalar(spectra_block, "wave_modes", "parallel_mode,perpendicular_mode,moment",
+                  "volume-mean power; mode sums");
   if (key == "local_window_moments")
     return scalar(local_spectra_block, "window_moments", "window,moment");
   if (key == "local_frame_spectra")

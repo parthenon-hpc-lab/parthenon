@@ -303,6 +303,40 @@ def summarize(attrs, data, upper_mode, cone=10.0):
         "signed_shell_fluxes": flux_summary(attrs, data, points, upper_mode),
         "sampling": "spatial samples in one snapshot, with overlapping pairs",
     }
+    if "velocity_compressive_power" in spectra:
+        result["compressibility"] = {
+            **{
+                f"{name}_compressive_fraction": divide(
+                    spectra[f"{name}_compressive_{unit}"][1:].sum(),
+                    spectra[total][1:].sum(),
+                )
+                for name, unit, total in (
+                    ("velocity", "power", "velocity_power"),
+                    ("weighted", "energy", "weighted_kinetic_energy"),
+                )
+            },
+            "velocity_compressive_fraction_by_mode_bin": divide(
+                spectra["velocity_compressive_power"], spectra["velocity_power"]
+            ),
+            "density_fluctuation_rms": np.sqrt(spectra["density_power"][1:].sum())
+            / attrs[P + "reference_density"],
+            "density_dilatation_by_mode_bin": spectra["density_dilatation"],
+        }
+    if D + "wave_mode_spectra" in data:
+        waves = named(attrs, data, "wave_mode_spectra", "wave_moments")
+        powers = {name: waves[name + "_power"] for name in ("alfven", "slow", "fast")}
+        total = sum(powers.values())
+        result["linear_modes"] = {
+            "sound_speed": attrs[P + "wave_sound_speed"],
+            "alfven_speed": attrs[P + "wave_alfven_speed"],
+            "velocity_power_fraction": {
+                name: divide(power.sum(), total.sum()) for name, power in powers.items()
+            },
+            "velocity_power_fraction_by_perpendicular_bin": {
+                name: divide(power.sum(axis=0), total.sum(axis=0))
+                for name, power in powers.items()
+            },
+        }
     if "z0_plus_energy" in spectra:
         plus, minus = spectra["z0_plus_energy"], spectra["z0_minus_energy"]
         result.update(
