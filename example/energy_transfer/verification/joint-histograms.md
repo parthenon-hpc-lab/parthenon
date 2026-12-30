@@ -37,7 +37,7 @@ normalization of either PDF. The regular bins are half-open in log10 space and
 use `log10_bin_edges`. Four extra bins follow for underflow
 (including zero), overflow, weak field, and nonfinite values. Alfvén Mach
 number and plasma beta use the weak-field bin at or below
-`<theory>/field_floor`. Alfvén speed remains defined there. Each pair
+`<theory>/field_floor` times the RMS field. Alfvén speed remains defined there. Each pair
 includes the entire grid in its weight totals.
 
 ## Calculate a conditional PDF

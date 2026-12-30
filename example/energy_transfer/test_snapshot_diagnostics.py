@@ -205,6 +205,7 @@ def analyze(exe, root, label, fields, ranks, **options):
         mhd_theory_field_floor="1e-5",
     )
     settings.update(options)
+    settings = {key: value for key, value in settings.items() if value is not None}
     run(exe, root / label, ranks, deck(n, (n, n // 2, n // 2), **settings))
     return read_output(root / label / "transfer.%05T.bp")
 
@@ -446,6 +447,31 @@ def main():
                 data["theory_interaction_ratio"].sum(axis=-1), n**3
             )
         print("PASS strain to propagation ratio follows the elongation", flush=True)
+
+        # The default floor scales with the field and exceeds the roundoff that is left
+        # if only the vanishing mean passes the guide filter.
+        noise = np.random.default_rng(1).normal(size=(3, *shape))
+        noise -= noise.mean(axis=(1, 2, 3), keepdims=True)
+        for amplitude in (1.0, 1e-14):
+            attrs, data = analyze(
+                args.executable,
+                root,
+                f"floor_{amplitude}",
+                (ones, u, amplitude * noise, ones, None),
+                args.ranks,
+                mhd_theory_only="true",
+                mhd_theory_geometry="false",
+                mhd_theory_octaves="1,8",
+                mhd_theory_pair_separations="",
+                mhd_theory_field_floor=None,
+            )
+            rms = amplitude * np.sqrt(np.mean(np.sum(noise**2, axis=0)))
+            ratio = 1e-6 if args.single else 1e-12
+            close(attrs["mhd_theory_field_floor"] / rms / ratio, 1, tol)
+            mach = moments(attrs, data, "octave_mach", "mach_moments")
+            weak = mach["count"][..., -2]
+            np.testing.assert_array_equal(weak, [[n**3, n**3], [0, 0]])
+        print("PASS relative field floor", flush=True)
 
         fold = np.array([np.zeros(shape), np.sin(2 * x), np.zeros(shape)])
         fields = (rho, u, fold, pressure, None)

@@ -1113,7 +1113,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
   if (triads.elsasser)
     out.descriptions["mhd_elsasser_mediator_terms"] =
         "cascade uses u_P minus polarity*b_P; coupling uses b_P";
-  const SnapshotOptions snapshot(input, out, transfers_enabled);
+  SnapshotOptions snapshot(input, out, transfers_enabled);
   PARTHENON_REQUIRE_THROWS(snapshot.receivers.empty() || pairs.Selected("UU") ||
                                pairs.Selected("BUT") || pairs.Selected("BUPbb") ||
                                pairs.Selected("PU"),
@@ -1164,6 +1164,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
     AnalysisFields fields(ops, out, rho, velocity, magnetic, pressure, acceleration,
                           density_fraction, longitudinal_fraction, !setup,
                           overwrite_input);
+    if (snapshot.enabled) snapshot.SetFieldFloor(ops, fields.magnetic, out);
     // Keep only the spectra that the next step uses. Others are computed again if a
     // later step needs them, because a few FFTs cost less than the memory.
     const auto release = [&](bool pairs_left, bool triads_left) {

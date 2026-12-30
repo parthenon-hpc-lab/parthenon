@@ -11,6 +11,7 @@
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <type_traits>
 
 #include "analysis_options.hpp"
 #include "mhd_local_spectra.hpp"
@@ -1374,10 +1375,13 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
   bins = input.GetOrAddInteger(theory_block, "log_bins", 24);
   log_min = input.GetOrAddReal(theory_block, "log_min", -4);
   log_max = input.GetOrAddReal(theory_block, "log_max", 2);
-  field_floor = input.GetOrAddReal(theory_block, "field_floor", 1e-12);
+  // A filtered field that should vanish keeps the roundoff of the FFTs.
+  relative_field_floor = input.GetOrAddReal(
+      theory_block, "field_floor", std::is_same_v<parthenon::Real, float> ? 1e-6 : 1e-12,
+      "Magnetic field in units of the RMS field below which it has no direction");
   PARTHENON_REQUIRE_THROWS(bins > 0 && bins <= 128 && std::isfinite(log_min) &&
                                std::isfinite(log_max) && log_min < log_max &&
-                               std::isfinite(field_floor) && field_floor > 0,
+                               relative_field_floor > 0 && relative_field_floor < 1,
                            "Invalid MHD theory logarithmic histogram settings");
   if (Enabled(input, joint_block))
     joint_pairs =
@@ -1473,6 +1477,25 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
   Describe(out);
 }
 
+void SnapshotOptions::SetFieldFloor(const SpectralOperators &ops, const Field &magnetic,
+                                    MhdDiagnostics &out) {
+  double power = 0;
+  const auto n = ops.nr;
+  if (magnetic.extent(0) > 0)
+    Kokkos::parallel_reduce(
+        "MHD magnetic field scale", Policy(0, n),
+        KOKKOS_LAMBDA(std::size_t i, double &sum) {
+          const auto b = Read(magnetic, i, n);
+          sum += Dot(b, b);
+        },
+        power);
+  Sum(&power, 1);
+  const auto &grid = ops.geometry.grid;
+  field_floor =
+      relative_field_floor * std::sqrt(power / (double(grid.nx1) * grid.nx2 * grid.nx3));
+  out.statistics["theory_field_floor"] = field_floor;
+}
+
 double SnapshotOptions::OctaveForShell(int shell, const MhdDiagnostics &out) const {
   if (out.edges[shell] > 0) return out.edges[shell];
   if (out.edges[shell + 1] > 0) return out.edges[shell + 1] / 2;
@@ -1497,7 +1520,7 @@ void SnapshotOptions::Describe(MhdDiagnostics &out) const {
     out.descriptions[root + "joint_axes"] = "pair,first bin,second bin,weight";
   }
   out.coordinates[root + "octave_lower_mode"] = octaves;
-  out.statistics["theory_field_floor"] = field_floor;
+  out.statistics["theory_relative_field_floor"] = relative_field_floor;
   if (out.IsHydro()) {
     out.descriptions[root + "filters"] = "Fourier octaves [k,2k)";
     out.descriptions[root + "normalization"] =

@@ -34,6 +34,9 @@ struct SnapshotOptions {
   SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostics &out,
                   bool transfers_enabled);
   void Describe(MhdDiagnostics &out) const;
+  // Convert the relative field floor with the RMS of the analyzed magnetic field
+  void SetFieldFloor(const SpectralOperators &ops, const Field &magnetic,
+                     MhdDiagnostics &out);
   double OctaveForShell(int shell, const MhdDiagnostics &out) const;
 
   // Units that work on the spectra of the fields
@@ -49,7 +52,9 @@ struct SnapshotOptions {
   bool donor_scale = false;
   double mean_frame_min_ratio = 0;
   int bins = 0;
-  double log_min = 0, log_max = 0, field_floor = 0;
+  double log_min = 0, log_max = 0;
+  double relative_field_floor = 0; // in units of the RMS magnetic field
+  double field_floor = 0;          // in units of the magnetic field
   std::vector<double> octaves, guide_ratios;
   std::vector<std::pair<SnapshotQuantity, SnapshotQuantity>> joint_pairs;
   std::vector<int> local_windows;

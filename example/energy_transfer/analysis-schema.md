@@ -16,7 +16,7 @@ alone do not request diagnostics.
 | `<analysis/output>` | `file`, `iteration`, `progress_interval`, `checkpoint_interval`, and `resume`. |
 | `<analysis/low_pass>` | `resolution`, `cutoff` in box modes, `file`, and `only`. The cutoff defaults to half of the coarse resolution. |
 | `<analysis/legacy>` | The existing `compute_*` switches for legacy transfer matrices, spectra, and direct fluxes. |
-| `<theory>` | `formulation` (`compressible`, `frozen_density`, or `incompressible`), `density_fraction`, `longitudinal_fraction`, `project_magnetic`, `binning`, `num_shells`, `log_shells_per_octave`, `shell_stride`, `include_mean`, `include_overflow`, `log_bins`, `log_min`, `log_max`, and `field_floor`. Hydro uses the compressible formulation. |
+| `<theory>` | `formulation` (`compressible`, `frozen_density`, or `incompressible`), `density_fraction`, `longitudinal_fraction`, `project_magnetic`, `binning`, `num_shells`, `log_shells_per_octave`, `shell_stride`, `include_mean`, `include_overflow`, `log_bins`, `log_min`, `log_max`, and [`field_floor`](#weak-magnetic-fields). Hydro uses the compressible formulation. |
 | `<theory/transfers>` | `terms`, `elsasser`, `dissipation`, `legacy_split`, `pressure_donors`, and `inverse_density`. Use `enabled = true` to compute shell matrices, rates, and fluxes with the defaults. [Selection of terms](#selection-of-terms) |
 | `<theory/mediators>` | `shells`, `donors`, `terms`, and `elsasser`. The shell selections take indices or `all`. `terms` works as for the transfers, without `PU` and `FU`. |
 | `<theory/conditioned_work>` | `receivers`, `donors`, `mediators`, and `donor_scale`. This unit uses the transfer operators and requires `<theory/transfers>`. |
@@ -70,6 +70,17 @@ terms = incompressible
 - The selection of terms does not change the fields. Use `formulation` for a constant
   density or solenoidal fields.
 - The time difference budget of `theory_report.py` needs all ideal terms of an energy.
+
+### Weak magnetic fields
+
+A magnetic field at or below `field_floor` times the RMS field has no direction and no
+Alfvén speed for the Mach numbers, plasma beta, field-line geometry, pairs, and local
+spectra. The RMS is that of the analyzed field, including its mean. The floor has to
+exceed roundoff: with zero net flux, a filtered field vanishes if only the mean mode
+passes the filter. The default is `1e-12` in double and `1e-6` in single precision. Use
+`1e-6` also for single-precision snapshots in a double-precision build. The output holds
+the relative value as `theory_relative_field_floor` and the value in units of the
+magnetic field as `theory_field_floor`.
 
 ## Grouped output
 

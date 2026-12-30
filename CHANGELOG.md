@@ -21,6 +21,7 @@
 - Group energy-transfer inputs and BP5 diagnostics by analysis unit. Existing flat decks and BP5 exports have compatibility readers.
 - Reduce the FFTs and the memory of the shell transfers in the energy-transfer example by about a factor of three. Runs with only `<theory/mediators>` no longer write dissipation rates.
 - Reuse the input buffers of the energy-transfer example for all fields.
+- Interpret `field_floor` of the energy-transfer example relative to the RMS magnetic field, with a default that depends on the precision. Before, single-precision roundoff could pass as a valid guide field.
 - Measure the critical balance ratio of the energy-transfer example from band-filtered rates instead of pair separations.
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
 - [[PR 1481]](https://github.com/parthenon-hpc-lab/parthenon/pull/1481) Show warning for non standard compliant characters field labels and support internal replacement on output

@@ -27,10 +27,11 @@ python example/energy_transfer/test_snapshot_diagnostics.py "$gpu" --ranks 2 --s
 ## Validity of the mean-field frame
 
 `mean_frame = true` writes the spectrum only if `|<B>|/B_rms` reaches
-`mean_frame_min_ratio` (default 0.01) and the mean exceeds `field_floor`.
+`mean_frame_min_ratio` (default 0.01) and the mean exceeds `field_floor`
+times the RMS field.
 The ratio is always stored as `theory_mean_field_ratio` when the state moments
 or the mean-field frame are requested, and `mean_frame_available` holds the
-decision. The absolute floor alone accepts zero-net-flux data: sampling every
+decision. The floor alone accepts zero-net-flux data: sampling every
 fourth cell of the reference snapshot leaves a mean of `6e-5` times the RMS
-field, which is far above the default floor of `1e-12` but does not define
-a physical direction.
+field, which is far above the default floor but does not define a physical
+direction.
