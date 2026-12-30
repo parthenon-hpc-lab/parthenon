@@ -15,6 +15,7 @@
 #include "analysis_options.hpp"
 #include "mhd_local_spectra.hpp"
 #include "parameter_input.hpp"
+#include "utils/instrument.hpp"
 
 namespace energy_transfer {
 namespace {
@@ -258,6 +259,7 @@ Values Work(AnalysisCheckpoint &checkpoint, const std::string &key,
             const std::string &phase, Compute compute) {
   if (const auto *saved = checkpoint.FindRestored(key)) return *saved;
   checkpoint.Report(phase, true);
+  PARTHENON_INSTRUMENT_REGION(key)
   auto values = compute();
   checkpoint.Save(key, values);
   return values;
@@ -1856,6 +1858,7 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
     if (saved) data = *saved;
     if (need_geometry) {
       checkpoint.Report("Computing magnetic geometry and acceleration fields", true);
+      PARTHENON_INSTRUMENT_REGION("theory/geometry")
       geometry = std::make_unique<Geometry>(ops, fields, LogBins(options),
                                             saved ? nullptr : &data);
     }
@@ -1954,6 +1957,7 @@ MachConditioning::MachConditioning(const SpectralOperators &ops,
 }
 
 void MachConditioning::Prepare(int donor) {
+  PARTHENON_INSTRUMENT
   active_ = std::binary_search(options_.donors.begin(), options_.donors.end(), donor);
   use_donor_scale_ = active_ && options_.donor_scale;
   if (use_donor_scale_) {
@@ -1971,6 +1975,7 @@ void MachConditioning::Prepare(int donor) {
 void MachConditioning::Record(Values &columns, const std::string &term,
                               const Field &rhs) const {
   if (!active_) return;
+  PARTHENON_INSTRUMENT
   const auto n = ops_.nr;
   const int nb = options_.bins + 4;
   const auto rho = fields_.rho;

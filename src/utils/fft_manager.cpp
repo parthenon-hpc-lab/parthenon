@@ -24,6 +24,7 @@
 #include "heffte.h"
 #include "mesh/mesh.hpp"
 #include "utils/error_checking.hpp"
+#include "utils/instrument.hpp"
 
 namespace parthenon {
 
@@ -102,6 +103,7 @@ FFTManager::FFTManager(int local_side, int max_batch)
 // Forward / Backward
 // -----------------------------
 void FFTManager::Forward(const Real *input, Kokkos::complex<Real> *output) {
+  PARTHENON_INSTRUMENT
   impl_->fft_plan.forward(
       // We have the interface use Kokkos:complex so that complex arithmetic in Kokkos
       // kernels is possible,
@@ -123,6 +125,7 @@ void FFTManager::ForwardBatch(int batch, const Real *input,
 }
 
 void FFTManager::Backward(const Kokkos::complex<Real> *input, Real *output) {
+  PARTHENON_INSTRUMENT
   impl_->fft_plan.backward(reinterpret_cast<const std::complex<Real> *>(input), output,
                            impl_->workspace_.data(), heffte::scale::none);
 }

@@ -1,0 +1,94 @@
+<!-- This file was made in part with generative AI. -->
+
+# Performance and profiling
+
+## Profile a run
+
+The units of the analysis, the transfer operators, the FFTs, and the input and
+output are [Kokkos profiling regions](../../../doc/sphinx/src/instrumentation.rst).
+Load a [Kokkos tool](https://github.com/kokkos/kokkos-tools) to measure them:
+
+```bash
+KOKKOS_TOOLS_LIBS=/path/to/libkp_space_time_stack.so energy-transfer -i input
+```
+
+The tool fences the device at the region boundaries. This also makes the times of the
+heFFTe calls correct, which otherwise return before the GPU has finished. With several
+ranks, write the output of each rank to its own file. Without a tool, the exported
+`theory_setup_seconds`, `theory_transfer_seconds`, and `theory_mediator_seconds`
+give the totals.
+
+The cost of the transfers is proportional to the number of donor shells, so few
+shells (`log_shells_per_octave = 1`) are sufficient for a profile.
+
+## Set up runs with several GPUs
+
+- **MPI transport.** Without InfiniBand devices, Open MPI selects the `ob1` layer, which
+  was 10 times slower for messages between GPUs on one node. Set
+  `OMPI_MCA_pml=ucx`, and compare both when moving to a new system.
+- **Meshblocks.** The meshblocks define the real-space box of each rank.
+  With two ranks, `FFTManager` splits Fourier space in z. Use slabs in y for the
+  meshblocks, e.g., `nx1 = 512`, `nx2 = 256`, `nx3 = 512` for a `512³` grid. Each FFT
+  then exchanges its data once. Slabs in z need two exchanges, and a split in x two or
+  three. Other rank counts were not measured.
+
+## Measurements
+
+Snapshot 00020 (`512³`, MHD, double precision input), default `<theory/transfers>` on
+A100 80 GB GPUs that are connected by PCIe, with cuFFT, `p2p_plined`, and
+GPU-aware MPI through UCX. `256³` is the same snapshot with `stride = 2`.
+Transfer time per donor shell:
+
+| Grid | Precision | GPUs, slabs | Time per donor | One FFT | Share of FFTs |
+|---|---|---|---|---|---|
+| `256³` | double | 1 | 0.74 s | 2.3 ms | 82 % |
+| `256³` | double | 2, y | 0.83 s | 2.9 ms | 91 % |
+| `256³` | double | 2, z | 1.28 s | 4.6 ms | 94 % |
+| `256³` | double | 2, x | 1.83 s | 6.7 ms | 96 % |
+| `256³` | double | 2, y, `ob1` | 8.9 s | 33 ms | 99 % |
+| `512³` | double | 1 | does not fit | 10.1 ms | |
+| `512³` | double | 2, y | 5.2 s | 17.8 ms | 90 % |
+| `512³` | double | 2, z | 8.5 s | 30 ms | |
+| `512³` | single | 1 | 2.3 s | 6.3 ms | 74 % |
+| `512³` | single | 2, y | 3.0 s | 10.2 ms | 90 % |
+
+The FFT times of the `512³` double precision rows with one GPU and with z slabs are from
+the heFFTe benchmark `speed3d_r2c`. Its results agree with the application where both
+were measured. The share of the FFTs refers to setup and transfers without input.
+
+- **FFTs dominate, and two GPUs are slower than one.** In a `512³` FFT on two GPUs,
+  12 of 18 ms are spent waiting for messages. Each GPU sends 269 MB, i.e., about
+  23 GB/s, which is close to the limit of PCIe 4.0. For the transfers, the second GPU
+  only helps if the memory of one is not sufficient. Faster links between the GPUs should change this.
+- **heFFTe options hardly matter once the layout is right.** Pencils or slabs,
+  `alltoall`, `alltoallv`, and point-to-point messages are within 2 %. Contiguous
+  transforms (`use_reorder`) are 10 % slower on two GPUs and twice as slow on one.
+  Staging through the host is 6 times slower.
+- **Each donor needs 265 FFTs.** The standard terms use 125, the Elsässer terms 96, the
+  legacy split 36, and the filters 8. Many are redundant. The Elsässer
+  terms are linear combinations of transfers between `u`, `B/sqrt(rho)`, `W`, and `B`.
+  The gradients of the donor are computed again for each term. The conservative terms
+  return to real space only to be transformed again for the contraction. Sharing the
+  gradients should save more than half of the FFTs (estimate from the code).
+- **Memory.** The transfers at `512³` need about 88 GB in double precision (twice the
+  44 GB measured in single precision).
+
+The snapshot diagnostics for three octaves, two pair separations, and windows of 32 cells
+(time and share of the FFTs, two GPUs with slabs in y):
+
+| Unit | `256³`, double, 1 GPU | `256³`, double, 2 GPUs | `512³`, single, 1 GPU | `512³`, double, 2 GPUs |
+|---|---|---|---|---|
+| Local spectra | 6.3 s, 91 % | 3.2 s, 84 % | 43.3 s, 91 % | 25.5 s, 86 % |
+| Pairs | 6.7 s, 36 % | 5.4 s, 58 % | 36.6 s, 18 % | 34.9 s, 57 % |
+| Octaves | 1.0 s, 51 % | 0.9 s, 71 % | 4.7 s, 25 % | 5.7 s, 67 % |
+
+The local spectra are local to each rank, and their time halves with the second GPU.
+They transform each component of each window separately, i.e., 36864 FFTs of size `32³`
+at `256³`. `FFTManager::ForwardBatch` calls the plan once per transform to avoid a wrong
+stride in the batched heFFTe path. One transform takes 0.16 ms through heFFTe. With
+a batched 3D cuFFT plan the same number of transforms took 0.04 s instead of 5.7 s in a
+separate test, which contains only the transforms.
+On one GPU, the kernel with the increments dominates the pairs.
+
+The input took 5 to 6 s in all cases with a warm file cache. The host buffers are
+allocated and initialized again for each field, which alone takes 2.8 s in a separate test.

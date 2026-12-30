@@ -10,6 +10,7 @@
 #include "mhd_diagnostics.hpp"
 #include "utils/error_checking.hpp"
 #include "utils/fft_manager.hpp"
+#include "utils/instrument.hpp"
 
 namespace energy_transfer {
 
@@ -101,6 +102,7 @@ class SpectralOperators {
 
   void Filter(const FourierField &original, const Field &filtered,
               const FourierField &filtered_ft, double low, double high) const {
+    PARTHENON_INSTRUMENT
     const auto n = nf;
     const auto grid = geometry;
     for (std::size_t c = 0; c < filtered.extent(0) / nr; ++c) {
@@ -127,6 +129,7 @@ class SpectralOperators {
   }
 
   void Gradient(const Field &source, const Field &target) const {
+    PARTHENON_INSTRUMENT
     Forward(source.data(), spectrum.data());
     for (int d = 0; d < 3; ++d) {
       Derivative(spectrum.data(), d, target.data() + d * nr);
@@ -134,6 +137,7 @@ class SpectralOperators {
   }
 
   void Divergence(const FourierField &source, const Field &target) const {
+    PARTHENON_INSTRUMENT
     const auto grid = geometry;
     const auto n = nf;
     const auto factor = scale;

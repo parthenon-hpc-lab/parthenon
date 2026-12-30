@@ -81,6 +81,7 @@ The largest required normalized residual on the native cases was
 | Mach-conditioned work and decomposition across mediators | Manufactured CPU/CUDA, including restart, and common-cutoff CUDA at 64³ and 128³ | [Theory work and mediator closure](theory-work.md) |
 | Local guide estimators, alignment, polarity, and magnetic geometry | Manufactured CPU/CUDA and common-cutoff CUDA at 64³ and 128³ | [Theory guide-field checks](theory-guide.md) |
 | Windowed local parallel/perpendicular fluctuation spectra, mean-power closure, and restart | Manufactured rotating folds, zero field and uniform oblique field, plus the 128³ low-pass reference on CUDA | [Local spectrum](local-spectrum.md) |
+| Profiling regions, cost of the units, and setup of runs with several GPUs | Snapshot 00020 at `512³` and `256³` on one and two A100 GPUs | [Performance](performance.md) |
 | CPU/GPU agreement and native resource use | CPU/CUDA on restricted grids, CUDA on the native grid | [CPU/GPU agreement](cpu-gpu.md) |
 | Recovery of pair transfers from mediator sums | Manufactured and restricted inputs with complete mediator coverage | [Mediator sums](mediators.md) |
 | Isolated inverse-density contributions in tension and pressure | Manufactured and projected restricted inputs | [Inverse-density coefficient](inverse-density.md) |

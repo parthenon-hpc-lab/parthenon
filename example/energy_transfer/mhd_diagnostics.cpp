@@ -23,12 +23,14 @@
 #include "parameter_input.hpp"
 #include "utils/error_checking.hpp"
 #include "utils/fft_manager.hpp"
+#include "utils/instrument.hpp"
 
 namespace energy_transfer {
 
 void SpectralOperators::Transport(const Field &v, const Field &x,
                                   const FourierField &x_ft, const Field &rhs,
                                   Real j_coeff, Real d_coeff) const {
+  PARTHENON_INSTRUMENT
   const auto n = nr;
   const auto grid = geometry;
   const auto factor = scale * d_coeff;
@@ -137,6 +139,7 @@ class ShellProducts {
 
   ShellValues Contract(const FourierField &rhs, int components, const FourierField &a,
                        const FourierField &b) const {
+    PARTHENON_INSTRUMENT
     const auto n = ops.nf;
     const auto grid = ops.geometry;
     const auto cache = partial;
@@ -204,6 +207,7 @@ void AddColumn(Columns &columns, const std::string &name,
 }
 
 void ReduceColumns(Columns &columns) {
+  PARTHENON_INSTRUMENT
   // All ranks build the same ordered set of columns. Reduce one packed buffer
   // per work unit so it can be checkpointed before computing the next donor.
   std::vector<double> packed;
@@ -415,6 +419,7 @@ class TransferAnalysis {
   void InitializeFields(const Field &rho, const Field &velocity, const Field &magnetic,
                         const Field &pressure, double density_fraction,
                         Real longitudinal_fraction, bool record_statistics) {
+    PARTHENON_INSTRUMENT
     ops.Forward(velocity.data(), velocity_ft.data(), 3);
     const bool has_magnetic_field = !out.IsHydro();
     if (has_magnetic_field) ops.Forward(magnetic.data(), magnetic_ft.data(), 3);
@@ -484,6 +489,7 @@ class TransferAnalysis {
   }
 
   void ExportEnergies() {
+    PARTHENON_INSTRUMENT
     const auto w = products.Contract(weighted_ft, 3, weighted_ft, magnetic_ft);
     AddEnergies(out, "mhd_energy_u", w[0], 0.5);
     AddEnergies(out, "mhd_energy_internal",
@@ -535,6 +541,7 @@ class TransferAnalysis {
   // coefficients are always stored, because they turn a measured energy loss into
   // an effective viscosity or resistivity.
   void ExportExplicitTerms(double nu, double eta, const Field &psi) {
+    PARTHENON_INSTRUMENT
     const auto nr = ops.nr, nf = ops.nf;
     const auto grid = ops.geometry;
     const auto scale = ops.scale;
@@ -599,6 +606,7 @@ class TransferAnalysis {
   }
 
   void BindDonor(int q) const {
+    PARTHENON_INSTRUMENT
     Filter(weighted_ft, wq, q);
     if (!out.IsHydro()) Filter(magnetic_ft, bq, q);
     Filter(thermal_ft, sq, q);
@@ -608,6 +616,7 @@ class TransferAnalysis {
   void Standard(int q, Columns &mat, const Field &advecting, const Field &tension,
                 const Field &magnetic_mediator, const Field &thermal_mediator,
                 bool complete, MachConditioning *conditioning = nullptr) {
+    PARTHENON_INSTRUMENT
     const auto nr = ops.nr;
     const auto rhs = vector_rhs, work = scalar_work, r = radius;
     const auto kinetic = [&](const std::string &name, const std::string &sign_term = {}) {
@@ -694,6 +703,7 @@ class TransferAnalysis {
 
   void Elsasser(Columns &mat, const Field &advecting, const Field &tension,
                 bool complete = true) {
+    PARTHENON_INSTRUMENT
     const auto nr = ops.nr, nf = ops.nf;
     const auto W = wq.real, B = bq.real;
     const auto W_ft = wq.ft, B_ft = bq.ft;
@@ -757,6 +767,7 @@ class TransferAnalysis {
 
   void Mediators(AnalysisCheckpoint &checkpoint, bool elsasser,
                  const SnapshotOptions &options, MachConditioning *conditioning) {
+    PARTHENON_INSTRUMENT
     checkpoint.Report("Computing MHD mediator transfers", true);
     const auto &p_indices = out.mediators;
     const auto &q_indices = out.mediator_donors;
@@ -814,6 +825,7 @@ class TransferAnalysis {
   void ProductRule(Columns &mat, const std::string &name, const ShellField &field,
                    const Field &mediator, const Field &dilation,
                    const FourierField &target, Real adv, Real compression) const {
+    PARTHENON_INSTRUMENT
     const auto nr = ops.nr;
     const auto x = field.real, rhs = vector_rhs;
     Kokkos::parallel_for(
@@ -824,6 +836,7 @@ class TransferAnalysis {
   }
 
   void InverseDensityTransfers(Columns &mat) const {
+    PARTHENON_INSTRUMENT
     const auto reference = reference_inverse_density;
     const auto nr = ops.nr;
     const auto rhs = vector_rhs, work = scalar_work, s_rhs = scalar_rhs;
@@ -954,6 +967,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
                           const Field &psi, const std::vector<double> &edges, Real length,
                           Real gamma, AnalysisCheckpoint &checkpoint,
                           bool transfers_enabled, bool mediators_enabled) {
+  PARTHENON_INSTRUMENT
   Kokkos::Timer timer;
   MhdDiagnostics out;
   out.formulation = input.GetOrAddString(
@@ -1122,6 +1136,7 @@ MhdDiagnostics AnalyzeMhd(parthenon::ParameterInput &input, parthenon::FFTManage
       const auto key = "mhd/donor/" + std::to_string(q);
       if (checkpoint.FindRestored(key)) continue;
       checkpoint.Report("MHD donor " + std::to_string(q + 1) + "/" + std::to_string(n));
+      PARTHENON_INSTRUMENT_REGION("Donor column")
       Columns columns;
       analysis.BindDonor(q);
       if (conditioning) conditioning->Prepare(q);
@@ -1156,6 +1171,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
                   const Field &pressure, const Field &acceleration, double length,
                   double gamma, double time, const SnapshotIdentity &identity,
                   const std::string &signature, AnalysisCheckpoint &checkpoint) {
+  PARTHENON_INSTRUMENT
   SpectralOperators ops(fft, length);
   const auto grid = ops.geometry;
   const auto nx = grid.grid.nx1;

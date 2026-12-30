@@ -19,6 +19,7 @@
 #include "mhd_diagnostics.hpp"
 #include <parthenon/driver.hpp>
 #include <utils/calc_spectrum.hpp>
+#include <utils/instrument.hpp>
 
 using namespace parthenon::driver::prelude;
 using energy_transfer::AnalysisCheckpoint;
@@ -134,6 +135,7 @@ template <typename InputReal>
 static void CopyInputField(std::vector<InputReal> &buffer,
                            parthenon::ParArray1D<Real> dest, std::size_t offset,
                            std::size_t dest_size, const InputSampling &map) {
+  PARTHENON_INSTRUMENT
   auto host_view = Kokkos::View<InputReal *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
       buffer.data(), buffer.size());
   const bool direct = map.stride == 1 && map.pad == 1;
@@ -176,6 +178,7 @@ static void CopyInputField(std::vector<InputReal> &buffer,
 // between both signs, which retains the source values.
 static void PadSpectrally(parthenon::FFTManager *fft_mgr,
                           const parthenon::ParArray1D<Real> &fields, int pad) {
+  PARTHENON_INSTRUMENT
   const auto nr = fft_mgr->size_real_space_box();
   const auto nf = fft_mgr->size_fourier_space_box();
   const auto grid = fft_mgr->GetKernelHelper();
@@ -344,6 +347,7 @@ static void CrossScaleFlux(parthenon::FFTManager *fft_mgr,
                            parthenon::HostArray2D<TransferReal> &flux,
                            AnalysisCheckpoint &checkpoint, const std::string &name) {
   checkpoint.Report("Computing " + name, true);
+  PARTHENON_INSTRUMENT
   const auto nr = fft_mgr->size_real_space_box();
   const auto nf = fft_mgr->size_fourier_space_box();
   parthenon::ParArray1D<Real> low("flux_low", 3 * nr);
@@ -400,6 +404,7 @@ static void CrossScaleFlux(parthenon::FFTManager *fft_mgr,
 // ============================================================================
 parthenon::DriverStatus EnergyTransferDriver::Execute() {
   PreExecute();
+  PARTHENON_INSTRUMENT
 
   // --- Configuration ---
   const bool legacy = Enabled(*pinput, legacy_block);
@@ -627,6 +632,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     source_shape[d] = mesh_shape[d] / pad * input_stride;
   }
   if (read_from_file) {
+    PARTHENON_INSTRUMENT_REGION("Read input file")
     PARTHENON_REQUIRE_THROWS(
         input_file.size() >= 3 && input_file.substr(input_file.size() - 3) == ".bp",
         "input_file must be an ADIOS2/bp5 file (ending in .bp), got: " + input_file);
@@ -736,7 +742,10 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
         validate_shape(name, var.Shape());
         std::vector<InputReal> buffer(source_points);
         var.SetSelection({start, count});
-        reader.Get(var, buffer.data(), adios2::Mode::Sync);
+        {
+          PARTHENON_INSTRUMENT_REGION("Read input selection")
+          reader.Get(var, buffer.data(), adios2::Mode::Sync);
+        }
         CopyInputField(buffer, dest, offset, fft_size_inbox, sampling);
       };
 
@@ -1154,6 +1163,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
     checkpoint.Report("Legacy donor " + std::to_string(q + 1) + "/" +
                       std::to_string(n_shells));
+    PARTHENON_INSTRUMENT_REGION("Legacy donor column")
 
     // Shell-filter W_Q
     if (compute_UU || compute_UBTb || compute_UBPbb) {
@@ -1608,6 +1618,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       return false;
     }
     checkpoint.Report("Computing " + field + " spectrum", true);
+    PARTHENON_INSTRUMENT_REGION("Legacy spectrum")
     auto reduced = parthenon::utils::fft::CalcSpectrum(pmesh, data, components);
     AnalysisCheckpoint::Values unit;
     if (write_output) {

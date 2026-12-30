@@ -30,6 +30,7 @@
 #include "parameter_input.hpp"
 #include "provenance.hpp"
 #include "utils/error_checking.hpp"
+#include "utils/instrument.hpp"
 
 namespace energy_transfer {
 namespace {
@@ -340,6 +341,7 @@ void AnalysisCheckpoint::Save(const std::string &unit, Values values) {
 
 void AnalysisCheckpoint::FlushOnRoot() try {
   if (!dirty_) return;
+  PARTHENON_INSTRUMENT
   const auto next = checkpoint_.string() + ".tmp";
   std::ofstream out;
   out.exceptions(std::ios::failbit | std::ios::badbit);
@@ -389,6 +391,7 @@ void AnalysisCheckpoint::Report(const std::string &message, bool phase) {
 
 void AnalysisCheckpoint::Publish(
     const std::function<void(const std::string &, const std::string &)> &write) {
+  PARTHENON_INSTRUMENT
   OnRoot([&] {
     FlushOnRoot();
     Report("Writing BP5 output " + output_.string(), true);

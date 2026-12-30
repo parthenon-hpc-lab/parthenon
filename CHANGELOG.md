@@ -14,6 +14,7 @@
 - Add compressive and solenoidal spectra, density spectra, and a decomposition into linear MHD modes to the energy-transfer example.
 - Add vorticity, current, and kinetic helicity spectra, integral and Taylor lengths, and Reynolds numbers to the energy-transfer example.
 - Add structure functions up to a given order and distributions of the increments to the pair statistics of the energy-transfer example.
+- Add profiling regions to `FFTManager` and the energy-transfer example.
 
 ### Changed (changing behavior/API/variables/...)
 - Group energy-transfer inputs and BP5 diagnostics by analysis unit. Existing flat decks and BP5 exports have compatibility readers.
@@ -26,6 +27,7 @@
 ### Fixed (not changing behavior/API/variables/...)
 - Fix a crash of the energy-transfer example with CUDA and the bins of modes on the edges of the mean-field frame.
 - Require a minimum ratio of mean and RMS magnetic field for the mean-field frame of the energy-transfer example.
+- Allow `PARTHENON_INSTRUMENT` macros outside of the `parthenon` namespace.
 - [[PR 1502]](https://github.com/parthenon-hpc-lab/parthenon/pull/1502) Make Toth & Roe internal prolongation divergence free for non-cubic cells and curvilinear coordinates
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Support coalesced communication with multiple comm lanes (e.g. multigrid with `do_coalesced_comms=true`), fix coalesced communication for partitions that don't communicate with every neighboring rank and for partitions on different grids
 - [[PR 1445]](https://github.com/parthenon-hpc-lab/parthenon/pull/1445) Fix ownership for self-bordering blocks

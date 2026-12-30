@@ -20,11 +20,13 @@
 #define __UNIQUE_INST_VAR2(x, y) x##y
 #define __UNIQUE_INST_VAR(x, y) __UNIQUE_INST_VAR2(x, y)
 #define PARTHENON_INSTRUMENT                                                             \
-  KokkosTimer __UNIQUE_INST_VAR(internal_inst, __LINE__)(__FILE__, __LINE__, __func__);
+  ::parthenon::KokkosTimer __UNIQUE_INST_VAR(internal_inst,                              \
+                                             __LINE__)(__FILE__, __LINE__, __func__);
 #define PARTHENON_INSTRUMENT_REGION(name)                                                \
-  KokkosTimer __UNIQUE_INST_VAR(internal_inst_reg, __LINE__)(name);
+  ::parthenon::KokkosTimer __UNIQUE_INST_VAR(internal_inst_reg, __LINE__)(name);
 #define PARTHENON_INSTRUMENT_REGION_PUSH                                                 \
-  Kokkos::Profiling::pushRegion(build_auto_label(__FILE__, __LINE__, __func__));
+  Kokkos::Profiling::pushRegion(                                                         \
+      ::parthenon::build_auto_label(__FILE__, __LINE__, __func__));
 #define PARTHENON_INSTRUMENT_REGION_POP Kokkos::Profiling::popRegion();
 #define PARTHENON_AUTO_LABEL parthenon::build_auto_label(__FILE__, __LINE__, __func__)
 
