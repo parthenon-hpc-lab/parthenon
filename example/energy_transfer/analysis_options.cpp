@@ -4,6 +4,8 @@
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
 
+// This file was made in part with generative AI.
+
 #include "analysis_options.hpp"
 
 #include <string>
@@ -109,12 +111,13 @@ void NormalizeAnalysisInput(parthenon::ParameterInput &input) {
 
   if (flat) {
     for (const auto &name : input.GetParameterNames(old_block)) {
-      if (name.starts_with("input_") && name != "input_stride")
+      if (name.starts_with("input_") && name != "input_stride" && name != "input_pad")
         Alias<std::string>(input, name, input_block, name.substr(6));
       if (name.starts_with("compute_")) Alias<bool>(input, name, legacy_block, name);
     }
   }
   Alias<int>(input, "input_stride", input_block, "stride");
+  Alias<int>(input, "input_pad", input_block, "pad");
   Alias<parthenon::Real>(input, "gamma", input_block, "gamma");
   Alias<std::string>(input, "mhd_snapshot_provenance", input_block, "provenance");
   Alias<std::string>(input, "output_file", output_block, "file");

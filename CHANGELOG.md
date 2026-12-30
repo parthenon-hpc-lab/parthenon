@@ -8,6 +8,7 @@
 
 - Add hydro spectral diagnostics and configurable joint snapshot histograms to the energy-transfer example.
 - Add angle-resolved pair statistics along diagonals and an estimate of the eddy shape in the local field frame to the energy-transfer example.
+- Add optional zero-padding of the input of the energy-transfer example to suppress aliasing of the products (`analysis/input/pad`).
 
 ### Changed (changing behavior/API/variables/...)
 - Group energy-transfer inputs and BP5 diagnostics by analysis unit. Existing flat decks and BP5 exports have compatibility readers.

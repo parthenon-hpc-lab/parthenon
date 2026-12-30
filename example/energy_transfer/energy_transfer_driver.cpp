@@ -1,3 +1,5 @@
+// This file was made in part with generative AI.
+
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -118,15 +120,25 @@ static std::vector<Scalar> BuildShellEdges(const std::string &binning, int num_s
   return edges;
 }
 
+// Relation between the source cells and this rank's box, in x, y, z order. The
+// analysis cell pad * i takes the source cell stride * i. With padding, the cells
+// in between start from zero and PadSpectrally fills them.
+struct InputSampling {
+  std::size_t stride, pad;
+  Kokkos::Array<std::size_t, 3> cells; // analysis cells of the local box
+  Kokkos::Array<std::size_t, 3> first; // first local cell with a source value
+  Kokkos::Array<std::size_t, 3> count; // extent of the source selection
+};
+
 template <typename InputReal>
-static void
-CopyInputField(std::vector<InputReal> &buffer, parthenon::ParArray1D<Real> dest,
-               std::size_t offset, std::size_t dest_size, std::size_t stride,
-               const adios2::Dims &count, std::size_t local_nx, std::size_t local_ny) {
+static void CopyInputField(std::vector<InputReal> &buffer,
+                           parthenon::ParArray1D<Real> dest, std::size_t offset,
+                           std::size_t dest_size, const InputSampling &map) {
   auto host_view = Kokkos::View<InputReal *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
       buffer.data(), buffer.size());
+  const bool direct = map.stride == 1 && map.pad == 1;
   if constexpr (std::is_same_v<InputReal, Real>) {
-    if (stride == 1) {
+    if (direct) {
       auto dest_sub =
           Kokkos::subview(dest, Kokkos::make_pair(offset, offset + dest_size));
       Kokkos::deep_copy(dest_sub, host_view);
@@ -135,21 +147,60 @@ CopyInputField(std::vector<InputReal> &buffer, parthenon::ParArray1D<Real> dest,
   }
   parthenon::ParArray1D<InputReal> staged("Input field staging", buffer.size());
   Kokkos::deep_copy(staged, host_view);
-  const auto input_nx = count[2];
-  const auto input_ny = count[1];
   parthenon::par_for(
       "SampleInputField", std::size_t(0), dest_size - 1,
       KOKKOS_LAMBDA(const std::size_t idx) {
         std::size_t source = idx;
-        if (stride > 1) {
-          const auto i = idx % local_nx;
-          const auto j = (idx / local_nx) % local_ny;
-          const auto k = idx / (local_nx * local_ny);
-          source = stride * ((k * input_ny + j) * input_nx + i);
+        if (!direct) {
+          const Kokkos::Array<std::size_t, 3> cell{idx % map.cells[0],
+                                                   (idx / map.cells[0]) % map.cells[1],
+                                                   idx / (map.cells[0] * map.cells[1])};
+          source = 0;
+          for (int d = 2; d >= 0; --d) {
+            const auto distance = cell[d] + map.pad - map.first[d];
+            if (distance % map.pad != 0) {
+              dest(offset + idx) = 0;
+              return;
+            }
+            source = source * map.count[d] + map.stride * (distance / map.pad - 1);
+          }
         }
         dest(offset + idx) = static_cast<Real>(staged(source));
       });
   Kokkos::fence();
+}
+
+// Trigonometric interpolation of fields that hold the source values at every pad-th
+// cell and zeros elsewhere. Their spectrum repeats the source spectrum, so it is
+// sufficient to keep the original modes. The source Nyquist modes are split evenly
+// between both signs, which retains the source values.
+static void PadSpectrally(parthenon::FFTManager *fft_mgr,
+                          const parthenon::ParArray1D<Real> &fields, int pad) {
+  const auto nr = fft_mgr->size_real_space_box();
+  const auto nf = fft_mgr->size_fourier_space_box();
+  const auto grid = fft_mgr->GetKernelHelper();
+  parthenon::ParArray1D<Kokkos::complex<Real>> spectrum("Padding spectrum", nf);
+  const auto &box = grid.fourier_box;
+  for (std::size_t c = 0; c < fields.extent(0) / nr; ++c) {
+    Kokkos::fence();
+    fft_mgr->Forward(fields.data() + c * nr, spectrum.data());
+    Kokkos::fence();
+    parthenon::par_for(
+        "Remove spectral replicas", box.low[2], box.high[2], box.low[1], box.high[1],
+        box.low[0], box.high[0], KOKKOS_LAMBDA(const int k, const int j, const int i) {
+          const auto mode = grid.Wavevector(k, j, i);
+          const int extent[]{grid.nx3, grid.nx2, grid.nx1};
+          Real weight = pad * pad * pad;
+          for (int d = 0; d < 3; ++d) {
+            const auto excess = 2 * Kokkos::abs(mode[d]) * pad - extent[d];
+            weight *= excess < 0 ? 1. : (excess == 0 ? 0.5 : 0.);
+          }
+          spectrum(grid.FourierFlatIndex(k, j, i)) *= weight;
+        });
+    Kokkos::fence();
+    fft_mgr->Backward(spectrum.data(), fields.data() + c * nr);
+    Kokkos::fence();
+  }
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -420,6 +471,13 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   PARTHENON_REQUIRE_THROWS(stride == 1 || read_from_file,
                            "analysis/input/stride requires input_file");
   const auto input_stride = static_cast<std::size_t>(stride);
+  const auto pad = pinput->GetOrAddInteger(
+      input_block, "pad", 1,
+      "Analyze on a mesh refined by this factor. Zero-pads the input spectra to "
+      "suppress aliasing of the products");
+  PARTHENON_REQUIRE_THROWS(pad > 0, "analysis/input/pad must be positive");
+  PARTHENON_REQUIRE_THROWS(pad == 1 || read_from_file,
+                           "analysis/input/pad requires an input file");
   const auto input_quantity_type =
       read_from_file ? pinput->GetOrAddString(input_block, "quantity_type", "primitive")
                      : std::string("primitive");
@@ -557,9 +615,12 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
   const adios2::Dims mesh_shape = {static_cast<std::size_t>(Nz),
                                    static_cast<std::size_t>(Ny),
                                    static_cast<std::size_t>(Nx)};
-  const adios2::Dims source_shape = {mesh_shape[0] * input_stride,
-                                     mesh_shape[1] * input_stride,
-                                     mesh_shape[2] * input_stride};
+  adios2::Dims source_shape(3);
+  for (int d = 0; d < 3; ++d) {
+    PARTHENON_REQUIRE_THROWS(mesh_shape[d] % pad == 0,
+                             "The mesh must be divisible by analysis/input/pad");
+    source_shape[d] = mesh_shape[d] / pad * input_stride;
+  }
   if (read_from_file) {
     PARTHENON_REQUIRE_THROWS(
         input_file.size() >= 3 && input_file.substr(input_file.size() - 3) == ".bp",
@@ -569,13 +630,19 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     // last retained cells in this rank's box, in z, y, x order.
     const auto &local_box = UniformGridHelper->local_mesh_box;
     adios2::Dims start(3), count(3);
+    InputSampling sampling{input_stride, static_cast<std::size_t>(pad)};
     for (int d = 0; d < 3; ++d) {
-      start[d] = input_stride * local_box.low[2 - d];
-      count[d] = input_stride * (local_box.size[2 - d] - 1) + 1;
+      const auto low = local_box.low[2 - d], high = local_box.high[2 - d];
+      const auto first = (low + pad - 1) / pad, last = high / pad;
+      PARTHENON_REQUIRE_THROWS(last >= first,
+                               "analysis/input/pad exceeds the FFT box of a rank");
+      start[d] = input_stride * first;
+      count[d] = input_stride * (last - first) + 1;
+      sampling.cells[2 - d] = local_box.size[2 - d];
+      sampling.first[2 - d] = first * pad - low;
+      sampling.count[2 - d] = count[d];
     }
     const auto source_points = count[0] * count[1] * count[2];
-    const auto local_nx = static_cast<std::size_t>(local_box.size[0]);
-    const auto local_ny = static_cast<std::size_t>(local_box.size[1]);
 
     adios2::ADIOS adios(MPI_COMM_WORLD);
     adios2::IO io = adios.DeclareIO("InputReader");
@@ -651,7 +718,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
           shape == source_shape,
           "ADIOS2 variable '" + name + "' dimensions [" + std::to_string(shape[0]) +
               ", " + std::to_string(shape[1]) + ", " + std::to_string(shape[2]) +
-              "] do not match mesh dimensions times input_stride [" +
+              "] do not match mesh dimensions times input_stride / pad [" +
               std::to_string(source_shape[0]) + ", " + std::to_string(source_shape[1]) +
               ", " + std::to_string(source_shape[2]) + "]");
     };
@@ -665,8 +732,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
         std::vector<InputReal> buffer(source_points);
         var.SetSelection({start, count});
         reader.Get(var, buffer.data(), adios2::Mode::Sync);
-        CopyInputField(buffer, dest, offset, fft_size_inbox, input_stride, count,
-                       local_nx, local_ny);
+        CopyInputField(buffer, dest, offset, fft_size_inbox, sampling);
       };
 
       if (auto var = io.InquireVariable<double>(name)) {
@@ -735,6 +801,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
       parthenon::par_for(
           "ConvertMomentumToVelocity", std::size_t(0), fft_size_inbox - 1,
           KOKKOS_LAMBDA(const std::size_t idx) {
+            if (pad > 1 && rho_flat(idx) == 0) return; // no source value yet
             const Real inv_rho = 1.0 / rho_flat(idx);
             for (int n = 0; n < 3; n++) {
               vel_flat(n * fft_size_inbox + idx) *= inv_rho;
@@ -747,6 +814,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
         parthenon::par_for(
             "ConvertTotalEnergyToPressure", std::size_t(0), fft_size_inbox - 1,
             KOKKOS_LAMBDA(const std::size_t idx) {
+              if (pad > 1 && rho_flat(idx) == 0) return;
               Real v2 = 0.0;
               Real b2 = 0.0;
               for (int n = 0; n < 3; n++) {
@@ -769,6 +837,21 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
 
     reader.EndStep();
     reader.Close();
+    if (pad > 1) {
+      checkpoint.Report("Zero-padding input spectra", true);
+      for (const auto &field : {rho_flat, vel_flat, mag_flat, pres_flat, acc_flat})
+        PadSpectrally(FFTMgr, field, pad);
+      Real min_rho;
+      Kokkos::parallel_reduce(
+          "Minimum padded density", fft_size_inbox,
+          KOKKOS_LAMBDA(const std::size_t idx, Real &value) {
+            value = Kokkos::min(value, rho_flat(idx));
+          },
+          Kokkos::Min<Real>(min_rho));
+      PARTHENON_REQUIRE_THROWS(min_rho > 0,
+                               "The density interpolated for analysis/input/pad is not "
+                               "positive. Use pad=1 for snapshots with strong shocks");
+    }
 
   } else {
     // Gather from existing Parthenon meshblock fields
@@ -1593,6 +1676,7 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
     if (read_from_file) {
       it.setAttribute("input_file", input_file);
       it.setAttribute("input_stride", stride);
+      it.setAttribute("input_pad", pad);
       it.setAttribute("input_shape", source_shape);
       it.setAttribute("analysis_shape", mesh_shape);
       if (std::isfinite(input_time)) it.setAttribute("input_time", input_time);

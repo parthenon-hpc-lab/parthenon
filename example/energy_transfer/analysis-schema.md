@@ -12,7 +12,7 @@ alone do not request diagnostics.
 
 | Block | Parameters |
 |---|---|
-| `<analysis/input>` | `physics` (`hydro` or `mhd`), `file`, `quantity_type` (`primitive` or `conserved`), `stride`, `gamma`, `read_acceleration`, `provenance`, and source variable mappings such as `variable_prefix`, `rho_field`, or `velocity_mesh`. |
+| `<analysis/input>` | `physics` (`hydro` or `mhd`), `file`, `quantity_type` (`primitive` or `conserved`), `stride`, `pad`, `gamma`, `read_acceleration`, `provenance`, and source variable mappings such as `variable_prefix`, `rho_field`, or `velocity_mesh`. |
 | `<analysis/output>` | `file`, `iteration`, `progress_interval`, `checkpoint_interval`, and `resume`. |
 | `<analysis/low_pass>` | `resolution`, `cutoff` in box modes, `file`, and `only`. The cutoff defaults to half of the coarse resolution. |
 | `<analysis/legacy>` | The existing `compute_*` switches for legacy transfer matrices, spectra, and direct fluxes. |

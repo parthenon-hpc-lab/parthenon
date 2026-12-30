@@ -459,6 +459,7 @@ def budget(attrs, data, previous, following):
     for name in (
         "analysis_shape",
         "input_stride",
+        "input_pad",
         "analysis_box_length_xyz",
         "input_low_pass_cutoff_mode",
         "mhd_shell_edges",

@@ -69,6 +69,12 @@ old and new settings. [Parameter reference](analysis-schema.md#input-blocks)
   shape multiplied by `s`. For conserved input, reconstruction follows
   sampling. This is the path used for the half-resolution comparison.
   [Stride verification](verification/stride-sampling.md)
+- Products of modes above one third of the grid size alias onto resolved
+  modes. `analysis/input/pad=2` reads a snapshot onto a mesh with twice its
+  resolution per dimension and interpolates the primitive fields by
+  zero-padding their spectra. This removes aliasing from quadratic products
+  and their contraction with a receiver. It needs eight times the memory.
+  [Size of the effect](verification/resolution-and-numerics.md#aliasing)
 - Fourier restriction runs on the input analysis grid and applies an
   exclusive radial cutoff to reconstructed primitive fields. It shifts
   the filtered fields to the coarse cell centers and samples them at the
