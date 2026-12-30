@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# This file was made in part with generative AI.
 """Verify compact MHD theory products and plot their measured scale ranges."""
 
 import argparse
@@ -38,6 +39,19 @@ def conditional_pdf(attrs, data, pair, weight="volume_cells"):
     bins = edges.size - 1
     counts = data[D + "state_joint"][index, :bins, :bins, column]
     return edges, divide(counts, counts.sum(axis=1, keepdims=True) * np.diff(edges))
+
+
+def histogram_quantiles(edges, counts, levels=(0.25, 0.5, 0.75)):
+    """Quantiles from log10 bins, where counts end with underflow and overflow."""
+    result = []
+    for row in counts.reshape(-1, counts.shape[-1]):
+        cdf = np.cumsum([row[-2], *row[:-2]])
+        target = np.asarray(levels) * row.sum()
+        inside = 10.0 ** np.interp(target, cdf, edges)
+        inside[target < cdf[0]] = 0
+        inside[target > cdf[-1]] = np.inf
+        result.append(inside)
+    return np.reshape(result, (*counts.shape[:-1], len(levels)))
 
 
 def flux_summary(attrs, data, points, upper_mode):
@@ -293,9 +307,15 @@ def summarize(attrs, data, upper_mode):
             result["octaves"]["turbulent_emf_rms"] = np.sqrt(
                 divide(c["turbulent_emf_squared"], c["count"])
             )
-            result["octaves"]["propagation_strain_sweeping_rms"] = np.sqrt(
-                data[D + "propagation"] / points
-            )
+            rates = np.sqrt(data[D + "propagation"] / points)
+            result["octaves"]["propagation_strain_sweeping_rms"] = rates
+            # Order-unity chi at each scale is the critical balance condition.
+            result["octaves"]["chi_rms"] = divide(rates[..., 1], rates[..., 0])
+            if D + "interaction_ratio" in data:
+                result["octaves"]["chi_quartiles"] = histogram_quantiles(
+                    np.asarray(attrs[P + "log10_bin_edges"]),
+                    data[D + "interaction_ratio"],
+                )
     if D + "pair_moments" in data:
         pair = named(attrs, data, "pair_moments", "pair_moments")
         p = {key: item.sum(axis=(-1, -2, -3)) for key, item in pair.items()}
@@ -315,9 +335,6 @@ def summarize(attrs, data, upper_mode):
             "ub_alignment_weighted_sine": divide(
                 p["ub_cross_sum"], p["ub_product_sum"]
             ),
-            "chi_plus_mean": divide(p["chi_plus_sum"], p["timescale_valid_count"]),
-            "chi_minus_mean": divide(p["chi_minus_sum"], p["timescale_valid_count"]),
-            "timescale_samples": p["timescale_valid_count"],
         }
     if P + "condition_receivers" in attrs:
         ks = np.atleast_1d(attrs[P + "condition_receivers"]).astype(int)

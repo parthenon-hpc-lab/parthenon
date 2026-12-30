@@ -1,3 +1,4 @@
+# This file was made in part with generative AI.
 """Read the grouped energy-transfer BP5 schema and its original flat exports."""
 
 from contextlib import closing
@@ -23,6 +24,7 @@ _SNAPSHOT_RECORDS = {
     "band_force": ("geometry", "band_force"),
     "coarse_moments": ("geometry", "coarse_moments"),
     "propagation": ("geometry", "propagation"),
+    "interaction_ratio": ("geometry", "interaction_ratio"),
     "pair_moments": ("pairs", "moments"),
     "pair_ratios": ("pairs", "ratios"),
     "pair_alignment_joint": ("pairs", "alignment_joint"),

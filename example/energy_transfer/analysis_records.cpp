@@ -4,6 +4,8 @@
 // Licensed under the 3-clause BSD License, see LICENSE file for details
 //========================================================================================
 
+// This file was made in part with generative AI.
+
 #include <algorithm>
 #include <map>
 #include <sstream>
@@ -103,6 +105,8 @@ Layout RecordLayout(std::string_view key) {
     return scalar(geometry_block, std::string(key), "octave,moment");
   if (key == "propagation")
     return scalar(geometry_block, "propagation", "octave,polarity,moment");
+  if (key == "interaction_ratio")
+    return scalar(geometry_block, "interaction_ratio", "octave,polarity,bin");
   if (key == "pair_moments")
     return scalar(pairs_block, "moments",
                   "separation,guide,direction,polar_bin,azimuth_bin,moment");
@@ -149,11 +153,12 @@ MetadataScope Scope(std::string_view name) {
       return {group, std::string(name.substr(std::string_view(prefix).size()))};
   }
   constexpr std::pair<const char *, const char *> product_metadata[]{
-      {"mean_frame_", spectra_block},   {"spectrum_", spectra_block},
-      {"spectral_", spectra_block},     {"mach_", octaves_block},
-      {"speed_joint_", octaves_block},  {"guide_cutoff_", octaves_block},
-      {"band_force_", geometry_block},  {"coarse_", geometry_block},
-      {"propagation_", geometry_block}, {"polarities", geometry_block}};
+      {"mean_frame_", spectra_block},        {"spectrum_", spectra_block},
+      {"spectral_", spectra_block},          {"mach_", octaves_block},
+      {"speed_joint_", octaves_block},       {"guide_cutoff_", octaves_block},
+      {"band_force_", geometry_block},       {"coarse_", geometry_block},
+      {"propagation_", geometry_block},      {"polarities", geometry_block},
+      {"interaction_ratio_", geometry_block}};
   for (const auto &[prefix, group] : product_metadata) {
     if (name.starts_with(prefix)) return {group, std::string(name)};
   }

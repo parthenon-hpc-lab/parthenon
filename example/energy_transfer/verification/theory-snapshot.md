@@ -1,3 +1,5 @@
+<!-- This file was made in part with generative AI. -->
+
 # MHD theory diagnostics on periodic snapshots
 
 These opt-in diagnostics implement the single-snapshot measurements in the two
@@ -17,8 +19,8 @@ checks or plots reduced BP5 arrays. [Alfvénic Mach number and tension plan](../
 | Local octave statistics | Half-open velocity band `[k,2k)`, two magnetic guides `q < k` and `q < k/2`, and positive discrete heat-kernel density averages at the corresponding scales. Joint speed bins and Mach moments carry cell counts and mass weights. The magnetic field is filtered as a vector. |
 | Conditioned work | UU, BUT, BUPbb, and PU use the same donor right-hand sides as the unconditioned transfers. Arrays use `[selected donor, selected receiver, reference, cutoff, Mach bin, moment]`. The second reference uses the donor octave for the first kinetic receiver when selected. The optional BUT mediator array has a leading selected mediator axis. |
 | Pair structure functions | Even integer separations use symmetric endpoints about the midpoint on each Cartesian axis. Arrays use `[separation, guide definition, direction, polar bin, perpendicular bin, moment]`. The orientation axes use the vector guide and transverse velocity increment. Missing axes have separate bins. |
-| Pair controls and distributions | Sharp and heat-filtered guides at each selected filter ratio, the two-point vector mean, and a strength-matched shuffled heat-guide orientation. The control keeps the local strength and draws a direction from a bounded pool in the same log-strength bin. Store signed polarity, even orientation, unweighted and weighted alignment, amplitude–angle histograms, third-order vectors and timescale-ratio histograms. |
-| Magnetic geometry and induction | Spectral current, field-line curvature, stretching and current moments, field-strength/curvature histogram, filtered acceleration and alignment, magnetic stress anisotropy, coarse turbulent EMF, guide propagation, same-band straining and sweeping. |
+| Pair controls and distributions | Sharp and heat-filtered guides at each selected filter ratio, the two-point vector mean, and a strength-matched shuffled heat-guide orientation. The control keeps the local strength and draws a direction from a bounded pool in the same log-strength bin. Store signed polarity, even orientation, unweighted and weighted alignment, amplitude–angle histograms, third-order vectors and local Mach histograms. |
+| Magnetic geometry and induction | Spectral current, field-line curvature, stretching and current moments, field-strength/curvature histogram, filtered acceleration and alignment, magnetic stress anisotropy, coarse turbulent EMF, guide propagation, same-band straining and sweeping, and the histogram of the local strain to propagation ratio. |
 
 Logarithmic bin arrays store regular bins first, then underflow and overflow.
 Mach arrays add weak-field and invalid-density bins. Exceptional cells retain
@@ -36,9 +38,11 @@ retained. Pair differences remove constant modes. Source density is used for
 physical state weights and accelerations. The filtered density for a local
 Alfvén speed uses the density of the configured MHD analysis.
 
-The guide propagation and strain outputs are band-scale spatial proxies.
-The pair times use the projected separation components, local Alfvén speed
-and opposite-polarity perpendicular increments. The third-order vectors
+The guide propagation and strain outputs are band-scale spatial estimates.
+Their ratio `chi± = |dz∓·∇dz±| / |v_A·∇dz±|` compares the nonlinear and
+Alfvén rates of the same band and is the quantity to use for critical
+balance. [Interpretation](theory-guide.md#critical-balance)
+The third-order vectors
 can be used in an exact-law comparison after establishing its assumptions
 and taking the appropriate separation-space divergence. The outputs also
 keep the physical compressible pressure and transfer rates.

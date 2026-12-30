@@ -776,7 +776,7 @@ class Geometry {
 
   // Coarse() leaves the heat-filtered guide and sweeping velocity in scratch.
   // Reuse each derivative across the three contractions for that polarity.
-  std::vector<double> Propagation(double k, double rho0) const {
+  Values Propagation(double k, double rho0) const {
     const auto n = ops_.nr, nf = ops_.nf;
     const auto bbar = stretching_, ubar = current_;
     const auto uband = uadv_, bband = pacc_;
@@ -790,8 +790,16 @@ class Geometry {
     const auto scale = ops_.scale;
     const auto r0 = 1 / std::sqrt(rho0);
     std::vector<double> values(6);
+    // Local rates of the vector dz, summed over its components.
+    Field propagation("MHD squared guide propagation", n),
+        strain("MHD squared nonlinear strain", n);
+    const auto bins = bins_;
+    const int ns = bins.count + 2;
+    Hist ratio("MHD strain to propagation ratio", 2 * ns, 1);
     for (int s : {1, -1}) {
       double power[3]{};
+      Kokkos::deep_copy(propagation, Real{});
+      Kokkos::deep_copy(strain, Real{});
       for (int component = 0; component < 3; ++component) {
         Kokkos::deep_copy(products, Real{});
         for (int dir = 0; dir < 3; ++dir) {
@@ -825,6 +833,8 @@ class Geometry {
               p += a[0] * a[0];
               q += a[1] * a[1];
               u += a[2] * a[2];
+              propagation(i) += a[0] * a[0];
+              strain(i) += a[1] * a[1];
             },
             p, q, u);
         power[0] += p;
@@ -832,9 +842,18 @@ class Geometry {
         power[2] += u;
       }
       std::copy_n(power, 3, values.begin() + (s == 1 ? 0 : 3));
+      const int row = s == 1 ? 0 : ns;
+      Kokkos::parallel_for(
+          "MHD local interaction ratio", Policy(0, n), KOKKOS_LAMBDA(std::size_t i) {
+            const double linear = propagation(i), nonlinear = strain(i);
+            // Without propagation the ratio diverges, without strain it vanishes.
+            const auto bin = nonlinear > 0 ? bins.Finite(Kokkos::sqrt(nonlinear / linear))
+                                           : bins.Finite(0.);
+            ratio.Add(row + bin, i, 0, 1);
+          });
     }
     Sum(values.data(), values.size());
-    return values;
+    return {{"propagation", std::move(values)}, {"interaction_ratio", ratio.Reduce()}};
   }
 
  private:
@@ -882,18 +901,8 @@ const std::vector<std::string> pair_moments{"count",
                                             "Yplus_z",
                                             "Yminus_x",
                                             "Yminus_y",
-                                            "Yminus_z",
-                                            "timescale_valid_count",
-                                            "alfven_time_sum",
-                                            "nonlinear_time_plus_sum",
-                                            "nonlinear_time_minus_sum",
-                                            "chi_plus_sum",
-                                            "chi_minus_sum",
-                                            "aligned_chi_plus_sum",
-                                            "aligned_chi_minus_sum"};
-const std::vector<std::string> pair_ratio_names{
-    "velocity_MA", "magnetic_increment_MA", "chi_plus",
-    "chi_minus",   "aligned_chi_plus",      "aligned_chi_minus"};
+                                            "Yminus_z"};
+const std::vector<std::string> pair_ratio_names{"velocity_MA", "magnetic_increment_MA"};
 
 void Shift(const SpectralOperators &ops, const FourierField &source, const Field &dest,
            int axis, int offset) {
@@ -998,7 +1007,8 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
   const LogBins bins(o);
   Hist moments("MHD oriented pair moments", methods * 3 * frame_bins * frame_bins,
                pair_moments.size());
-  Hist ratios("MHD pair Mach and interaction ratios", methods * 3 * 6 * ratio_bins, 1);
+  const int ratio_count = pair_ratio_names.size();
+  Hist ratios("MHD pair Mach ratios", methods * 3 * ratio_count * ratio_bins, 1);
   Hist alignment("MHD pair angle-amplitude distributions",
                  methods * 3 * 2 * amp_bins * angle_bins, 1);
   Field u1("MHD velocity at first endpoint", 3 * n),
@@ -1079,12 +1089,6 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
             const auto ellpar = increment_distance * mu;
             const auto ellperp = increment_distance * perp_norm;
             const auto va = valid_guide && valid_rho ? field / Kokkos::sqrt(rho) : 0.;
-            const bool times = va > 0 && ellperp > 0 && ap > 0 && am > 0;
-            const auto tau_a = times ? ellpar / va : 0.;
-            const auto tau_p = times ? ellperp / am : 0.;
-            const auto tau_m = times ? ellperp / ap : 0.;
-            const auto chi_p = times ? tau_a / tau_p : 0.;
-            const auto chi_m = times ? tau_a / tau_m : 0.;
             const auto p2 = Dot(zp, zp), m2 = Dot(zm, zm);
             const bool angle_ub = valid_guide && ua.product > 0;
             const bool angle_zz = valid_guide && za.product > 0;
@@ -1126,27 +1130,14 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
                 zm[2] * p2,
                 zp[0] * m2,
                 zp[1] * m2,
-                zp[2] * m2,
-                double(times),
-                tau_a,
-                tau_p,
-                tau_m,
-                chi_p,
-                chi_m,
-                chi_p * za.sine,
-                chi_m * za.sine};
+                zp[2] * m2};
             for (int j = 0; j < int(sizeof(values) / sizeof(*values)); ++j)
               moments.Add(row, i, j, values[j]);
             const auto velocity_bin = bins.Mach(av, field, rho);
             const auto magnetic_bin = bins.Mach(Norm(bp), field, rho0);
-            ratios.Add((sample * 6 + 0) * ratio_bins + velocity_bin, i, 0, 1);
-            ratios.Add((sample * 6 + 1) * ratio_bins + magnetic_bin, i, 0, 1);
-            if (times) {
-              const double chi[]{chi_p, chi_m, chi_p * za.sine, chi_m * za.sine};
-              for (int j = 0; j < 4; ++j)
-                ratios.Add((sample * 6 + 2 + j) * ratio_bins + bins.Finite(chi[j]), i, 0,
-                           1);
-            }
+            const auto ratio_row = sample * ratio_count * ratio_bins;
+            ratios.Add(ratio_row + velocity_bin, i, 0, 1);
+            ratios.Add(ratio_row + ratio_bins + magnetic_bin, i, 0, 1);
             if (angle_ub) {
               const auto a = bins.Finite(Kokkos::sqrt(ua.product));
               const auto t = Kokkos::min(angle_bins - 1, int(ua.sine * angle_bins));
@@ -1329,9 +1320,12 @@ void SnapshotOptions::Describe(MhdDiagnostics &out) const {
       "constant reference density Elsasser energies |u +/- B/sqrt(rho0)|^2/4";
   out.descriptions[root + "forcing"] =
       "availability stored as mhd_theory_forcing_available";
-  out.descriptions[root + "pair_times"] =
-      "spatial proxies with projected separation and perpendicular delta z0; "
+  out.descriptions[root + "pair_third_order"] =
       "Y uses full increments and sign from first endpoint to second";
+  out.descriptions[root + "interaction_ratio_definition"] =
+      "cell counts of chi = |dz(-s).grad dz(s)| / |v_A.grad dz(s)| for the band [k,2k), "
+      "heat-filtered guide field and mean source density; exceptional bins are "
+      "underflow, overflow";
   out.descriptions[root + "condition_axes"] =
       "selected donor,selected receiver,reference scale,guide cutoff,Mach bin,moment";
   out.descriptions[root + "condition_sign"] =
@@ -1588,20 +1582,19 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
   }
   for (std::size_t i = 0; i < no; ++i) {
     const auto k = options.octaves[i];
-    const auto data =
-        Work(checkpoint, "theory/octave/" + std::to_string(i),
-             (hydro ? "Computing hydro octave power at k="
-                    : "Computing local Mach statistics at k=") +
-                 std::to_string(k),
-             [&] {
-               auto values = Octave(ops, fields, options, k);
-               if (geometry) {
-                 values.emplace("band_force", geometry->BandForces(k));
-                 values.emplace("coarse_moments", geometry->Coarse(k));
-                 values.emplace("propagation", geometry->Propagation(k, rho0));
-               }
-               return values;
-             });
+    const auto data = Work(checkpoint, "theory/octave/" + std::to_string(i),
+                           (hydro ? "Computing hydro octave power at k="
+                                  : "Computing local Mach statistics at k=") +
+                               std::to_string(k),
+                           [&] {
+                             auto values = Octave(ops, fields, options, k);
+                             if (geometry) {
+                               values.emplace("band_force", geometry->BandForces(k));
+                               values.emplace("coarse_moments", geometry->Coarse(k));
+                               values.merge(geometry->Propagation(k, rho0));
+                             }
+                             return values;
+                           });
     if (hydro) {
       PutSlice(out, "octave_power", no, i, {hydro_octave_columns.size()},
                SelectColumns(data.at("octave_power"), octave_power.size(),
@@ -1620,6 +1613,7 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
                data.at("coarse_moments"));
       PutSlice(out, "propagation", no, i, {2, propagation_moments.size()},
                data.at("propagation"));
+      PutSlice(out, "interaction_ratio", no, i, {2, ns}, data.at("interaction_ratio"));
     }
   }
   geometry.reset();
