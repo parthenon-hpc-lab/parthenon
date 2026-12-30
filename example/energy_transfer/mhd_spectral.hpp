@@ -1,3 +1,5 @@
+// This file was made in part with generative AI.
+
 #ifndef EXAMPLE_ENERGY_TRANSFER_MHD_SPECTRAL_HPP_
 #define EXAMPLE_ENERGY_TRANSFER_MHD_SPECTRAL_HPP_
 
@@ -156,47 +158,7 @@ class SpectralOperators {
   // Add j_coeff * J_v X + d_coeff * D_v X. Accumulate all three
   // conservative derivatives in Fourier space before transforming back.
   void Transport(const Field &v, const Field &x, const FourierField &x_ft,
-                 const Field &rhs, Real j_coeff, Real d_coeff) const {
-    const auto n = nr;
-    const auto grid = geometry;
-    const auto factor = scale * d_coeff;
-    const auto product = scalar.data();
-    const auto derivative = temporary.data();
-    const auto term = spectrum.data();
-    const auto div = inverse.data();
-    for (std::size_t c = 0; c < x.extent(0) / nr; ++c) {
-      const auto source = x.data() + c * nr;
-      const auto target = rhs.data() + c * nr;
-      if (j_coeff != 0) {
-        for (int d = 0; d < 3; ++d) {
-          Derivative(x_ft.data() + c * nf, d, derivative);
-          const auto speed = v.data() + d * n;
-          Kokkos::parallel_for(
-              "MHD advective form", Policy(0, nr), KOKKOS_LAMBDA(std::size_t p) {
-                target[p] += j_coeff * speed[p] * derivative[p];
-              });
-        }
-      }
-      if (d_coeff != 0) {
-        Kokkos::deep_copy(inverse, Complex{});
-        for (int d = 0; d < 3; ++d) {
-          const auto speed = v.data() + d * n;
-          Kokkos::parallel_for(
-              "MHD conservative product", Policy(0, nr),
-              KOKKOS_LAMBDA(std::size_t p) { product[p] = speed[p] * source[p]; });
-          Forward(product, term);
-          Kokkos::parallel_for(
-              "MHD conservative derivative", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
-                div[p] += Complex(0, factor * grid.DerivativeMode(p)[d]) * term[p];
-              });
-        }
-        Backward(div, derivative);
-        Kokkos::parallel_for(
-            "MHD add conservative form", Policy(0, nr),
-            KOKKOS_LAMBDA(std::size_t p) { target[p] += derivative[p]; });
-      }
-    }
-  }
+                 const Field &rhs, Real j_coeff, Real d_coeff) const;
 
   parthenon::FFTManager &fft;
   SpectralGrid geometry;

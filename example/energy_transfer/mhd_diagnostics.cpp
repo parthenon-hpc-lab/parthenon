@@ -1,3 +1,5 @@
+// This file was made in part with generative AI.
+
 #include "mhd_diagnostics.hpp"
 
 #include "analysis_checkpoint.hpp"
@@ -23,6 +25,50 @@
 #include "utils/fft_manager.hpp"
 
 namespace energy_transfer {
+
+void SpectralOperators::Transport(const Field &v, const Field &x,
+                                  const FourierField &x_ft, const Field &rhs,
+                                  Real j_coeff, Real d_coeff) const {
+  const auto n = nr;
+  const auto grid = geometry;
+  const auto factor = scale * d_coeff;
+  const auto product = scalar.data();
+  const auto derivative = temporary.data();
+  const auto term = spectrum.data();
+  const auto div = inverse.data();
+  for (std::size_t c = 0; c < x.extent(0) / nr; ++c) {
+    const auto source = x.data() + c * nr;
+    const auto target = rhs.data() + c * nr;
+    if (j_coeff != 0) {
+      for (int d = 0; d < 3; ++d) {
+        Derivative(x_ft.data() + c * nf, d, derivative);
+        const auto speed = v.data() + d * n;
+        Kokkos::parallel_for(
+            "MHD advective form", Policy(0, nr), KOKKOS_LAMBDA(std::size_t p) {
+              target[p] += j_coeff * speed[p] * derivative[p];
+            });
+      }
+    }
+    if (d_coeff != 0) {
+      Kokkos::deep_copy(inverse, Complex{});
+      for (int d = 0; d < 3; ++d) {
+        const auto speed = v.data() + d * n;
+        Kokkos::parallel_for(
+            "MHD conservative product", Policy(0, nr),
+            KOKKOS_LAMBDA(std::size_t p) { product[p] = speed[p] * source[p]; });
+        Forward(product, term);
+        Kokkos::parallel_for(
+            "MHD conservative derivative", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
+              div[p] += Complex(0, factor * grid.DerivativeMode(p)[d]) * term[p];
+            });
+      }
+      Backward(div, derivative);
+      Kokkos::parallel_for(
+          "MHD add conservative form", Policy(0, nr),
+          KOKKOS_LAMBDA(std::size_t p) { target[p] += derivative[p]; });
+    }
+  }
+}
 
 std::vector<int> SelectShellIndices(const std::string &text, int count) {
   std::vector<int> result;
@@ -1089,8 +1135,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
   for (const auto &[name, field] : vectors) {
     if (field->extent(0) == 0) continue;
     for (int d = 0; d < 3; ++d) {
-      fields.emplace_back(std::string(name) + "_" + "xyz"[d],
-                          field -> data() + d * ops.nr);
+      fields.emplace_back(std::string(name) + "_" + "xyz"[d], field->data() + d * ops.nr);
     }
   }
   for (const auto &[name, pointer] : fields)
