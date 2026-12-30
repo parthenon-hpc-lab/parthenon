@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -131,24 +132,46 @@ struct InputSampling {
   Kokkos::Array<std::size_t, 3> count; // extent of the source selection
 };
 
+// Buffers for the source selection of one field in the precision of the input file. All
+// fields share them, because allocating and initializing them takes as long as reading.
 template <typename InputReal>
-static void CopyInputField(std::vector<InputReal> &buffer,
+struct InputBuffers {
+  Kokkos::View<InputReal *, Kokkos::HostSpace> host;
+  // Only allocated for a conversion or sampling. Without a GPU this is the host buffer.
+  Kokkos::View<InputReal *, Kokkos::DefaultExecutionSpace::memory_space> device;
+
+  void ReserveHost(std::size_t size) {
+    if (host.extent(0) != size)
+      host = decltype(host)(
+          Kokkos::view_alloc("Input field buffer", Kokkos::WithoutInitializing), size);
+  }
+
+  void CopyToDevice() {
+    if (device.extent(0) != host.extent(0))
+      device = Kokkos::create_mirror_view(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                             Kokkos::DefaultExecutionSpace::memory_space{}),
+          host);
+    Kokkos::deep_copy(device, host);
+  }
+};
+
+template <typename InputReal>
+static void CopyInputField(InputBuffers<InputReal> &buffers,
                            parthenon::ParArray1D<Real> dest, std::size_t offset,
                            std::size_t dest_size, const InputSampling &map) {
   PARTHENON_INSTRUMENT
-  auto host_view = Kokkos::View<InputReal *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
-      buffer.data(), buffer.size());
   const bool direct = map.stride == 1 && map.pad == 1;
   if constexpr (std::is_same_v<InputReal, Real>) {
     if (direct) {
       auto dest_sub =
           Kokkos::subview(dest, Kokkos::make_pair(offset, offset + dest_size));
-      Kokkos::deep_copy(dest_sub, host_view);
+      Kokkos::deep_copy(dest_sub, buffers.host);
       return;
     }
   }
-  parthenon::ParArray1D<InputReal> staged("Input field staging", buffer.size());
-  Kokkos::deep_copy(staged, host_view);
+  buffers.CopyToDevice();
+  const auto staged = buffers.device;
   parthenon::par_for(
       "SampleInputField", std::size_t(0), dest_size - 1,
       KOKKOS_LAMBDA(const std::size_t idx) {
@@ -734,19 +757,21 @@ parthenon::DriverStatus EnergyTransferDriver::Execute() {
               ", " + std::to_string(source_shape[2]) + "]");
     };
 
+    std::tuple<InputBuffers<double>, InputBuffers<float>> input_buffers;
     auto read_field = [&](const std::string &name, parthenon::ParArray1D<Real> dest,
                           const std::size_t offset) {
       checkpoint.Report("Reading input field " + name, true);
       auto read = [&](auto var, auto zero) {
         using InputReal = decltype(zero);
         validate_shape(name, var.Shape());
-        std::vector<InputReal> buffer(source_points);
+        auto &buffers = std::get<InputBuffers<InputReal>>(input_buffers);
+        buffers.ReserveHost(source_points);
         var.SetSelection({start, count});
         {
           PARTHENON_INSTRUMENT_REGION("Read input selection")
-          reader.Get(var, buffer.data(), adios2::Mode::Sync);
+          reader.Get(var, buffers.host.data(), adios2::Mode::Sync);
         }
-        CopyInputField(buffer, dest, offset, fft_size_inbox, sampling);
+        CopyInputField(buffers, dest, offset, fft_size_inbox, sampling);
       };
 
       if (auto var = io.InquireVariable<double>(name)) {

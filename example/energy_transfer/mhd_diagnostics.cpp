@@ -1320,7 +1320,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
   const auto points = count[0] * count[1] * count[2];
   const auto x0 = start[2], y0 = start[1], z0 = start[0];
   const auto sx = count[2], sy = count[1];
-  Field coarse("MHD rank-local low-pass output", points);
+  const Kokkos::View<double *> coarse("MHD rank-local low-pass output", points);
   const Real phase = M_PI * (stride - 1) / nx;
 
   adios2::ADIOS adios(MPI_COMM_WORLD);
@@ -1363,8 +1363,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
   writer.BeginStep();
   const auto f = ops.spectrum;
   const auto filtered = ops.scalar;
-  const auto host = coarse.GetHostMirror();
-  std::vector<double> buffer(points);
+  const auto host = Kokkos::create_mirror_view(coarse);
   for (const auto &[name, raw] : fields) {
     checkpoint.Report("Low-pass field " + name, true);
     ops.Forward(raw, f.data());
@@ -1387,8 +1386,7 @@ void WriteLowPass(parthenon::FFTManager &fft, int resolution, Real cutoff,
         });
     if (points > 0) {
       Kokkos::deep_copy(host, coarse);
-      std::copy_n(host.data(), points, buffer.data());
-      writer.Put(io.InquireVariable<double>(name), buffer.data(), adios2::Mode::Sync);
+      writer.Put(io.InquireVariable<double>(name), host.data(), adios2::Mode::Sync);
     }
   }
   writer.EndStep();

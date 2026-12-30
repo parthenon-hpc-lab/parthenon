@@ -76,7 +76,10 @@ def run(executable, directory, ranks, settings, launcher="mpiexec"):
         raise
 
 
-def write_input(path, density, u, b, pressure, acceleration=None, conserved=False):
+def write_input(
+    path, density, u, b, pressure, acceleration=None, conserved=False, single=()
+):
+    """Write the fields in double precision, except for the names in single."""
     data = {"rho": density}
     vel_name = "mom" if conserved else "vel"
     magnetic_squared = np.sum(b**2, axis=0) if b is not None and conserved else 0
@@ -94,7 +97,8 @@ def write_input(path, density, u, b, pressure, acceleration=None, conserved=Fals
     with adios2.Stream(str(path), "w") as stream:
         for _ in stream.steps(1):
             for name, value in data.items():
-                a = np.ascontiguousarray(value, dtype=np.float64)
+                dtype = np.float32 if name in single else np.float64
+                a = np.ascontiguousarray(value, dtype=dtype)
                 stream.write(name, a, a.shape, (0, 0, 0), a.shape)
 
 
@@ -533,6 +537,29 @@ def check_sparse_mediators(executable, root, ranks, blocks, tolerance):
     print("PASS indexed partial mediator and donor coverage", flush=True)
 
 
+def check_input_precision(executable, root, ranks, blocks, tolerance):
+    """The precision of each input field may differ and does not affect the result."""
+    fields = [
+        None if field is None else np.float32(field).astype(np.float64)
+        for field in manufactured(16)
+    ]
+    results = []
+    for label, single in (("double", ()), ("mixed", ("rho", "vel_y", "mag_x", "mag_z"))):
+        source = root / f"precision-{label}.bp"
+        write_input(source, *fields, single=single)
+        case = root / f"precision-{label}"
+        run(executable, case, ranks, deck(16, blocks, input_file=source))
+        results.append(read_output(case / "transfer.%05T.bp")[1])
+    double, mixed = results
+    assert double.keys() == mixed.keys()
+    for name, value in mixed.items():
+        scale = max(1.0, np.max(np.abs(double[name])))
+        np.testing.assert_allclose(
+            value, double[name], rtol=0, atol=tolerance * scale, err_msg=name
+        )
+    print("PASS input fields of different precision", flush=True)
+
+
 def check_selection(executable, root, ranks, blocks, tolerance):
     """Selected terms equal those of the complete run, and no others are computed."""
     # The report imports this module, so it cannot be imported at the top.
@@ -689,6 +716,7 @@ def main():
     check_log_edge(args.executable, root, args.ranks, blocks, tolerance)
     check_nyquist(args.executable, root, args.ranks, blocks, tolerance)
     check_sparse_mediators(args.executable, root, args.ranks, blocks, tolerance)
+    check_input_precision(args.executable, root, args.ranks, blocks, tolerance)
     check_selection(args.executable, root, args.ranks, blocks, tolerance)
     if temporary:
         temporary.cleanup()

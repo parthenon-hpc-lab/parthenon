@@ -99,5 +99,16 @@ a batched 3D cuFFT plan the same number of transforms took 0.04 s instead of 5.7
 separate test, which contains only the transforms.
 On one GPU, the kernel with the increments dominates the pairs.
 
-The input took 5 to 6 s in all cases with a warm file cache. The host buffers are
-allocated and initialized again for each field, which alone takes 2.8 s in a separate test.
+Reading the eight fields (8.6 GB) of the snapshot with a warm file cache:
+
+| Setup | Input |
+|---|---|
+| 1 GPU | 2.3 s |
+| 2 GPUs | 1.7 s |
+| 1 GPU, process bound to one core | 6.8 s |
+
+- **All fields share one buffer.** Allocating and initializing a buffer for each field
+  took another 2.7 s on one GPU and 1.4 s on two.
+- **Do not bind a process to a single core.** ADIOS2 reads with several threads.
+  `mpiexec` of Open MPI binds each process to one core for up to two processes. Use, e.g.,
+  `--bind-to none`.
