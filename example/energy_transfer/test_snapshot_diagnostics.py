@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# This file was made in part with generative AI.
 """Check MHD theory reductions against manufactured periodic snapshots."""
 
 import argparse
@@ -259,6 +260,27 @@ def main():
                 flush=True,
             )
 
+        # The normalized axis differs from (1, 0, 0) by roundoff for these strengths.
+        u = np.array([np.zeros(shape), np.cos(3 * x), np.sin(5 * x)])
+        for strength in (0.077, 0.977, 1.628):
+            b = np.zeros_like(u)
+            b[0] = strength
+            attrs, data = analyze(
+                args.executable,
+                root,
+                f"axis_{strength}",
+                (rho, u, b, pressure, None),
+                args.ranks,
+                mhd_theory_only="true",
+                mhd_theory_geometry="false",
+                mhd_theory_octaves="",
+                mhd_theory_pair_separations="",
+            )
+            power = moments(attrs, data, "mean_frame_spectra", "spectrum_moments")
+            close(power["velocity_power"][[3, 5], 0], 0.5, tol)
+        print("PASS modes on bin edges of the mean-field frame", flush=True)
+
+        u = 0.25 * np.array([np.cos(2 * z), np.sin(2 * z), np.zeros(shape)])
         fold = np.array([np.zeros(shape), np.sin(2 * x), np.zeros(shape)])
         fields = (rho, u, fold, pressure, None)
         attrs, data = analyze(

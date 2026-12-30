@@ -1,3 +1,5 @@
+// This file was made in part with generative AI.
+
 #include "mhd_snapshot_diagnostics.hpp"
 
 #include <algorithm>
@@ -567,11 +569,11 @@ Values Spectra(const SpectralOperators &ops, const SnapshotFields &f, double rho
           hist.Add(bin, i, j, weight * values[j]);
         if (frame_bins > 0) {
           const auto mode = grid.Mode(i);
-          const auto par = Kokkos::abs(
-              Dot(guide, {double(mode[0]), double(mode[1]), double(mode[2])}));
-          const auto perp = Kokkos::sqrt(Kokkos::max(0., radius * radius - par * par));
-          const int bpar = Kokkos::min(frame_bins - 1, int(par / frame_width));
-          const int bperp = Kokkos::min(frame_bins - 1, int(perp / frame_width));
+          const Vec wave{double(mode[0]), double(mode[1]), double(mode[2])};
+          const auto bpar =
+              ModeBin(Kokkos::abs(Dot(guide, wave)), radius, frame_width, frame_bins);
+          const auto bperp =
+              ModeBin(Norm(Cross(guide, wave)), radius, frame_width, frame_bins);
           for (int j = 0; j < int(sizeof(values) / sizeof(*values)); ++j)
             frame.Add(bpar * frame_bins + bperp, i, j, weight * values[j]);
         }

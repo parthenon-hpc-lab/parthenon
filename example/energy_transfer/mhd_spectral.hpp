@@ -3,6 +3,8 @@
 #ifndef EXAMPLE_ENERGY_TRANSFER_MHD_SPECTRAL_HPP_
 #define EXAMPLE_ENERGY_TRANSFER_MHD_SPECTRAL_HPP_
 
+#include <limits>
+
 #include <Kokkos_Core.hpp>
 
 #include "mhd_diagnostics.hpp"
@@ -64,6 +66,16 @@ struct SpectralGrid {
     return (kx == 0 || 2 * kx == grid.nx1) ? 1.0 : 2.0;
   }
 };
+
+// Bin index of a mode component. Lattice modes projected on an axis often lie
+// exactly on a bin edge, so tolerate roundoff. Small components result from
+// cancellation, hence the tolerance scales with the full radius.
+KOKKOS_INLINE_FUNCTION
+int ModeBin(double component, double radius, double width, int count) {
+  constexpr double roundoff = 16 * std::numeric_limits<double>::epsilon();
+  return Kokkos::min(count - 1,
+                     int(component / width + roundoff * Kokkos::max(1., radius / width)));
+}
 
 class SpectralOperators {
  public:

@@ -1,3 +1,5 @@
+// This file was made in part with generative AI.
+
 #include "mhd_local_spectra.hpp"
 
 #include <algorithm>
@@ -219,15 +221,6 @@ struct Power {
   }
 };
 
-KOKKOS_INLINE_FUNCTION
-int Bin(double mode, double width, int count) {
-  // Avoid placing exactly axial modes on the wrong side of an integer bin
-  // boundary due to rounding in the normalization of the guide.
-  const double index = mode / width;
-  constexpr double roundoff = 16 * std::numeric_limits<double>::epsilon();
-  return Kokkos::min(count - 1, int(index + roundoff * Kokkos::max(1., index)));
-}
-
 } // namespace
 
 AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
@@ -405,13 +398,17 @@ AnalysisCheckpoint::Values LocalSpectra(const SpectralOperators &ops,
                                  2 * Kokkos::abs(mode[1]) == window || 2 * p[0] == window;
             int bin;
             if (nyquist || !direction.usable) {
-              bin =
-                  directional_rows + (nyquist ? bins : 0) + Bin(radius, bin_width, bins);
+              bin = directional_rows + (nyquist ? bins : 0) +
+                    ModeBin(radius, radius, bin_width, bins);
             } else {
               const auto axis = direction.axis;
               const auto par = Kokkos::abs(x * axis[0] + y * axis[1] + z * axis[2]);
-              const auto perp = Kokkos::sqrt(Kokkos::max(0., radius2 - par * par));
-              bin = Bin(par, bin_width, bins) * bins + Bin(perp, bin_width, bins);
+              const auto cx = y * axis[2] - z * axis[1];
+              const auto cy = z * axis[0] - x * axis[2];
+              const auto cz = x * axis[1] - y * axis[0];
+              const auto perp = Kokkos::sqrt(cx * cx + cy * cy + cz * cz);
+              bin = ModeBin(par, radius, bin_width, bins) * bins +
+                    ModeBin(perp, radius, bin_width, bins);
             }
 
             const auto start = tile * components * modes + i;

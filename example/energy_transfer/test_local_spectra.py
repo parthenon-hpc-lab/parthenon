@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# This file was made in part with generative AI.
 """Verify local-frame window FFTs with a full-complex NumPy reference."""
 
 import argparse
@@ -50,11 +51,11 @@ def oracle(rho, velocity, magnetic, side, edges, minimum, floor):
     radius2 = (wave**2).sum(axis=0)
     aliased = np.any(np.abs(wave) == n / 2, axis=0)
 
+    # Modes on a bin edge belong to the upper bin despite roundoff in the projection.
+    roundoff = 16 * np.finfo(float).eps * np.maximum(1, np.sqrt(radius2) / width)
+
     def bin_index(k):
-        q = k / width
-        return np.minimum(
-            bins - 1, (q + 16 * np.finfo(float).eps * np.maximum(q, 1)).astype(int)
-        )
+        return np.minimum(bins - 1, (k / width + roundoff).astype(int))
 
     radius = bin_index(np.sqrt(radius2))
     w = velocity * np.sqrt(rho)
@@ -90,8 +91,9 @@ def oracle(rho, velocity, magnetic, side, edges, minimum, floor):
         mean_power += weight.sum() / n**3 * moment_power(*means, rho0)
         np.add.at(nyquist, radius[aliased], values[aliased])
         if usable:
-            par = np.abs(np.einsum("i,ijkl->jkl", mean / strength, wave))
-            perp = np.sqrt(np.maximum(0, radius2 - par**2))
+            axis = mean / strength
+            par = np.abs(np.einsum("i,ijkl->jkl", axis, wave))
+            perp = np.linalg.norm(np.cross(axis, wave, axisb=0), axis=-1)
             np.add.at(
                 result,
                 (bin_index(par)[~aliased], bin_index(perp)[~aliased]),
