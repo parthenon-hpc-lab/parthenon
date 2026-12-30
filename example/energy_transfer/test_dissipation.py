@@ -58,6 +58,76 @@ def append(path, psi):
     return target
 
 
+def check_effective_dissipation():
+    """Recover the coefficients and lengths of losses that contain numerical ones."""
+    nu, eta, box, n, rho = 0.02, 0.005, 2.0, 8, 1.5
+    unit = {
+        "viscous": np.array([0.0, 1.0, 4.0, 0.5]),
+        "resistive": np.array([0.0, 2.0, 3.0, 0.5]),
+    }
+    forced = np.array([0, 0, 0, 1])
+    exports = {}
+    for i in range(3):
+        attrs = {
+            "mhd_mode": "compressible",
+            "mhd_resolution": n,
+            "mhd_box_length": box,
+            "mhd_rho_mean": rho,
+            "input_time": 0.1 * i,
+        }
+        data = {
+            # The error of the forced shell must not enter the total.
+            "energy_u": 5
+            + 0.1 * i * (100 * forced - nu * unit["viscous"]) * n**3,
+            "energy_b": 5 - 0.1 * i * eta * unit["resistive"] * n**3,
+            "rate_viscous_unit": -unit["viscous"] * n**3,
+            "rate_resistive_unit": -unit["resistive"] * n**3,
+            # Only a part of the viscous loss is explicit.
+            "rate_viscous": -nu / 4 * unit["viscous"] * n**3,
+            "FU": np.ones((4, 4)),
+            "rate_FU": 101 * forced * n**3,
+        }
+        for name in ("UU", "BUT", "BUPbb", "PU", "BB", "UBTb", "UBPbb"):
+            data["rate_" + name] = np.zeros(4)
+        exports[i] = attrs, data
+    scales = dict(
+        velocity_rms=3.0, velocity_integral_length=0.5, velocity_taylor_length=0.2
+    )
+    load, theory_report.load = theory_report.load, exports.get
+    try:
+        result = theory_report.budget(*exports[1], 0, 2, scales)["effective_dissipation"]
+    finally:
+        theory_report.load = load
+    for name, value in (("viscosity", nu), ("resistivity", eta)):
+        np.testing.assert_allclose(result[name]["total"], value)
+        np.testing.assert_allclose(result[name]["by_shell"][1:3], value)
+        assert np.isnan(result[name]["by_shell"][0])
+    np.testing.assert_array_equal(result["viscosity"]["shells_in_total"], forced == 0)
+    viscous, resistive = 5.5 * nu, 5.5 * eta
+    for name, rate in (("total_rate", viscous + resistive), ("own_rate", viscous)):
+        lengths = result["kolmogorov"][name]
+        expected = (nu**3 * rho / rate) ** 0.25
+        np.testing.assert_allclose(lengths["viscous"]["length"], expected)
+        np.testing.assert_allclose(lengths["viscous"]["cells"], expected * n / box)
+        # Pm = 4
+        np.testing.assert_allclose(
+            lengths["resistive_high_prandtl"]["length"], expected / 2
+        )
+        rate = resistive if name == "own_rate" else rate
+        np.testing.assert_allclose(
+            lengths["resistive"]["length"], (eta**3 * rho / rate) ** 0.25
+        )
+    # The estimate for Pm > 1 is absent for Pm < 1.
+    swapped = theory_report.dissipation_lengths(attrs, eta, nu, resistive, viscous)
+    np.testing.assert_allclose(
+        swapped["own_rate"]["resistive"]["length"], (nu**3 * rho / viscous) ** 0.25
+    )
+    assert set(swapped["own_rate"]) == {"viscous", "resistive"}
+    np.testing.assert_allclose(result["scales"]["reynolds_number"], 3 * 0.5 / nu)
+    np.testing.assert_allclose(result["scales"]["magnetic_prandtl_number"], 4)
+    print("PASS effective dissipation from the budget", flush=True)
+
+
 def check_budget():
     """Exact cancellation for energies that follow fluctuating rates."""
     times = np.array([0.0, 0.1, 0.4])
@@ -97,6 +167,7 @@ def main():
     args = parser.parse_args()
     tol = 2e-4 if args.single else 1e-11
     check_budget()
+    check_effective_dissipation()
 
     n = 16
     rho, velocity, magnetic, pressure, _ = manufactured(n)
@@ -142,6 +213,13 @@ def main():
                     err_msg=f"{label} {name}",
                 )
                 assert np.max(np.abs(values)) > 1e-3
+                if name == "cleaning":
+                    assert "rate_cleaning_unit" not in data
+                    continue
+                coefficient = VISCOSITY if name == "viscous" else RESISTIVITY
+                np.testing.assert_allclose(
+                    data[f"rate_{name}_unit"] * coefficient, data["rate_" + name]
+                )
             report = theory_report.dissipation(attrs, data)
             epsilon = -sum(
                 expected[name].sum()
@@ -149,7 +227,7 @@ def main():
                 if name in expected
             ) / rho.sum()
             np.testing.assert_allclose(
-                report["viscous_length"],
+                report["kolmogorov"]["total_rate"]["viscous"]["length"],
                 (VISCOSITY**3 / epsilon) ** 0.25,
                 rtol=100 * tol,
             )

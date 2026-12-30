@@ -10,6 +10,7 @@
 - Add angle-resolved pair statistics along diagonals and an estimate of the eddy shape in the local field frame to the energy-transfer example.
 - Add optional zero-padding of the input of the energy-transfer example to suppress aliasing of the products (`analysis/input/pad`).
 - Add viscous, resistive, and divergence cleaning rates per shell to the energy-transfer example, and separate them from the numerical residual in the shell budget.
+- Add effective viscosity and resistivity from the measured shell budget and Kolmogorov lengths to the energy-transfer example.
 - Add compressive and solenoidal spectra, density spectra, and a decomposition into linear MHD modes to the energy-transfer example.
 - Add vorticity, current, and kinetic helicity spectra, integral and Taylor lengths, and Reynolds numbers to the energy-transfer example.
 - Add structure functions up to a given order and distributions of the increments to the pair statistics of the energy-transfer example.

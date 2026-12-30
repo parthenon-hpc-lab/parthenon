@@ -66,6 +66,8 @@ old and new settings. [Parameter reference](analysis-schema.md#input-blocks)
 - `viscosity` and `resistivity` in `<analysis/input>` take the coefficients
   of the simulation and add the explicit dissipation of each shell to the
   transfer rates. `read_psi` adds the divergence cleaning term of GLM-MHD.
+  The report turns the loss measured with three snapshots into an effective
+  viscosity and resistivity and the Kolmogorov lengths.
   [Budget and definitions](verification/dissipation.md)
   [Hydro verification and example](verification/hydro.md)
 - First-cell subsampling with `analysis/input/stride=s` reads source indices

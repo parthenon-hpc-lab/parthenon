@@ -53,7 +53,7 @@ groups as the input deck.
 
 | Group | Example records and components |
 |---|---|
-| `theory/transfers` | `theory_transfers_matrix`, `theory_transfers_rate`, and `theory_transfers_flux` with transfer components such as `UU` and `PU`. With a nonzero `viscosity` or `resistivity`, or with `read_psi`, the rates include the components `viscous`, `resistive`, and `cleaning`. The `density_matrix`, `density_rate`, and `density_flux` records carry `RR`, whose units differ from energy transfer. |
+| `theory/transfers` | `theory_transfers_matrix`, `theory_transfers_rate`, and `theory_transfers_flux` with transfer components such as `UU` and `PU`. The rates also include `viscous_unit` and `resistive_unit`, i.e., the dissipation for unit coefficients. With a nonzero `viscosity` or `resistivity`, or with `read_psi`, the rates include the components `viscous`, `resistive`, and `cleaning`. The `density_matrix`, `density_rate`, and `density_flux` records carry `RR`, whose units differ from energy transfer. |
 | `theory/mediators` | `theory_mediators_triad` with transfer components such as `UU` and `BUT`, and `theory_mediators_density_triad` for `RR`. |
 | `theory/state` | `theory_state_moments`. |
 | `theory/spectra` | `theory_spectra_isotropic`, `theory_spectra_mean_frame`, and, with a mean field at least as strong as the RMS fluctuations, `theory_spectra_wave_modes`. |

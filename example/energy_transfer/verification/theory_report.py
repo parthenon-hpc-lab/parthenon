@@ -547,7 +547,7 @@ def summarize(attrs, data, upper_mode, cone=10.0):
     return result
 
 
-def budget(attrs, data, previous, following):
+def budget(attrs, data, previous, following, scales=None):
     a0, d0 = load(previous)
     a2, d2 = load(following)
     for name in (
@@ -607,6 +607,7 @@ def budget(attrs, data, previous, following):
             "dissipation": ("viscous",),
         }
     }
+    unit_rates = {"energy_u": "viscous", "energy_b": "resistive"}
     if not hydro:
         channels["energy_b"] = {
             "ideal": ("BB", "UBTb", "UBPbb"),
@@ -630,7 +631,13 @@ def budget(attrs, data, previous, following):
             **{f"{group}_per_cell": value for group, value in rates.items()},
             "residual_per_cell": residual,
             "residual_over_largest_term": divide(np.abs(residual), largest),
+            "loss_per_cell": -(residual + rates.get("dissipation", 0)),
         }
+        unit = f"rate_{unit_rates[energy]}_unit"
+        if unit in data:
+            result[energy]["unit_dissipation_per_cell"] = -average(unit) / points
+    if effective := effective_dissipation(attrs, result, scales):
+        result["effective_dissipation"] = effective
     return result
 
 
@@ -646,23 +653,72 @@ def characteristic_scales(attrs, spectra):
     result["relative_kinetic_helicity"] = float(
         divide(spectra["kinetic_helicity"].sum(), velocity * vorticity)
     )
+    result.update(
+        reynolds_numbers(
+            result, *(attrs.get("mhd_" + key, 0) for key in ("viscosity", "resistivity"))
+        )
+    )
+    return result
+
+
+def reynolds_numbers(scales, viscosity, resistivity):
+    """Integral and Taylor-scale Reynolds numbers for positive coefficients."""
+    result = {}
+    velocity = scales["velocity_rms"]
     # The Taylor-scale numbers use the RMS of one velocity component.
-    for coefficient, prefix in (("viscosity", ""), ("resistivity", "magnetic_")):
-        value = attrs.get("mhd_" + coefficient, 0)
+    for value, prefix in ((viscosity, ""), (resistivity, "magnetic_")):
         if value > 0:
             result[prefix + "reynolds_number"] = (
-                velocity * result["velocity_integral_length"] / value
+                velocity * scales["velocity_integral_length"] / value
             )
             result[prefix + "taylor_reynolds_number"] = (
-                velocity / np.sqrt(3) * result["velocity_taylor_length"] / value
+                velocity / np.sqrt(3) * scales["velocity_taylor_length"] / value
             )
+    if viscosity > 0 and resistivity > 0:
+        result["magnetic_prandtl_number"] = viscosity / resistivity
+    return result
+
+
+def dissipation_lengths(attrs, viscosity, resistivity, viscous_rate, resistive_rate):
+    """Kolmogorov lengths for losses per volume, with both conventions for epsilon.
+
+    `total_rate` uses the sum of both losses and `own_rate` only the loss of the
+    respective channel. The resistive length (eta^3/epsilon)^(1/4) assumes that the
+    field dissipates within the inertial range of the flow, i.e., Pm <= 1. For Pm > 1
+    the eddies at the viscous length stretch the field down to viscous / sqrt(Pm),
+    stored as `resistive_high_prandtl`.
+    """
+    density = attrs["mhd_rho_mean"]
+    total = viscous_rate + resistive_rate
+    result = {}
+    for name, rates in (
+        ("total_rate", (total, total)),
+        ("own_rate", (viscous_rate, resistive_rate)),
+    ):
+        lengths = {}
+        for label, coefficient, rate in zip(
+            ("viscous", "resistive"), (viscosity, resistivity), rates, strict=True
+        ):
+            if coefficient > 0 and rate > 0:
+                lengths[label] = (coefficient**3 * density / rate) ** 0.25
+        if "viscous" in lengths and viscosity > resistivity > 0:
+            lengths["resistive_high_prandtl"] = lengths["viscous"] * np.sqrt(
+                resistivity / viscosity
+            )
+        result[name] = {
+            label: {
+                "length": length,
+                "mode": attrs["mhd_box_length"] / (2 * np.pi * length),
+                "cells": length * attrs["mhd_resolution"] / attrs["mhd_box_length"],
+            }
+            for label, length in lengths.items()
+        }
     return result
 
 
 def dissipation(attrs, data):
     """Dissipation rates and scales for known viscosity and resistivity."""
     points = attrs["mhd_resolution"] ** 3
-    length = attrs["mhd_box_length"]
     coefficients = {
         name: attrs.get("mhd_" + name, 0) for name in ("viscosity", "resistivity")
     }
@@ -671,26 +727,58 @@ def dissipation(attrs, data):
         for name in ("viscous", "resistive")
         if "rate_" + name in data
     }
-    result = {
-        "coefficients": coefficients,
-        "rate_per_volume": rates,
-        "spectrum_per_cell": {
-            name: -data["rate_" + name] / points for name in rates
-        },
-    }
     if not rates:
         return {}
-    # Dissipation lengths (c^3/epsilon)^(1/4) with the total rate per mass.
-    epsilon = sum(rates.values()) / attrs["mhd_rho_mean"]
-    for name, label in (("viscosity", "viscous"), ("resistivity", "resistive")):
-        if coefficients[name] > 0 and epsilon > 0:
-            scale = (coefficients[name] ** 3 / epsilon) ** 0.25
-            result[label + "_length"] = scale
-            result[label + "_mode"] = length / (2 * np.pi * scale)
-    if all(value > 0 for value in coefficients.values()):
-        result["magnetic_prandtl_number"] = (
-            coefficients["viscosity"] / coefficients["resistivity"]
-        )
+    return {
+        "coefficients": coefficients,
+        "rate_per_volume": rates,
+        "spectrum_per_cell": {name: -data["rate_" + name] / points for name in rates},
+        "kolmogorov": dissipation_lengths(
+            attrs,
+            *coefficients.values(),
+            *(rates.get(name, 0) for name in ("viscous", "resistive")),
+        ),
+    }
+
+
+def effective_dissipation(attrs, channels, scales=None):
+    """Viscosity and resistivity that explain the measured loss of the budget.
+
+    The loss of a shell is the part of the budget that neither ideal terms, forcing,
+    nor cleaning explain, i.e., explicit plus numerical dissipation. Dividing it by the
+    rate for a unit coefficient gives the coefficient of a Laplacian operator with the
+    same loss. Numerical dissipation need not follow this operator, so compare the
+    values of the shells before using the total.
+
+    In shells with more forcing than loss, the loss is a small difference of large
+    terms. The total excludes them and assigns them its coefficient.
+    """
+    result, totals, losses = {}, [], []
+    for energy, name in (("energy_u", "viscosity"), ("energy_b", "resistivity")):
+        unit = channels.get(energy, {}).get("unit_dissipation_per_cell")
+        if unit is None:
+            totals.append(0.0)
+            losses.append(0.0)
+            continue
+        loss = channels[energy]["loss_per_cell"]
+        forcing = channels[energy].get("forcing_per_cell", np.zeros_like(loss))
+        used = np.abs(forcing) <= np.abs(loss)
+        totals.append(float(divide(loss[used].sum(), unit[used].sum())))
+        losses.append(totals[-1] * unit.sum())
+        result[name] = {
+            "total": totals[-1],
+            "by_shell": divide(loss, unit),
+            "share_of_unit_rate_by_shell": divide(unit, unit.sum()),
+            "shells_in_total": used,
+            "loss_per_volume": losses[-1],
+        }
+    if not result:
+        return {}
+    result["kolmogorov"] = dissipation_lengths(attrs, *totals, *losses)
+    if scales:
+        result["scales"] = reynolds_numbers(scales, *totals)
+    elif min(totals) > 0:
+        result["scales"] = {"magnetic_prandtl_number": totals[0] / totals[1]}
     return result
 
 
@@ -851,7 +939,9 @@ def main():
     attrs, data = load(args.export)
     report = summarize(attrs, data, args.upper_mode, args.cone)
     if args.bracket:
-        report["time_bracket_budget"] = budget(attrs, data, *args.bracket)
+        report["time_bracket_budget"] = budget(
+            attrs, data, *args.bracket, report.get("scales")
+        )
     args.report.write_text(
         json.dumps(json_value(report), indent=2, allow_nan=False) + "\n"
     )

@@ -531,44 +531,50 @@ class TransferAnalysis {
   // Shell rates of the explicit terms of the solver. The stress uses the kinematic
   // viscosity nu, i.e., nu rho (d_i u_j + d_j u_i - 2/3 delta_ij div u), and the
   // resistive term is the curl of eta curl B. A cleaning field psi of the GLM-MHD
-  // equations adds -grad(psi) to the induction equation.
+  // equations adds -grad(psi) to the induction equation. The rates for unit
+  // coefficients are always stored, because they turn a measured energy loss into
+  // an effective viscosity or resistivity.
   void ExportExplicitTerms(double nu, double eta, const Field &psi) {
     const auto nr = ops.nr, nf = ops.nf;
     const auto grid = ops.geometry;
     const auto scale = ops.scale;
     const auto rhs = vector_rhs, stress = scalar_work, div = scalar_rhs, r = radius;
     const auto sum = vector_spectrum;
-    if (nu > 0) {
-      const auto term = ops.spectrum;
-      const auto du = vector_work;
-      Kokkos::deep_copy(sum, Complex{});
-      ops.Divergence(velocity_ft, div);
-      for (int i = 0; i < 3; ++i) {
-        for (int j = i; j < 3; ++j) {
-          ops.Derivative(velocity_ft.data() + i * nf, j, du.data());
-          ops.Derivative(velocity_ft.data() + j * nf, i, du.data() + nr);
-          const Real trace = i == j ? 2. / 3. : 0.;
-          Kokkos::parallel_for(
-              "MHD viscous stress", Policy(0, nr), KOKKOS_LAMBDA(std::size_t p) {
-                stress(p) = nu * r(p) * r(p) * (du(p) + du(p + nr) - trace * div(p));
-              });
-          ops.Forward(stress.data(), term.data());
-          Kokkos::parallel_for(
-              "MHD viscous force", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
-                const auto k = grid.DerivativeMode(p);
-                sum(p + i * nf) += Complex(0, scale * k[j]) * term(p);
-                if (i != j) sum(p + j * nf) += Complex(0, scale * k[i]) * term(p);
-              });
-        }
+    const auto store = [&](const std::string &name, const std::vector<double> &values,
+                           double sign, double coefficient) {
+      AddEnergies(out, "mhd_rate_" + name + "_unit", values, sign);
+      if (coefficient > 0)
+        AddEnergies(out, "mhd_rate_" + name, values, sign * coefficient);
+    };
+    const auto term = ops.spectrum;
+    const auto du = vector_work;
+    Kokkos::deep_copy(sum, Complex{});
+    ops.Divergence(velocity_ft, div);
+    for (int i = 0; i < 3; ++i) {
+      for (int j = i; j < 3; ++j) {
+        ops.Derivative(velocity_ft.data() + i * nf, j, du.data());
+        ops.Derivative(velocity_ft.data() + j * nf, i, du.data() + nr);
+        const Real trace = i == j ? 2. / 3. : 0.;
+        Kokkos::parallel_for(
+            "MHD viscous stress", Policy(0, nr), KOKKOS_LAMBDA(std::size_t p) {
+              stress(p) = r(p) * r(p) * (du(p) + du(p + nr) - trace * div(p));
+            });
+        ops.Forward(stress.data(), term.data());
+        Kokkos::parallel_for(
+            "MHD viscous force", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
+              const auto k = grid.DerivativeMode(p);
+              sum(p + i * nf) += Complex(0, scale * k[j]) * term(p);
+              if (i != j) sum(p + j * nf) += Complex(0, scale * k[i]) * term(p);
+            });
       }
-      for (int i = 0; i < 3; ++i)
-        ops.Backward(sum.data() + i * nf, rhs.data() + i * nr);
-      Kokkos::parallel_for(
-          "MHD weighted viscous force", Policy(0, 3 * nr),
-          KOKKOS_LAMBDA(std::size_t p) { rhs(p) /= r(p % nr); });
-      AddEnergies(out, "mhd_rate_viscous", products.Contract(rhs, weighted_ft, {})[0]);
     }
-    if (eta > 0) {
+    for (int i = 0; i < 3; ++i)
+      ops.Backward(sum.data() + i * nf, rhs.data() + i * nr);
+    Kokkos::parallel_for(
+        "MHD weighted viscous force", Policy(0, 3 * nr),
+        KOKKOS_LAMBDA(std::size_t p) { rhs(p) /= r(p % nr); });
+    store("viscous", products.Contract(rhs, weighted_ft, {})[0], 1., nu);
+    if (!out.IsHydro()) {
       const auto B = magnetic_ft;
       Kokkos::parallel_for(
           "MHD current spectrum", Policy(0, nf), KOKKOS_LAMBDA(std::size_t p) {
@@ -579,7 +585,7 @@ class TransferAnalysis {
                                 (Real(k[j]) * B(p + l * nf) - Real(k[l]) * B(p + j * nf));
             }
           });
-      AddEnergies(out, "mhd_rate_resistive", products.Contract(sum, 3, sum, {})[0], -eta);
+      store("resistive", products.Contract(sum, 3, sum, {})[0], -1., eta);
     }
     if (psi.extent(0) > 0) {
       ops.Gradient(psi, rhs);

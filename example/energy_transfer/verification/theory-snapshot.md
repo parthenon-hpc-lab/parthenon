@@ -63,7 +63,8 @@ wavelength, or by `3π/4` for the longitudinal integral scale of isotropic
 incompressible turbulence. If `viscosity` or `resistivity` is given in
 `<analysis/input>`, the report entry `scales` adds the Reynolds numbers
 `u_rms L/nu` and `(u_rms/√3) λ/nu`, and those with `eta`. They describe the
-flow only if explicit dissipation dominates.
+flow only if explicit dissipation dominates. For numerical dissipation use the
+[effective coefficients](dissipation.md#effective-viscosity-and-resistivity).
 In the `256³` run of the [shell budget](dissipation.md) with `nu = 3e-4` they
 are 108 and 64 with `λ = 0.071` box lengths.
 
@@ -151,4 +152,5 @@ segmentation and field-line connectivity require separate controlled
 geometry and native field verification. Temporal ordering, lifetimes,
 wave frequencies and quantitative reconnection rates require additional
 snapshots or solver-native EMFs. Estimating viscosity or resistivity
-requires explicit coefficients or an independent numerical calibration.
+requires explicit coefficients or the energy budget of three
+[closely spaced snapshots](dissipation.md#effective-viscosity-and-resistivity).
