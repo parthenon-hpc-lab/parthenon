@@ -1102,8 +1102,46 @@ DirectionPool ShuffledDirections(const SpectralOperators &ops, const Field &guid
   return pool;
 }
 
+// Increments relative to the separation (longitudinal and two transverse components)
+// and magnitudes perpendicular to the guide.
+const std::vector<std::string> increment_names{
+    "velocity_longitudinal", "velocity_transverse", "magnetic_longitudinal",
+    "magnetic_transverse",   "zplus_perpendicular", "zminus_perpendicular"};
+constexpr int increment_count = 6;
+// Logarithmic bins of |x| / scale, followed by underflow and overflow.
+constexpr int increment_bins = 112;
+constexpr double increment_log_min = -5, increment_log_max = 2;
+
+KOKKOS_INLINE_FUNCTION int IncrementBin(double x) {
+  const auto position = (Kokkos::log10(x) - increment_log_min) * increment_bins /
+                        (increment_log_max - increment_log_min);
+  if (!(x > 0) || position < 0) return increment_bins;
+  return position < increment_bins ? int(position) : increment_bins + 1;
+}
+
+// RMS of the velocity and the magnetic fluctuations in velocity units
+double FluctuationScale(const SpectralOperators &ops, const SnapshotFields &f,
+                        double rho0) {
+  const auto grid = ops.geometry;
+  const auto n = ops.nf;
+  const auto u = f.velocity_ft, b = f.magnetic_ft;
+  double sum = 0;
+  Kokkos::parallel_reduce(
+      "MHD increment scale", Policy(0, n),
+      KOKKOS_LAMBDA(std::size_t i, double &total) {
+        if (grid.Radius(i) == 0) return;
+        for (int d = 0; d < 3; ++d)
+          total += grid.Multiplicity(i) *
+                   (Kokkos::norm(u(i + d * n)) + Kokkos::norm(b(i + d * n)) / rho0);
+      },
+      sum);
+  Sum(&sum, 1);
+  return sum > 0 ? std::sqrt(sum) : 1.;
+}
+
 Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
-             const SnapshotOptions &o, int separation, double rho0) {
+             const SnapshotOptions &o, int separation, double rho0,
+             double increment_scale) {
   const auto n = ops.nr;
   const auto ratio_bins = o.bins + 4, amp_bins = o.bins + 2;
   const auto methods = 2 * o.guide_ratios.size() + 2;
@@ -1120,6 +1158,13 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
   Hist ratios("MHD pair Mach ratios", samples * ratio_count * ratio_bins, 1);
   Hist alignment("MHD pair angle-amplitude distributions",
                  samples * 2 * amp_bins * angle_bins, 1);
+  // Columns: count, sum |x|^p for p = 1, ..., orders, and the signed cube.
+  const int orders = o.structure_orders;
+  const auto structure_rows =
+      orders > 0 ? methods * (polar_bins + 1) * increment_count : 1;
+  Hist structure("MHD increment structure functions", structure_rows, orders + 2);
+  Hist increments("MHD increment distributions",
+                  orders > 0 ? structure_rows * 2 * (increment_bins + 2) : 1, 1);
   Field u1("MHD velocity at first endpoint", 3 * n),
       u2("MHD velocity at second endpoint", 3 * n);
   Field b1("MHD field at first endpoint", 3 * n),
@@ -1130,6 +1175,10 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
   DirectionPool control;
   for (std::size_t dir = 0; dir < directions.size(); ++dir) {
     const auto direction = directions[dir];
+    const auto across =
+        Cross(direction, std::abs(direction[2]) < 0.9 ? Vec{0, 0, 1} : Vec{1, 0, 0});
+    const auto first = Scale(across, 1 / Norm(across));
+    const auto second = Cross(direction, first);
     Shift(ops, f.velocity_ft, u1, Scale(direction, -half));
     Shift(ops, f.velocity_ft, u2, Scale(direction, half));
     Shift(ops, f.magnetic_ft, b1, Scale(direction, -half));
@@ -1245,6 +1294,32 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
                 zp[2] * m2};
             for (int j = 0; j < int(sizeof(values) / sizeof(*values)); ++j)
               moments.Add(row, i, j, values[j]);
+            if (orders > 0) {
+              const auto structure_row =
+                  (method * (polar_bins + 1) + polar_bin) * increment_count;
+              const auto record = [&](int quantity, double x) {
+                const auto size = Kokkos::abs(x);
+                const auto target = structure_row + quantity;
+                structure.Add(target, i, 0, 1);
+                double power = 1;
+                for (int p = 1; p <= orders; ++p)
+                  structure.Add(target, i, p, power *= size);
+                structure.Add(target, i, orders + 1, x * x * x);
+                increments.Add((target * 2 + (x < 0)) * (increment_bins + 2) +
+                                   IncrementBin(size / increment_scale),
+                               i, 0, 1);
+              };
+              record(0, Dot(v, direction));
+              record(1, Dot(v, first));
+              record(1, Dot(v, second));
+              record(2, Dot(db, direction));
+              record(3, Dot(db, first));
+              record(3, Dot(db, second));
+              if (valid_guide) {
+                record(4, ap);
+                record(5, am);
+              }
+            }
             const auto velocity_bin = bins.Mach(av, field, rho);
             const auto magnetic_bin = bins.Mach(Norm(bp), field, rho0);
             const auto ratio_row = sample * ratio_count * ratio_bins;
@@ -1263,9 +1338,14 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
           });
     }
   }
-  return {{"pair_moments", moments.Reduce()},
-          {"pair_ratios", ratios.Reduce()},
-          {"pair_alignment_joint", alignment.Reduce()}};
+  Values result{{"pair_moments", moments.Reduce()},
+                {"pair_ratios", ratios.Reduce()},
+                {"pair_alignment_joint", alignment.Reduce()}};
+  if (orders > 0) {
+    result.emplace("pair_structure", structure.Reduce());
+    result.emplace("pair_increments", increments.Reduce());
+  }
+  return result;
 }
 
 } // namespace
@@ -1337,6 +1417,13 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
         "Uniform bins of the angle between separation and guide in [0,90] degrees");
     PARTHENON_REQUIRE_THROWS(polar_bins > 0 && polar_bins <= 90,
                              "theory/pairs/polar_bins must be in [1,90]");
+    structure_orders = input.GetOrAddInteger(
+        pairs_block, "structure_orders", 0,
+        "Highest order of the structure functions of the increments. Also stores the "
+        "distributions of the increments. 0 disables both");
+    PARTHENON_REQUIRE_THROWS(structure_orders == 0 ||
+                                 (structure_orders >= 2 && structure_orders <= 12),
+                             "theory/pairs/structure_orders must be 0 or in [2,12]");
     pair_diagonals = input.GetOrAddBoolean(
         pairs_block, "diagonals", true,
         "Add face and body diagonals to the separations along the grid axes");
@@ -1475,6 +1562,18 @@ void SnapshotOptions::Describe(MhdDiagnostics &out) const {
   out.labels[root + "pair_moments"] = pair_moments;
   out.labels[root + "pair_ratios"] = pair_ratio_names;
   out.labels[root + "pair_alignments"] = {"velocity_magnetic", "elsasser_plus_minus"};
+  if (structure_orders > 0) {
+    out.labels[root + "pair_increments"] = increment_names;
+    auto &moments = out.labels[root + "pair_structure_moments"];
+    moments.push_back("count");
+    for (int p = 1; p <= structure_orders; ++p)
+      moments.push_back("absolute_power_" + std::to_string(p));
+    moments.push_back("signed_cube");
+    auto &edges = out.coordinates[root + "pair_increment_log10_edges"];
+    for (int i = 0; i <= increment_bins; ++i)
+      edges.push_back(increment_log_min +
+                      i * (increment_log_max - increment_log_min) / increment_bins);
+  }
   if (!separations.empty()) {
     auto &vectors = out.coordinates[root + "pair_direction_vectors_xyz"];
     auto &names = out.labels[root + "pair_directions"];
@@ -1804,12 +1903,16 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
   const auto np = options.separations.size(),
              frames = 2 * options.guide_ratios.size() + 2,
              nd = PairDirections(options.pair_diagonals).size();
+  const auto increment_scale =
+      options.structure_orders > 0 ? FluctuationScale(ops, fields, rho0) : 1.;
+  if (options.structure_orders > 0)
+    out.statistics["theory_pair_increment_scale"] = increment_scale;
   for (std::size_t i = 0; i < np; ++i) {
     const auto sep = options.separations[i];
     const auto data =
         Work(checkpoint, "theory/pair/" + std::to_string(i),
              "Computing local-frame pairs at separation " + std::to_string(sep),
-             [&] { return Pairs(ops, fields, options, sep, rho0); });
+             [&] { return Pairs(ops, fields, options, sep, rho0, increment_scale); });
     PutSlice(out, "pair_moments", np, i,
              {frames, nd, std::uint64_t(options.polar_bins + 1), azimuth_bins + 1,
               pair_moments.size()},
@@ -1818,6 +1921,16 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
              data.at("pair_ratios"));
     PutSlice(out, "pair_alignment_joint", np, i, {frames, nd, 2, ns, angle_bins},
              data.at("pair_alignment_joint"));
+    if (options.structure_orders > 0) {
+      const auto polar = std::uint64_t(options.polar_bins + 1);
+      PutSlice(out, "pair_structure", np, i,
+               {frames, polar, increment_names.size(),
+                std::uint64_t(options.structure_orders + 2)},
+               data.at("pair_structure"));
+      PutSlice(out, "pair_increments", np, i,
+               {frames, polar, increment_names.size(), 2, increment_bins + 2},
+               data.at("pair_increments"));
+    }
   }
 }
 

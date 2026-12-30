@@ -71,3 +71,59 @@ with the former four bins of `|cos|` average the parallel direction over
 0 to 41° and overestimate the parallel structure function by a factor of
 about two (256³, `v_A = 1`, separation of 4 cells). Their
 `direction_cos_edges` attribute identifies them.
+
+Earlier versions derived `chi` for each pair from the components of the
+separation vector along and across the guide. That number is set by the
+sampled angle, `(dz/v_A) cot(theta)`, and does not depend on the shape of
+the eddies: on synthetic fields it changed by less than 10 % while the
+elongation changed by a factor of eight. It was removed, together with the
+pair timescale moments (`timescale_valid_count`, `alfven_time_sum`,
+`nonlinear_time_*`, `chi_*`, `aligned_chi_*`). Do not use these entries of
+older exports to test critical balance.
+
+## Intermittency
+
+`structure_orders = P` in `<theory/pairs>` stores the structure functions
+`<|x|^p>` for `p = 1..P` and the distributions of the increments for each
+separation, guide definition, and polar bin, summed over the directions.
+The increments `x` are
+
+- `velocity_longitudinal` and `magnetic_longitudinal`, the component along
+  the separation (`B/sqrt(rho0)` for the field),
+- `velocity_transverse` and `magnetic_transverse`, two components across the
+  separation, each counted as one sample, and
+- `zplus_perpendicular` and `zminus_perpendicular`, the magnitude
+  perpendicular to the guide.
+
+Six orders are a good start. The option is off by default because it adds
+about 50 sums per pair and guide. The distributions use 16 bins per
+decade of `|x|/theory_pair_increment_scale` for both signs of `x`, followed by
+underflow and overflow. The scale is the RMS of the velocity and magnetic
+fluctuations. The last column of the moments is the signed cube.
+
+The report entry `pairs.intermittency` lists, for all angles and for the cones
+along and across the guide (`--cone`),
+
+- `structure_functions`,
+- `flatness` `<x⁴>/<x²>²`, which is 3 for a Gaussian component and 2 for the
+  magnitude of two Gaussian components,
+- `skewness` `<x³>/<x²>^(3/2)`, meaningful for the longitudinal increments,
+- `relative_exponents`, the local slopes `dlog S_p / dlog S_3` between
+  consecutive separations, and
+- `resolved`, which is false if fewer than 100 samples contribute to the peak
+  of `|x|^p` times the distribution.
+
+Compare the relative exponents with `p/3` for self-similar scaling, with
+`p/9 + 2[1 - (2/3)^(p/3)]` for vortex filaments, and with
+`p/9 + 1 - (1/3)^(p/3)` for current sheets. Relative exponents extend the scaling
+range, but they do not replace it. Check that they are constant over
+several separations. Pairs in one snapshot are correlated, so the number of
+samples overstates the statistical confidence. Average several snapshots for
+orders above four.
+
+In a driven 256³ run with `nu = 3e-4`, the flatness of the longitudinal
+velocity increments decreases from 4.5 to 3.4 and their skewness from -0.27 to
+-0.15 for separations from 4 to 32 cells. The perpendicular `z+` increments
+have relative exponents of 1.38 to 1.66 for `p = 6` over all angles, clearly
+below the self-similar value of 2.
+[Test of moments and distributions](../test_pair_statistics.py)

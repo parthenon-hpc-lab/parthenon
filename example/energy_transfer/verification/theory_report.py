@@ -137,6 +137,61 @@ def critical_balance(attrs, data, cone=10.0):
     return result
 
 
+def intermittency(attrs, data, cone=10.0, minimum_samples=100):
+    """Structure functions, relative exponents and flatness of the increments.
+
+    An order p is marked as resolved if the bin with the largest contribution to
+    <|x|^p> holds enough samples. Otherwise rare events outside of the sample would
+    dominate the moment.
+    """
+    moments = data[D + "pair_structure"]
+    counts = data[D + "pair_increments"].sum(axis=-2)  # both signs
+    edges = np.asarray(attrs[P + "pair_increment_log10_edges"])
+    orders = np.arange(1, moments.shape[-1] - 1)
+    separation = np.atleast_1d(attrs[P + "pair_separation_cells"]).astype(float)
+    order = np.argsort(separation)
+    angle = np.asarray(attrs[P + "pair_polar_angle_edges_degrees"])
+    cone = max(cone, angle[1])
+    tolerance = 1e-9
+    selections = {
+        "all_angles": np.arange(moments.shape[2]),
+        "parallel": np.flatnonzero(angle[1:] <= cone + tolerance),
+        "perpendicular": np.flatnonzero(angle[:-1] >= 90 - cone - tolerance),
+    }
+    centers = 10 ** ((edges[1:] + edges[:-1]) / 2)
+    result = {
+        "separation_cells": separation,
+        "guides": attrs[P + "pair_frames"],
+        "increments": attrs[P + "pair_increments"],
+        "orders": orders,
+    }
+    for name, bins in selections.items():
+        m = moments[:, :, bins].sum(axis=2)
+        h = counts[:, :, bins].sum(axis=2)[..., : centers.size]
+        s = divide(m[..., 1:-1], m[..., :1])
+        contribution = h[..., None] * centers[:, None] ** orders
+        peak = contribution.argmax(axis=-2)
+        samples = np.take_along_axis(h, peak, axis=-1)
+        entry = {
+            "structure_functions": s,
+            "resolved": samples >= minimum_samples,
+        }
+        if orders[-1] >= 4:
+            entry["flatness"] = divide(s[..., 3], s[..., 1] ** 2)
+        if orders[-1] >= 3:
+            entry["skewness"] = divide(
+                divide(m[..., -1], m[..., 0]), s[..., 1] ** 1.5
+            )
+            # Local slopes with respect to the third order (extended self-similarity)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                logs = np.log(s[order])
+            entry["relative_exponents"] = divide(
+                np.diff(logs, axis=0), np.diff(logs[..., 2:3], axis=0)
+            )
+        result[name] = entry
+    return result
+
+
 def flux_summary(attrs, data, points, upper_mode):
     if "UU" not in data:
         return {}
@@ -458,6 +513,8 @@ def summarize(attrs, data, upper_mode, cone=10.0):
         }
         if P + "pair_polar_angle_edges_degrees" in attrs:
             result["pairs"]["local_frame_eddies"] = critical_balance(attrs, data, cone)
+        if D + "pair_structure" in data:
+            result["pairs"]["intermittency"] = intermittency(attrs, data, cone)
     if P + "condition_receivers" in attrs:
         ks = np.atleast_1d(attrs[P + "condition_receivers"]).astype(int)
         qs = np.atleast_1d(attrs[P + "condition_donors"]).astype(int)

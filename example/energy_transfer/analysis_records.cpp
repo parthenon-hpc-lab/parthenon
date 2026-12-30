@@ -115,6 +115,12 @@ Layout RecordLayout(std::string_view key) {
                   "separation,guide,direction,polar_bin,azimuth_bin,moment");
   if (key == "pair_ratios")
     return scalar(pairs_block, "ratios", "separation,guide,direction,quantity,bin");
+  if (key == "pair_structure")
+    return scalar(pairs_block, "structure_functions",
+                  "separation,guide,polar_bin,increment,moment");
+  if (key == "pair_increments")
+    return scalar(pairs_block, "increments",
+                  "separation,guide,polar_bin,increment,sign,bin");
   if (key == "pair_alignment_joint")
     return scalar(pairs_block, "alignment_joint",
                   "separation,guide,direction,quantity,product_bin,angle_bin");

@@ -12,11 +12,12 @@ import numpy as np
 from test_mhd import deck, read_output, run, write_input
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "verification"))
-from theory_report import critical_balance  # noqa: E402
+from theory_report import critical_balance, intermittency  # noqa: E402
 
 P = "mhd_theory_"
 SEPARATIONS = (2, 6)
 POLAR_BINS = 9
+ORDERS = 6
 
 
 def shift(field, offset):
@@ -71,6 +72,78 @@ def reference(density, velocity, magnetic, direction, separation):
         "perpendicular_zminus_squared": binned((zm**2).sum(axis=0)),
         "zz_cross_sum": binned(np.linalg.norm(np.cross(zp, zm, axis=0), axis=0)),
     }
+
+
+def structure(density, velocity, magnetic, direction, separation, scale):
+    """Sums and distributions of the increments, as [angle, increment, ...]."""
+    (du, db), unit, _ = pairs(density, velocity, magnetic, direction, separation)
+    cosine = np.abs(np.asarray(direction) @ unit)
+    angle = np.degrees(np.arccos(np.minimum(cosine, 1)))
+    rows = np.minimum(POLAR_BINS - 1, (angle / 90 * POLAR_BINS).astype(int))
+    axis = [0, 0, 1] if abs(direction[2]) < 0.9 else [1, 0, 0]
+    first = np.cross(direction, axis)
+    first /= np.linalg.norm(first)
+    second = np.cross(direction, first)
+
+    def perpendicular(v):
+        return np.linalg.norm(v - unit * (v * unit).sum(axis=0), axis=0)
+
+    samples = [
+        [direction @ du],
+        [first @ du, second @ du],
+        [direction @ db],
+        [first @ db, second @ db],
+        [perpendicular(du + db)],
+        [perpendicular(du - db)],
+    ]
+    sums = np.zeros((POLAR_BINS, len(samples), ORDERS + 2))
+    counts = np.zeros((POLAR_BINS, len(samples), 2, 114))
+    for q, components in enumerate(samples):
+        for x in components:
+            powers = [np.abs(x) ** p for p in range(ORDERS + 1)] + [x**3]
+            for column, values in enumerate(powers):
+                sums[:, q, column] += np.bincount(rows, values, minlength=POLAR_BINS)
+            bins = np.floor((np.log10(np.abs(x) / scale) + 5) * 16).astype(int)
+            bins = np.where(bins < 0, 112, np.where(bins >= 112, 113, bins))
+            np.add.at(counts, (rows, q, (x < 0).astype(int), bins), 1)
+    return sums, counts
+
+
+def check_intermittency():
+    """Recover prescribed exponents, flatness, skewness and unresolved orders."""
+    separation = np.array([8.0, 2.0, 4.0])
+    orders = np.arange(1, 7)
+    zeta = orders / 9 + 1 - (1 / 3) ** (orders / 3)
+    edges = np.linspace(-5, 2, 113)
+    moments = np.zeros((3, 1, 3, 1, 8))
+    moments[..., 0] = 10.0
+    s = 0.1 ** orders * separation[:, None] ** zeta
+    moments[..., 1:-1] = 10 * s[:, None, None, None, :]
+    moments[..., -1] = -5 * s[:, None, None, None, 2]
+    # Many samples of size one and a few that are ten times larger
+    counts = np.zeros((3, 1, 3, 1, 2, 114))
+    counts[..., 0, np.searchsorted(edges, 0.01) - 1] = 1e5
+    counts[..., 1, np.searchsorted(edges, 1.01) - 1] = 5
+    result = intermittency(
+        {
+            P + "pair_increment_log10_edges": edges,
+            P + "pair_separation_cells": separation,
+            P + "pair_polar_angle_edges_degrees": np.array([0.0, 45, 90]),
+            P + "pair_frames": ["two_point"],
+            P + "pair_increments": ["velocity_longitudinal"],
+        },
+        {"theory_pair_structure": moments, "theory_pair_increments": counts},
+    )
+    for name in ("all_angles", "parallel", "perpendicular"):
+        entry = result[name]
+        expected = np.broadcast_to(zeta / zeta[2], (2, 1, 1, 6))
+        np.testing.assert_allclose(entry["relative_exponents"], expected, rtol=1e-12)
+        np.testing.assert_allclose(entry["flatness"][:, 0, 0], s[:, 3] / s[:, 1] ** 2)
+        np.testing.assert_allclose(
+            entry["skewness"][:, 0, 0], -0.5 * s[:, 2] / s[:, 1] ** 1.5
+        )
+        assert entry["resolved"][0, 0, 0].tolist() == [True] * 4 + [False] * 2
+    print("PASS exponents, flatness and resolved orders", flush=True)
 
 
 def check_inversion():
@@ -129,6 +202,7 @@ def main():
     args = parser.parse_args()
     tol = 2e-3 if args.single else 1e-10
     check_inversion()
+    check_intermittency()
 
     n, density = 16, 1.5
     random = np.random.default_rng(7)
@@ -152,6 +226,7 @@ def main():
             mhd_theory_pair_separations=",".join(map(str, SEPARATIONS)),
         )
         settings += f"<theory/pairs>\npolar_bins = {POLAR_BINS}\n"
+        settings += f"structure_orders = {ORDERS}\n"
         run(args.executable, root / "lattice", args.ranks, settings)
         attrs, data = read_output(root / "lattice" / "transfer.%05T.bp")
         directions = np.reshape(attrs[P + "pair_direction_vectors_xyz"], (-1, 3))
@@ -182,10 +257,40 @@ def main():
                     )
         print("PASS pair moments along axes and diagonals", flush=True)
 
+        fluctuations = [
+            f - f.mean(axis=(1, 2, 3), keepdims=True)
+            for f in (velocity, magnetic / np.sqrt(density))
+        ]
+        scale = np.sqrt(sum((f**2).sum(axis=0).mean() for f in fluctuations))
+        np.testing.assert_allclose(attrs[P + "pair_increment_scale"], scale, rtol=tol)
+        assert len(attrs[P + "pair_structure_moments"]) == ORDERS + 2
+        for i, separation in enumerate(SEPARATIONS):
+            parts = [
+                structure(density, velocity, magnetic, d, separation, scale)
+                for d in directions
+            ]
+            sums, counts = (sum(part) for part in zip(*parts))
+            np.testing.assert_allclose(
+                data["theory_pair_structure"][i, frame, :-1],
+                sums,
+                rtol=tol,
+                atol=tol * n**3,
+                err_msg=f"structure functions, {separation} cells",
+            )
+            actual_counts = data["theory_pair_increments"][i, frame, :-1]
+            # Roundoff moves few samples to a neighboring bin.
+            assert np.abs(actual_counts - counts).sum() <= 1e-3 * counts.sum()
+            np.testing.assert_array_equal(
+                actual_counts.sum(axis=(-1, -2)), sums[..., 0]
+            )
+        print("PASS structure functions and increment distributions", flush=True)
+
         axes = settings + "diagonals = false\n"
+        axes = axes.replace(f"structure_orders = {ORDERS}\n", "")
         run(args.executable, root / "axes", args.ranks, axes)
         attrs, reduced = read_output(root / "axes" / "transfer.%05T.bp")
         assert list(attrs[P + "pair_directions"]) == ["x", "y", "z"]
+        assert "theory_pair_structure" not in reduced
         regular = labels.index("delta_u_squared")
         np.testing.assert_allclose(
             reduced["theory_pair_moments"][:, frame, ..., regular],

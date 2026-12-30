@@ -12,6 +12,7 @@
 - Add viscous, resistive, and divergence cleaning rates per shell to the energy-transfer example, and separate them from the numerical residual in the shell budget.
 - Add compressive and solenoidal spectra, density spectra, and a decomposition into linear MHD modes to the energy-transfer example.
 - Add vorticity, current, and kinetic helicity spectra, integral and Taylor lengths, and Reynolds numbers to the energy-transfer example.
+- Add structure functions up to a given order and distributions of the increments to the pair statistics of the energy-transfer example.
 
 ### Changed (changing behavior/API/variables/...)
 - Group energy-transfer inputs and BP5 diagnostics by analysis unit. Existing flat decks and BP5 exports have compatibility readers.

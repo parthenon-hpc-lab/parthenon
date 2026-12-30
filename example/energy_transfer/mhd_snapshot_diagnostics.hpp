@@ -51,6 +51,7 @@ struct SnapshotOptions {
   double local_min_coherence = 0.;
   int polar_bins = 0;
   bool pair_diagonals = false;
+  int structure_orders = 0;
   std::vector<int> separations, receivers, donors, mediators, mediator_donors;
 };
 

@@ -27,6 +27,8 @@ _SNAPSHOT_RECORDS = {
     "propagation": ("geometry", "propagation"),
     "interaction_ratio": ("geometry", "interaction_ratio"),
     "pair_moments": ("pairs", "moments"),
+    "pair_structure": ("pairs", "structure_functions"),
+    "pair_increments": ("pairs", "increments"),
     "pair_ratios": ("pairs", "ratios"),
     "pair_alignment_joint": ("pairs", "alignment_joint"),
 }
