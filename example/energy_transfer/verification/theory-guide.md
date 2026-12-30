@@ -39,17 +39,29 @@ the elongation of the eddies. The regression test uses counterpropagating
 waves of amplitude `a` with modes `(p,0,m)` and `(0,p,m)` on a guide field
 `B0`, for which `chi = a p/(sqrt(2) B0 m)`.
 
-On synthetic transverse fluctuations (128³, uniform density) with a measured
-elongation from 1.15 to 9.18, `chi_rms` rises from 0.19 to 1.21. In a driven
-256³ run with `v_A = 1` and a sonic Mach number of 0.48 it is 0.63, 0.68, 0.62,
-and 0.37 for the octaves starting at `k = 4`, 8, 16, and 32, where the last one
-lies in the dissipation range.
+The pair structure functions give a second estimate. The report entry
+`pairs.local_frame_eddies` solves
+`S2(l_par, angle < cone) = S2(l_perp, angle > 90° - cone)` for the parallel
+length at each separation, per polarity and guide definition, and forms
+`chi± = (l_par±/v_A) (dz∓/l_perp)`. It also lists the logarithmic slope of
+`l_par(l_perp)`, for which critical balance predicts 2/3 (1/2 with dynamic
+alignment) and scale-independent anisotropy 1. Points without a parallel
+counterpart in the measured range are empty. Request at least five to six
+separations that cover the range of interest, and restrict a fit of the
+slope to the inertial range. `--cone` sets the opening angle (default 10°).
+The increments are those perpendicular to the guide, which lowers `l_par`
+compared to an estimate from the full increments.
 
-Earlier versions derived `chi` for each pair from the components of the
-separation vector along and across the guide. That number is set by the
-sampled angle, `(dz/v_A) cot(theta)`, and does not depend on the shape of
-the eddies: on synthetic fields it changed by less than 10 % while the
-elongation changed by a factor of eight. It was removed, together with the
-pair timescale moments (`timescale_valid_count`, `alfven_time_sum`,
-`nonlinear_time_*`, `chi_*`, `aligned_chi_*`). Do not use these entries of
-older exports to test critical balance.
+In a driven 256³ run with `dB/B0 = 0.26` the slopes for separations from 2
+to 16 cells are 0.64 to 0.76, depending on time, polarity, and guide, and
+`chi±` stays between 1.0 and 1.3 from 4 to 16 cells. The strength-matched
+shuffled guide is not a null test here. Its axes stay close to the strong mean
+field, so its slopes (0.71 to 0.79) hardly differ. It only separates the local
+from the mean direction if the fluctuations are comparable to the mean field.
+[Test of moments and inversion](../test_pair_statistics.py)
+
+Fine angle bins matter because S2 grows strongly with the angle. Exports
+with the former four bins of `|cos|` average the parallel direction over
+0 to 41° and overestimate the parallel structure function by a factor of
+about two (256³, `v_A = 1`, separation of 4 cells). Their
+`direction_cos_edges` attribute identifies them.

@@ -7,15 +7,18 @@
 ### Added (new features/APIs/variables/...)
 
 - Add hydro spectral diagnostics and configurable joint snapshot histograms to the energy-transfer example.
+- Add angle-resolved pair statistics along diagonals and an estimate of the eddy shape in the local field frame to the energy-transfer example.
 
 ### Changed (changing behavior/API/variables/...)
 - Group energy-transfer inputs and BP5 diagnostics by analysis unit. Existing flat decks and BP5 exports have compatibility readers.
+- Measure the critical balance ratio of the energy-transfer example from band-filtered rates instead of pair separations.
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
 - [[PR 1481]](https://github.com/parthenon-hpc-lab/parthenon/pull/1481) Show warning for non standard compliant characters field labels and support internal replacement on output
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Rename boundary buffer ids/comm channels to comm lanes (`MeshData::SetBoundBufferId` -> `MeshData::SetCommLane`, `Mesh::SetNumberOfCommChannels` -> `Mesh::SetNumberOfCommLanes`, old names are removed) and make `MeshData::partition` a pointer to the `BlockListPartition` the `MeshData` was built from
 - [[PR 1446]](https://github.com/parthenon-hpc-lab/parthenon/pull/1446) Die on repeatedly receiving SIGINT
 
 ### Fixed (not changing behavior/API/variables/...)
+- Fix a crash of the energy-transfer example with CUDA and the bins of modes on the edges of the mean-field frame.
 - [[PR 1502]](https://github.com/parthenon-hpc-lab/parthenon/pull/1502) Make Toth & Roe internal prolongation divergence free for non-cubic cells and curvilinear coordinates
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Support coalesced communication with multiple comm lanes (e.g. multigrid with `do_coalesced_comms=true`), fix coalesced communication for partitions that don't communicate with every neighboring rank and for partitions on different grids
 - [[PR 1445]](https://github.com/parthenon-hpc-lab/parthenon/pull/1445) Fix ownership for self-bordering blocks

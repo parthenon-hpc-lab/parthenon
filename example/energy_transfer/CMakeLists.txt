@@ -4,6 +4,8 @@
 # Licensed under the 3-clause BSD License, see LICENSE file for details
 #=========================================================================================
 
+# This file was made in part with generative AI.
+
 get_property(DRIVER_LIST GLOBAL PROPERTY DRIVERS_USED_IN_TESTS)
 if(NOT PARTHENON_DISABLE_EXAMPLES)
   add_executable(
@@ -43,7 +45,8 @@ if(NOT PARTHENON_DISABLE_EXAMPLES)
     execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy, adios2, openpmd_api"
                     RESULT_VARIABLE test_python_status OUTPUT_QUIET ERROR_QUIET)
     if(test_python_status EQUAL 0)
-      foreach(test IN ITEMS flux mhd spectra checkpoint snapshot_diagnostics local_spectra state_joint)
+      foreach(test IN ITEMS flux mhd spectra checkpoint snapshot_diagnostics local_spectra state_joint
+                   pair_statistics)
         set(test_args ${CMAKE_CURRENT_SOURCE_DIR}/test_${test}.py $<TARGET_FILE:energy-transfer>)
         if(PARTHENON_SINGLE_PRECISION)
           list(APPEND test_args --single)

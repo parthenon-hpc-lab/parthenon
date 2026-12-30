@@ -1,3 +1,5 @@
+<!-- This file was made in part with generative AI. -->
+
 # Energy-transfer analysis schema
 
 Use `<analysis/input>` to describe the snapshot and `<theory>` for shared
@@ -24,7 +26,7 @@ alone do not request diagnostics.
 | `<theory/joint_histograms>` | `pairs` as comma-separated `first:second` entries or `all`. |
 | `<theory/octaves>` | `lower_modes`. These default to `2,4`. |
 | `<theory/geometry>` | `enabled = true` computes magnetic geometry. Add `<theory/octaves>` for geometry measures by band. |
-| `<theory/pairs>` | `separations` in cells and `guide_ratios`. |
+| `<theory/pairs>` | `separations` in cells, `guide_ratios`, `polar_bins` (18 uniform bins of the angle between separation and guide), and `diagonals` (`true` adds the 10 face and body diagonals to the 3 grid axes). |
 
 For example, this selection produces joint PDF data from a hydro snapshot.
 Set the periodic mesh dimensions and bounds in the ordinary Parthenon mesh

@@ -864,7 +864,7 @@ class Geometry {
   FourierField tension_ft_, advection_ft_, pressure_ft_;
 };
 
-constexpr int direction_bins = 4;
+constexpr int azimuth_bins = 4;
 constexpr int angle_bins = 12;
 const std::vector<std::string> pair_moments{"count",
                                             "valid_guide_count",
@@ -904,18 +904,40 @@ const std::vector<std::string> pair_moments{"count",
                                             "Yminus_z"};
 const std::vector<std::string> pair_ratio_names{"velocity_MA", "magnetic_increment_MA"};
 
+// Unit separation vectors: grid axes, then face and body diagonals. The diagonals
+// add pairs along fields that are oblique to the grid.
+std::vector<Vec> PairDirections(bool diagonals) {
+  std::vector<Vec> result{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  if (!diagonals) return result;
+  const double f = 1 / std::sqrt(2.), b = 1 / std::sqrt(3.);
+  for (const auto &v :
+       {Vec{f, f, 0}, Vec{f, -f, 0}, Vec{f, 0, f}, Vec{f, 0, -f}, Vec{0, f, f},
+        Vec{0, f, -f}, Vec{b, b, b}, Vec{b, b, -b}, Vec{b, -b, b}, Vec{b, -b, -b}})
+    result.push_back(v);
+  return result;
+}
+
+// Evaluate the band-limited field at an offset in cells. Offsets that are not
+// integer interpolate, with the Nyquist modes kept real.
 void Shift(const SpectralOperators &ops, const FourierField &source, const Field &dest,
-           int axis, int offset) {
+           const Vec &offset) {
   const auto grid = ops.geometry;
   const auto nf = ops.nf, nr = ops.nr;
   const auto scratch = ops.inverse;
   for (int c = 0; c < 3; ++c) {
     Kokkos::parallel_for(
         "MHD shift to pair endpoint", Policy(0, nf), KOKKOS_LAMBDA(std::size_t i) {
-          const auto k = grid.Mode(i)[axis];
-          const auto angle = 2 * M_PI * double(k) * offset / grid.grid.nx1;
-          scratch(i) =
-              source(i + c * nf) * Complex(Kokkos::cos(angle), Kokkos::sin(angle));
+          const auto k = grid.Mode(i);
+          double angle = 0, amplitude = 1;
+          for (int d = 0; d < 3; ++d) {
+            const auto phase = 2 * M_PI * k[d] * offset[d] / grid.grid.nx1;
+            if (2 * Kokkos::abs(k[d]) == grid.grid.nx1)
+              amplitude *= Kokkos::cos(phase);
+            else
+              angle += phase;
+          }
+          scratch(i) = source(i + c * nf) * Complex(amplitude * Kokkos::cos(angle),
+                                                    amplitude * Kokkos::sin(angle));
         });
     ops.Backward(scratch.data(), dest.data() + c * nr);
   }
@@ -999,18 +1021,20 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
              const SnapshotOptions &o, int separation, double rho0) {
   const auto n = ops.nr;
   const auto ratio_bins = o.bins + 4, amp_bins = o.bins + 2;
-  const auto frame_bins = direction_bins + 1;
   const auto methods = 2 * o.guide_ratios.size() + 2;
+  const auto directions = PairDirections(o.pair_diagonals);
+  const auto polar_bins = o.polar_bins;
+  const std::size_t samples = methods * directions.size();
   const auto increment_distance =
       2 * M_PI * separation / (ops.scale * ops.geometry.grid.nx1);
   const auto inverse_ref_rho = 1 / std::sqrt(rho0);
   const LogBins bins(o);
-  Hist moments("MHD oriented pair moments", methods * 3 * frame_bins * frame_bins,
-               pair_moments.size());
+  Hist moments("MHD oriented pair moments",
+               samples * (polar_bins + 1) * (azimuth_bins + 1), pair_moments.size());
   const int ratio_count = pair_ratio_names.size();
-  Hist ratios("MHD pair Mach ratios", methods * 3 * ratio_count * ratio_bins, 1);
+  Hist ratios("MHD pair Mach ratios", samples * ratio_count * ratio_bins, 1);
   Hist alignment("MHD pair angle-amplitude distributions",
-                 methods * 3 * 2 * amp_bins * angle_bins, 1);
+                 samples * 2 * amp_bins * angle_bins, 1);
   Field u1("MHD velocity at first endpoint", 3 * n),
       u2("MHD velocity at second endpoint", 3 * n);
   Field b1("MHD field at first endpoint", 3 * n),
@@ -1019,11 +1043,12 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
   const int half = separation / 2;
   const auto grid = ops.geometry;
   DirectionPool control;
-  for (int axis = 0; axis < 3; ++axis) {
-    Shift(ops, f.velocity_ft, u1, axis, -half);
-    Shift(ops, f.velocity_ft, u2, axis, half);
-    Shift(ops, f.magnetic_ft, b1, axis, -half);
-    Shift(ops, f.magnetic_ft, b2, axis, half);
+  for (std::size_t dir = 0; dir < directions.size(); ++dir) {
+    const auto direction = directions[dir];
+    Shift(ops, f.velocity_ft, u1, Scale(direction, -half));
+    Shift(ops, f.velocity_ft, u2, Scale(direction, half));
+    Shift(ops, f.magnetic_ft, b1, Scale(direction, -half));
+    Shift(ops, f.magnetic_ft, b2, Scale(direction, half));
     for (std::size_t method = 0; method < methods; ++method) {
       const bool two_point = method + 2 == methods;
       const bool random = method + 1 == methods;
@@ -1035,10 +1060,10 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
       else
         local.SetGuide(ops, f, cutoff,
                        random || method % 2 != 0 ? Kernel::heat : Kernel::sharp);
-      if (random && axis == 0) control = ShuffledDirections(ops, local.guide, bins);
+      if (random && dir == 0) control = ShuffledDirections(ops, local.guide, bins);
       const auto guide = local.guide, density = local.density;
       const auto pool = control;
-      const int sample = method * 3 + axis;
+      const auto sample = method * directions.size() + dir;
       Kokkos::parallel_for(
           "MHD local-frame increments", Policy(0, n), KOKKOS_LAMBDA(std::size_t i) {
             const auto v = Add(Read(u2, i, n), Scale(Read(u1, i, n), -1));
@@ -1054,7 +1079,7 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
             if (random && valid_guide) {
               const auto cell = GlobalCell(i, grid);
               const auto start =
-                  Hash(cell ^ (0x5842c68d18e30e33ULL + axis)) % direction_pool_slots;
+                  Hash(cell ^ (0x5842c68d18e30e33ULL + dir)) % direction_pool_slots;
               const auto bin = bins.Finite(field);
               for (int j = 0; j < direction_pool_slots; ++j) {
                 const auto slot = (start + j) % direction_pool_slots;
@@ -1071,21 +1096,23 @@ Values Pairs(const SpectralOperators &ops, const SnapshotFields &f,
             const auto polar = Alignment(bleft, bright);
             const auto ua = Alignment(vp, bp), za = Alignment(zpp, zmp);
             const auto av = Norm(vp), ap = Norm(zpp), am = Norm(zmp);
-            const auto mu = Kokkos::abs(unit[axis]);
-            Vec direction{};
-            direction[axis] = 1;
+            const auto mu = Kokkos::abs(Dot(direction, unit));
             const auto perpendicular = Perpendicular(direction, unit);
             const auto perp_norm = Norm(perpendicular);
             const bool have_perp = valid_guide && av > 0 && perp_norm > 0;
             const auto phi =
                 have_perp ? Kokkos::abs(Dot(perpendicular, vp)) / (av * perp_norm) : 0.;
-            const int polar_bin =
-                valid_guide ? Kokkos::min(direction_bins - 1, int(mu * direction_bins))
-                            : direction_bins;
+            // Uniform bins in angle resolve the narrow cone around the guide.
+            const auto angle = Kokkos::atan2(perp_norm, mu) * 2 / M_PI * polar_bins;
+            const int polar_bin = valid_guide
+                                      ? Kokkos::min(polar_bins - 1, int(angle + 1e-10))
+                                      : polar_bins;
             const int azimuth_bin =
-                have_perp ? Kokkos::min(direction_bins - 1, int(phi * direction_bins))
-                          : direction_bins;
-            const auto row = (sample * frame_bins + polar_bin) * frame_bins + azimuth_bin;
+                have_perp ? Kokkos::min(azimuth_bins - 1, int(phi * azimuth_bins))
+                          : azimuth_bins;
+            const auto row =
+                (sample * (polar_bins + 1) + polar_bin) * (azimuth_bins + 1) +
+                azimuth_bin;
             const auto ellpar = increment_distance * mu;
             const auto ellperp = increment_distance * perp_norm;
             const auto va = valid_guide && valid_rho ? field / Kokkos::sqrt(rho) : 0.;
@@ -1213,6 +1240,14 @@ SnapshotOptions::SnapshotOptions(parthenon::ParameterInput &input, MhdDiagnostic
           "Use even pair separations in cells at most half the box size");
       separations.push_back(static_cast<int>(separation));
     }
+    polar_bins = input.GetOrAddInteger(
+        pairs_block, "polar_bins", 18,
+        "Uniform bins of the angle between separation and guide in [0,90] degrees");
+    PARTHENON_REQUIRE_THROWS(polar_bins > 0 && polar_bins <= 90,
+                             "theory/pairs/polar_bins must be in [1,90]");
+    pair_diagonals = input.GetOrAddBoolean(
+        pairs_block, "diagonals", true,
+        "Add face and body diagonals to the separations along the grid axes");
   }
   const int count = out.edges.size() - 1;
   if (conditioned)
@@ -1348,7 +1383,28 @@ void SnapshotOptions::Describe(MhdDiagnostics &out) const {
   out.labels[root + "pair_moments"] = pair_moments;
   out.labels[root + "pair_ratios"] = pair_ratio_names;
   out.labels[root + "pair_alignments"] = {"velocity_magnetic", "elsasser_plus_minus"};
-  out.labels[root + "pair_directions"] = {"x", "y", "z"};
+  if (!separations.empty()) {
+    auto &vectors = out.coordinates[root + "pair_direction_vectors_xyz"];
+    auto &names = out.labels[root + "pair_directions"];
+    for (const auto &direction : PairDirections(pair_diagonals)) {
+      std::string name;
+      for (int d = 0; d < 3; ++d) {
+        vectors.push_back(direction[d]);
+        if (direction[d] != 0)
+          name += std::string(direction[d] < 0 ? "-"
+                              : name.empty()   ? ""
+                                               : "+") +
+                  "xyz"[d];
+      }
+      names.push_back(name);
+    }
+    auto &polar_edges = out.coordinates[root + "pair_polar_angle_edges_degrees"];
+    for (int i = 0; i <= polar_bins; ++i)
+      polar_edges.push_back(90. * i / polar_bins);
+    auto &azimuth_edges = out.coordinates[root + "pair_azimuth_cos_edges"];
+    for (int i = 0; i <= azimuth_bins; ++i)
+      azimuth_edges.push_back(double(i) / azimuth_bins);
+  }
   out.labels[root + "speed_joint_weights"] = {"volume_cells", "mass_density"};
   std::vector<std::string> frames;
   for (const auto ratio : guide_ratios) {
@@ -1364,7 +1420,6 @@ void SnapshotOptions::Describe(MhdDiagnostics &out) const {
   out.coordinates[root + "pair_separation_cells"] = {separations.begin(),
                                                      separations.end()};
   out.coordinates[root + "guide_ratios"] = guide_ratios;
-  out.coordinates[root + "direction_cos_edges"] = {0, 0.25, 0.5, 0.75, 1};
   out.coordinates[root + "alignment_sine_edges"].resize(angle_bins + 1);
   for (int i = 0; i <= angle_bins; ++i)
     out.coordinates[root + "alignment_sine_edges"][i] = double(i) / angle_bins;
@@ -1618,7 +1673,8 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
   }
   geometry.reset();
   const auto np = options.separations.size(),
-             frames = 2 * options.guide_ratios.size() + 2;
+             frames = 2 * options.guide_ratios.size() + 2,
+             nd = PairDirections(options.pair_diagonals).size();
   for (std::size_t i = 0; i < np; ++i) {
     const auto sep = options.separations[i];
     const auto data =
@@ -1626,11 +1682,12 @@ void AnalyzeSnapshot(const SpectralOperators &ops, const SnapshotFields &fields,
              "Computing local-frame pairs at separation " + std::to_string(sep),
              [&] { return Pairs(ops, fields, options, sep, rho0); });
     PutSlice(out, "pair_moments", np, i,
-             {frames, 3, direction_bins + 1, direction_bins + 1, pair_moments.size()},
+             {frames, nd, std::uint64_t(options.polar_bins + 1), azimuth_bins + 1,
+              pair_moments.size()},
              data.at("pair_moments"));
-    PutSlice(out, "pair_ratios", np, i, {frames, 3, pair_ratio_names.size(), nm},
+    PutSlice(out, "pair_ratios", np, i, {frames, nd, pair_ratio_names.size(), nm},
              data.at("pair_ratios"));
-    PutSlice(out, "pair_alignment_joint", np, i, {frames, 3, 2, ns, angle_bins},
+    PutSlice(out, "pair_alignment_joint", np, i, {frames, nd, 2, ns, angle_bins},
              data.at("pair_alignment_joint"));
   }
 }

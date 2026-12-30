@@ -1,3 +1,5 @@
+// This file was made in part with generative AI.
+
 #ifndef EXAMPLE_ENERGY_TRANSFER_MHD_SNAPSHOT_DIAGNOSTICS_HPP_
 #define EXAMPLE_ENERGY_TRANSFER_MHD_SNAPSHOT_DIAGNOSTICS_HPP_
 
@@ -46,6 +48,8 @@ struct SnapshotOptions {
   std::vector<std::pair<SnapshotQuantity, SnapshotQuantity>> joint_pairs;
   std::vector<int> local_windows;
   double local_min_coherence = 0.;
+  int polar_bins = 0;
+  bool pair_diagonals = false;
   std::vector<int> separations, receivers, donors, mediators, mediator_donors;
 };
 

@@ -54,6 +54,89 @@ def histogram_quantiles(edges, counts, levels=(0.25, 0.5, 0.75)):
     return np.reshape(result, (*counts.shape[:-1], len(levels)))
 
 
+def invert_scales(separation, parallel, perpendicular):
+    """Parallel length with the perpendicular amplitude at each separation.
+
+    Interpolates in log-log space where the parallel structure function grows.
+    Amplitudes outside of the measured parallel range give NaN.
+    """
+    x = np.log(separation)
+    good = np.isfinite(parallel) & (parallel > 0)
+    rising = np.flatnonzero(good)
+    for i in range(1, separation.size):
+        if not good[i] or parallel[i] <= parallel[i - 1]:
+            rising = rising[rising < i]
+            break
+    if rising.size < 2:
+        return np.full(separation.shape, np.nan)
+    target = np.log(np.where(perpendicular > 0, perpendicular, np.nan))
+    return np.exp(
+        np.interp(
+            target, np.log(parallel[rising]), x[rising], left=np.nan, right=np.nan
+        )
+    )
+
+
+def critical_balance(attrs, data, cone=10.0):
+    """Eddy shape and chi from structure functions in the local field frame.
+
+    The parallel length l_par at each perpendicular separation l_perp follows from
+    S2(l_par, angle < cone) = S2(l_perp, angle > 90 - cone), and
+    chi(s) = (l_par(s)/v_A) (dz(-s)/l_perp) compares Alfven and nonlinear times.
+    """
+    edges = np.asarray(attrs[P + "pair_polar_angle_edges_degrees"])
+    cone = max(cone, edges[1])  # at least one bin
+    tolerance = 1e-9
+    near = np.flatnonzero(edges[1:] <= cone + tolerance)
+    far = np.flatnonzero(edges[:-1] >= 90 - cone - tolerance)
+    pair = named(attrs, data, "pair_moments", "pair_moments")
+    # Sum over directions and azimuth. The remaining axes are separation, frame, angle.
+    m = {key: value.sum(axis=(2, 4)) for key, value in pair.items()}
+
+    def mean(name, bins, count="valid_guide_count"):
+        return divide(m[name][..., bins].sum(axis=-1), m[count][..., bins].sum(axis=-1))
+
+    separation = np.atleast_1d(attrs[P + "pair_separation_cells"]).astype(float)
+    order = np.argsort(separation)
+    result = {
+        "cone_degrees": cone,
+        "separation_cells": separation,
+        "guide_speed": mean("guide_speed_sum", far),
+        "parallel_pairs": m["valid_guide_count"][..., near].sum(axis=-1),
+        "perpendicular_pairs": m["valid_guide_count"][..., far].sum(axis=-1),
+    }
+    sine = mean("zz_cross_sum", far, "zz_product_sum")
+    for sign in ("plus", "minus"):
+        name = f"perpendicular_z{sign}_squared"
+        parallel, perpendicular = mean(name, near), mean(name, far)
+        length = np.full(parallel.shape, np.nan)
+        slope = np.full(parallel.shape[1], np.nan)
+        for frame in range(parallel.shape[1]):
+            length[order, frame] = invert_scales(
+                separation[order], parallel[order, frame], perpendicular[order, frame]
+            )
+            valid = np.isfinite(length[:, frame])
+            if valid.sum() > 1:
+                slope[frame] = np.polyfit(
+                    np.log(separation[valid]), np.log(length[valid, frame]), 1
+                )[0]
+        result[sign] = {
+            "S2_parallel": parallel,
+            "S2_perpendicular": perpendicular,
+            "parallel_length_cells": length,
+            "parallel_length_slope": slope,
+        }
+    for sign, other in (("plus", "minus"), ("minus", "plus")):
+        chi = divide(
+            result[sign]["parallel_length_cells"]
+            * np.sqrt(result[other]["S2_perpendicular"]),
+            separation[:, None] * result["guide_speed"],
+        )
+        result[sign]["chi"] = chi
+        result[sign]["aligned_chi"] = chi * sine
+    return result
+
+
 def flux_summary(attrs, data, points, upper_mode):
     if "UU" not in data:
         return {}
@@ -156,7 +239,7 @@ def local_spectrum_summary(attrs, data, spectrum, tolerance):
     return summary
 
 
-def summarize(attrs, data, upper_mode):
+def summarize(attrs, data, upper_mode, cone=10.0):
     state = (
         named(attrs, data, "state_moments", "state_moments")
         if D + "state_moments" in data
@@ -336,6 +419,8 @@ def summarize(attrs, data, upper_mode):
                 p["ub_cross_sum"], p["ub_product_sum"]
             ),
         }
+        if P + "pair_polar_angle_edges_degrees" in attrs:
+            result["pairs"]["local_frame_eddies"] = critical_balance(attrs, data, cone)
     if P + "condition_receivers" in attrs:
         ks = np.atleast_1d(attrs[P + "condition_receivers"]).astype(int)
         qs = np.atleast_1d(attrs[P + "condition_donors"]).astype(int)
@@ -562,6 +647,12 @@ def main():
         default=24,
         help="include complete shell intervals with upper edge at or below this mode",
     )
+    parser.add_argument(
+        "--cone",
+        type=float,
+        default=10,
+        help="half opening angle in degrees for parallel and perpendicular pairs",
+    )
     parser.add_argument("--plot", type=Path)
     parser.add_argument("--local-spectrum-plot", type=Path)
     parser.add_argument(
@@ -569,7 +660,7 @@ def main():
     )
     args = parser.parse_args()
     attrs, data = load(args.export)
-    report = summarize(attrs, data, args.upper_mode)
+    report = summarize(attrs, data, args.upper_mode, args.cone)
     if args.bracket:
         report["time_bracket_budget"] = budget(attrs, data, *args.bracket)
     args.report.write_text(
