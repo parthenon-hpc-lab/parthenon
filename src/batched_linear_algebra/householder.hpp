@@ -135,19 +135,50 @@ apply_left_householder_transformation(tm_t tm, const double *const v, double *sc
                                       int col_start_idx = 0) {
   const int nrows = GetNrows(A);
   const int ncols = GetNcols(A);
-  for (int c = col_start_idx; c < ncols; ++c) {
-    double w{0.0};
-    summation(
-        tm, row_start_idx, nrows - 1,
-        [&](int r, double &ww) { ww += 2.0 * v[r] * A(r, c); }, w);
-    once_per_team(tm, [&]() { scratch[c] = w; });
+  if constexpr (!is_column_major_matrix_v<matrix_t>) {
+    if constexpr (std::is_same_v<tm_t, serial_tm_t>) {
+      for (int c = col_start_idx; c < ncols; ++c) {
+        scratch[c] = 0.0;
+      }
+      for (int r = row_start_idx; r < nrows; ++r) {
+        const double vr2 = 2.0 * v[r];
+        for (int c = col_start_idx; c < ncols; ++c) {
+          scratch[c] += vr2 * A(r, c);
+        }
+      }
+      for (int r = row_start_idx; r < nrows; ++r) {
+        const double vr = v[r];
+        for (int c = col_start_idx; c < ncols; ++c) {
+          A(r, c) -= scratch[c] * vr;
+        }
+      }
+    } else {
+      parallel_loop(tm, col_start_idx, ncols - 1, [&](int c) {
+        double w{0.0};
+        for (int r = row_start_idx; r < nrows; ++r) {
+          w += (2.0 * v[r]) * A(r, c);
+        }
+        scratch[c] = w;
+      });
+      barrier(tm);
+      parallel_loop(tm, row_start_idx, nrows - 1, col_start_idx, ncols - 1,
+                    [&](int r, int c) { A(r, c) -= scratch[c] * v[r]; });
+    }
+  } else {
+    for (int c = col_start_idx; c < ncols; ++c) {
+      double w{0.0};
+      summation(
+          tm, row_start_idx, nrows - 1,
+          [&](int r, double &ww) { ww += 2.0 * v[r] * A(r, c); }, w);
+      once_per_team(tm, [&]() { scratch[c] = w; });
+    }
+    barrier(tm);
+    parallel_loop(tm, col_start_idx, ncols - 1, row_start_idx, nrows - 1,
+                  [&](int c, int r) { A(r, c) -= scratch[c] * v[r]; });
   }
-  barrier(tm);
-  parallel_loop(tm, col_start_idx, ncols - 1, row_start_idx, nrows - 1,
-                [&](int c, int r) { A(r, c) -= scratch[c] * v[r]; });
 }
 
-// Apply the Householder transformation H = I - 2 v^T v to A from the left in
+// Apply the Householder transformation H = I - 2 v^T v to A from the right in
 // place, i.e. A <- A H. Here v is assumed to be normalized.
 // The parameter start_idx specifies the first non-zero entry in v.
 template <class tm_t, class matrix_t>
@@ -157,16 +188,41 @@ apply_right_householder_transformation(tm_t tm, const double *const v, double *s
                                        int row_start_idx = 0) {
   const int nrows = GetNrows(A);
   const int ncols = GetNcols(A);
-  for (int r = row_start_idx; r < nrows; ++r) {
-    double w{0.0};
-    summation(
-        tm, col_start_idx, ncols - 1,
-        [&](int c, double &ww) { ww += 2.0 * v[c] * A(r, c); }, w);
-    once_per_team(tm, [&]() { scratch[r] = w; });
+  if constexpr (!is_column_major_matrix_v<matrix_t>) {
+    if constexpr (std::is_same_v<tm_t, serial_tm_t>) {
+      for (int r = row_start_idx; r < nrows; ++r) {
+        double w{0.0};
+        for (int c = col_start_idx; c < ncols; ++c) {
+          w += (2.0 * v[c]) * A(r, c);
+        }
+        for (int c = col_start_idx; c < ncols; ++c) {
+          A(r, c) -= w * v[c];
+        }
+      }
+    } else {
+      for (int r = row_start_idx; r < nrows; ++r) {
+        double w{0.0};
+        summation(
+            tm, col_start_idx, ncols - 1,
+            [&](int c, double &ww) { ww += 2.0 * v[c] * A(r, c); }, w);
+        once_per_team(tm, [&]() { scratch[r] = w; });
+      }
+      barrier(tm);
+      parallel_loop(tm, row_start_idx, nrows - 1, col_start_idx, ncols - 1,
+                    [&](int r, int c) { A(r, c) -= scratch[r] * v[c]; });
+    }
+  } else {
+    for (int r = row_start_idx; r < nrows; ++r) {
+      double w{0.0};
+      summation(
+          tm, col_start_idx, ncols - 1,
+          [&](int c, double &ww) { ww += 2.0 * v[c] * A(r, c); }, w);
+      once_per_team(tm, [&]() { scratch[r] = w; });
+    }
+    barrier(tm);
+    parallel_loop(tm, col_start_idx, ncols - 1, row_start_idx, nrows - 1,
+                  [&](int c, int r) { A(r, c) -= scratch[r] * v[c]; });
   }
-  barrier(tm);
-  parallel_loop(tm, col_start_idx, ncols - 1, row_start_idx, nrows - 1,
-                [&](int c, int r) { A(r, c) -= scratch[r] * v[c]; });
 }
 
 } // namespace batched_linear_algebra

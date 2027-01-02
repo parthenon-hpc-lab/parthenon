@@ -354,3 +354,133 @@ TEST_CASE("Tall-skinny QR decomposition", "[qr][rect][thin]") {
     }
   }
 }
+
+TEST_CASE("Householder layout dispatch, border preservation, and dirty scratch",
+          "[qr][householder]") {
+  static_assert(!is_column_major_matrix_v<matrix_wrapper_t<double>>);
+  static_assert(is_column_major_matrix_v<matrix_transpose_wrapper_t<double>>);
+  static_assert(
+      is_column_major_matrix_v<matrix_transpose_view_t<matrix_wrapper_t<double>>>);
+  static_assert(
+      !is_column_major_matrix_v<
+          matrix_transpose_view_t<matrix_transpose_view_t<matrix_wrapper_t<double>>>>);
+  static_assert(!is_column_major_matrix_v<Kokkos::View<double **, Kokkos::LayoutRight>>);
+  static_assert(is_column_major_matrix_v<Kokkos::View<double **, Kokkos::LayoutLeft>>);
+  static_assert(!is_column_major_matrix_v<parthenon::ParArray2D<double>>);
+
+  SECTION("apply_left and apply_right match reference and preserve untouched borders") {
+    struct Spec {
+      int m, n, r0, c0;
+    };
+    for (const auto &sp :
+         std::vector<Spec>{{5, 7, 2, 1}, {13, 11, 3, 4}, {16, 16, 0, 0}}) {
+      Matrix A0 = Matrix::RandomGaussian(sp.m, sp.n, 7700u + sp.m * 13 + sp.n);
+
+      // Build normalized vector for left application over [r0, m)
+      std::vector<double> vl(sp.m, 0.0);
+      double nrm2 = 0.0;
+      for (int r = sp.r0; r < sp.m; ++r) {
+        vl[r] = 0.25 * (r - sp.r0 + 1) * ((r % 2 == 0) ? 1.0 : -1.0);
+        nrm2 += vl[r] * vl[r];
+      }
+      for (int r = sp.r0; r < sp.m; ++r)
+        vl[r] /= std::sqrt(nrm2);
+
+      // Reference H * A
+      std::vector<double> a_row(sp.m * sp.n);
+      std::vector<double> a_col_buf(sp.m * sp.n);
+      for (int r = 0; r < sp.m; ++r) {
+        for (int c = 0; c < sp.n; ++c) {
+          a_row[r * sp.n + c] = A0(r, c);
+          a_col_buf[c * sp.m + r] = A0(r, c);
+        }
+      }
+      std::vector<double> a_ref = a_row;
+      for (int c = sp.c0; c < sp.n; ++c) {
+        double w = 0.0;
+        for (int r = sp.r0; r < sp.m; ++r)
+          w += 2.0 * vl[r] * a_ref[r * sp.n + c];
+        for (int r = sp.r0; r < sp.m; ++r)
+          a_ref[r * sp.n + c] -= w * vl[r];
+      }
+
+      std::vector<double> scratch_row(sp.n, -999.0);
+      std::vector<double> scratch_col(sp.n, -999.0);
+      matrix_wrapper_t<double> A_row(a_row.data(), sp.m, sp.n);
+      matrix_transpose_wrapper_t<double> A_col(a_col_buf.data(), sp.n, sp.m);
+      apply_left_householder_transformation(serial_tm_t(), vl.data(), scratch_row.data(),
+                                            A_row, sp.r0, sp.c0);
+      apply_left_householder_transformation(serial_tm_t(), vl.data(), scratch_col.data(),
+                                            A_col, sp.r0, sp.c0);
+
+      for (int r = 0; r < sp.m; ++r) {
+        for (int c = 0; c < sp.n; ++c) {
+          if (r < sp.r0 || c < sp.c0) {
+            REQUIRE(A_row(r, c) == A0(r, c));
+            REQUIRE(A_col(r, c) == A0(r, c));
+          } else {
+            REQUIRE(std::abs(A_row(r, c) - a_ref[r * sp.n + c]) < 1e-13);
+            REQUIRE(std::abs(A_col(r, c) - a_ref[r * sp.n + c]) < 1e-13);
+          }
+        }
+      }
+
+      // Build normalized vector for right application over [c0, n)
+      std::vector<double> vr(sp.n, 0.0);
+      nrm2 = 0.0;
+      for (int c = sp.c0; c < sp.n; ++c) {
+        vr[c] = 0.3 * (c - sp.c0 + 1) * ((c % 2 == 0) ? -1.0 : 1.0);
+        nrm2 += vr[c] * vr[c];
+      }
+      for (int c = sp.c0; c < sp.n; ++c)
+        vr[c] /= std::sqrt(nrm2);
+
+      for (int r = 0; r < sp.m; ++r) {
+        for (int c = 0; c < sp.n; ++c) {
+          a_row[r * sp.n + c] = A0(r, c);
+          a_col_buf[c * sp.m + r] = A0(r, c);
+        }
+      }
+      a_ref = a_row;
+      for (int r = sp.r0; r < sp.m; ++r) {
+        double w = 0.0;
+        for (int c = sp.c0; c < sp.n; ++c)
+          w += 2.0 * vr[c] * a_ref[r * sp.n + c];
+        for (int c = sp.c0; c < sp.n; ++c)
+          a_ref[r * sp.n + c] -= w * vr[c];
+      }
+
+      std::vector<double> rscr_row(sp.m, -999.0);
+      std::vector<double> rscr_col(sp.m, -999.0);
+      apply_right_householder_transformation(serial_tm_t(), vr.data(), rscr_row.data(),
+                                             A_row, sp.c0, sp.r0);
+      apply_right_householder_transformation(serial_tm_t(), vr.data(), rscr_col.data(),
+                                             A_col, sp.c0, sp.r0);
+
+      for (int r = 0; r < sp.m; ++r) {
+        for (int c = 0; c < sp.n; ++c) {
+          if (r < sp.r0 || c < sp.c0) {
+            REQUIRE(A_row(r, c) == A0(r, c));
+            REQUIRE(A_col(r, c) == A0(r, c));
+          } else {
+            REQUIRE(std::abs(A_row(r, c) - a_ref[r * sp.n + c]) < 1e-13);
+            REQUIRE(std::abs(A_col(r, c) - a_ref[r * sp.n + c]) < 1e-13);
+          }
+        }
+      }
+    }
+  }
+
+  SECTION("QR Q-accumulation works with pre-populated dirty scratch") {
+    const int m = 15, n = 9;
+    Matrix A0 = Matrix::RandomGaussian(m, n, 8801u);
+    Matrix A = A0.GetDeepCopy();
+    Matrix Q(m, m);
+    std::vector<double> scratch(QRDecomposition::double_scratch_size(m, n), -999.0);
+    REQUIRE(QRDecomposition::execute(serial_tm_t(), &A, &Q, scratch.data()) == 0);
+    const double scale = std::max(1.0, A0.FrobeniusNorm());
+    REQUIRE(UpperTrapezoidError(A) / scale < 1e-12);
+    REQUIRE(OrthoError(Q) / std::sqrt(static_cast<double>(m)) < 1e-12);
+    REQUIRE(ReconstructionError(A0, Q, A) / scale < 1e-11);
+  }
+}

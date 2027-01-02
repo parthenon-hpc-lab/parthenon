@@ -16,6 +16,8 @@
 
 // This file was made in part with generative AI.
 
+#include <type_traits>
+
 #include "kokkos_abstraction.hpp"
 
 namespace parthenon {
@@ -181,6 +183,40 @@ KOKKOS_FORCEINLINE_FUNCTION int
 GetNcols(const matrix_permuted_rows_wrapper_t<Mat, PermVec> &m) {
   return GetNcols(m.mat);
 }
+
+// Compile-time layout trait so Householder loops traverse contiguous elements
+// on row-major matrices (ParArray2D / LayoutRight / matrix_wrapper_t) while
+// keeping column-outer traversal on column-major and transpose views.
+template <class T>
+struct is_column_major_matrix : std::false_type {};
+
+template <class T>
+  requires requires { typename T::array_layout; }
+struct is_column_major_matrix<T>
+    : std::bool_constant<std::is_same_v<typename T::array_layout, Kokkos::LayoutLeft>> {};
+
+template <class T>
+  requires(
+      !requires { typename T::array_layout; } &&
+      requires { typename T::base_t::array_layout; })
+struct is_column_major_matrix<T>
+    : std::bool_constant<
+          std::is_same_v<typename T::base_t::array_layout, Kokkos::LayoutLeft>> {};
+
+template <class T>
+struct is_column_major_matrix<matrix_transpose_wrapper_t<T>> : std::true_type {};
+
+template <class T>
+inline constexpr bool is_column_major_matrix_v =
+    is_column_major_matrix<std::remove_cvref_t<T>>::value;
+
+template <class Mat, class PermVec>
+struct is_column_major_matrix<matrix_permuted_cols_wrapper_t<Mat, PermVec>>
+    : std::bool_constant<is_column_major_matrix_v<Mat>> {};
+
+template <class Mat, class PermVec>
+struct is_column_major_matrix<matrix_permuted_rows_wrapper_t<Mat, PermVec>>
+    : std::bool_constant<is_column_major_matrix_v<Mat>> {};
 
 } // namespace batched_linear_algebra
 } // namespace parthenon

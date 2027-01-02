@@ -52,6 +52,10 @@ KOKKOS_FORCEINLINE_FUNCTION int GetNcols(const matrix_transpose_view_t<matrix_t>
   return GetNrows(*m.mat);
 }
 
+template <class matrix_t>
+struct is_column_major_matrix<matrix_transpose_view_t<matrix_t>>
+    : std::bool_constant<!is_column_major_matrix_v<matrix_t>> {};
+
 class QRDecomposition {
  public:
   /// [This documentation was generated with assistance from generative AI]
@@ -130,14 +134,15 @@ class QRDecomposition {
 
       sequential_loop(0, ncols - 1, [&](const int inv_col) {
         const int col = ncols - 1 - inv_col;
-        parallel_loop(tm, 0, col - 1, [&](int r) { v[r] = 0.0; });
         once_per_team(tm, [&]() { v[col] = vhead[col]; });
         parallel_loop(tm, col + 1, nrows - 1, [&](int r) {
           v[r] = A(r, col);
           A(r, col) = 0.0;
         });
         barrier(tm);
-        apply_left_householder_transformation(tm, v, s, Q, col, 0);
+        // Columns 0..col-1 of Q are still standard basis vectors with zeros in
+        // rows col..nrows-1, so H_col leaves them unchanged.
+        apply_left_householder_transformation(tm, v, s, Q, col, col);
         barrier(tm);
       });
     }
